@@ -375,7 +375,8 @@ function clean_cam_mount {
   then
     # Remove files, oldest first, until there is at least 20GB of free space
  
-    (cd "${CAM_MOUNT}"; find . -type f -a \( -path './TeslaCam/*' -o -path './TeslaTrackMode/*' \) -printf '%P\0') > /tmp/rmcandidates.txt
+    (cd "${CAM_MOUNT}"; find . -regextype posix-extended -type f -a \( -path './TeslaCam/*' -o -path './TeslaTrackMode/*' \
+        -o -iregex '.*/[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[^/]+_Camera_(Front|Rear|Left|Right)\.mp4' \) -printf '%P\0') > /tmp/rmcandidates.txt
     if [ -s /tmp/rmcandidates.txt ]
     then
       (cd "${CAM_MOUNT}"; xargs -a /tmp/rmcandidates.txt -0 ls -cr1) > /tmp/rmcandidatesbytime.txt
@@ -424,6 +425,10 @@ function clean_cam_mount {
 # TeslaTrackMode/
 #   lapvideo.mp4
 #   laptelemetry.csv
+#
+# BMW Drive Recorder clips (<date>_<time>_<type>_Camera_<position>.mp4) can be
+# anywhere on the drive; make_snapshot.sh links them into
+# BMWClips/<type>/<date>/ alongside the Tesla folders above.
 function archive_teslacam_clips () {
   log "Checking saved folder count..."
 
@@ -449,6 +454,7 @@ function archive_teslacam_clips () {
   local -a sentryclipsopt
   local -a trackmodeclipsopt
   local -a recentclipsopt
+  local -a bmwclipsopt
   if [ "${ARCHIVE_SAVEDCLIPS:-true}" = "true" ]
   then
     savedclipsopt=("-path" "./SavedClips/*")
@@ -467,7 +473,11 @@ function archive_teslacam_clips () {
   then
     recentclipsopt=("-o" "-path" "./RecentClips/*")
   fi
-  (cd "$overlaylower"; find . \( \( "${savedclipsopt[@]}" "${sentryclipsopt[@]}" "${trackmodeclipsopt[@]}" "${recentclipsopt[@]}" \) -type l \) \
+  if [ "${ARCHIVE_BMWCLIPS:-true}" = "true" ]
+  then
+    bmwclipsopt=("-o" "-path" "./BMWClips/*")
+  fi
+  (cd "$overlaylower"; find . \( \( "${savedclipsopt[@]}" "${sentryclipsopt[@]}" "${trackmodeclipsopt[@]}" "${recentclipsopt[@]}" "${bmwclipsopt[@]}" \) -type l \) \
         -a -fprintf "$sentrylist" '%P\n')
 
   # Copy lists of previously-archived files from /mutable
@@ -502,10 +512,36 @@ function archive_teslacam_clips () {
   # apply custom removals/additions
   filterfile "${sentrylist}"
 
+  # Build multi-camera H.265 composites of the BMW clip sets being archived.
+  # bmwcam.py also lists composites left over from an interrupted earlier
+  # run, so they get uploaded too.
+  local -r composed_root=/backingfiles/bmw_composed
+  local -r composed_list=/tmp/bmw_composed_files
+  local -r composed_map=/tmp/bmw_composed_map
+  true > "$composed_list"
+  true > "$composed_map"
+  if [ "${BMW_COMPOSE:-true}" = "true" ] && [ "${ARCHIVE_SYSTEM:-none}" != "none" ] &&
+     { grep -q '^BMWClips/' "$sentrylist" || [ -d "$composed_root" ]; }
+  then
+    log "Building BMW composites..."
+    if ! /root/bin/bmwcam.py compose-list --root "$overlaymerged" --list "$sentrylist" \
+         --out-root "$composed_root" --out-list "$composed_list" --map "$composed_map" >> "$LOG_FILE" 2>&1
+    then
+      log "BMW compose step failed"
+    fi
+    if [ "${BMW_ARCHIVE_RAW:-true}" != "true" ]
+    then
+      # upload only the composites for sets that composed successfully
+      cut -f2 "$composed_map" > /tmp/bmw_composed_sources
+      prunefile "${sentrylist}" /tmp/bmw_composed_sources
+    fi
+  fi
+
   local -r sentry_count=$(grep -c -v TeslaTrackMode "$sentrylist")
   local -r trackmode_count=$(grep -c TeslaTrackMode "$sentrylist")
+  local -r composed_count=$(wc -l < "$composed_list")
   local -r ignore_count=$(wc -l < "$ignorelist")
-  local -r total_count=$((sentry_count + trackmode_count))
+  local -r total_count=$((sentry_count + trackmode_count + composed_count))
 
   # extract some noteworthy info from the file list
   local -r saved_event_count=$(grep 'SavedClips/' < "$sentrylist" | sed 's/[^\/]\+$//' | sort -u  | wc -l)
@@ -514,7 +550,7 @@ function archive_teslacam_clips () {
   local -r event_count=$((saved_event_count + sentry_event_count))
 
   log "There are $event_count event folder(s) with $sentry_count file(s) and $trackmode_count track mode file(s) to move." \
-      " $ignore_count short recording(s) will be skipped."
+      " $composed_count BMW composite(s) to upload. $ignore_count short recording(s) will be skipped."
 
   local archive_success=true
   if [[ "$total_count" -gt 0 ]]
@@ -532,8 +568,13 @@ function archive_teslacam_clips () {
     elif [[ $sentry_count -gt 0 ]]
     then
       message+="$sentry_count file(s)"
-    else
+    elif [[ $trackmode_count -gt 0 ]]
+    then
       message+="$trackmode_count track mode file(s)"
+    fi
+    if [[ $composed_count -gt 0 ]]
+    then
+      message+=" plus $composed_count multi-camera video(s)"
     fi
     message+=" starting at $(date)"
     /root/bin/send-push-message "$NOTIFICATION_TITLE:" "$message" start || log "failed to send push message"
@@ -567,7 +608,13 @@ function archive_teslacam_clips () {
       echo "${TRIGGER_FILE_ANY}" >> "${triggerlist}"
     fi
 
-    if /root/bin/archive-clips.sh "$overlaymerged" "${sentrylist}" "${triggerdir}" "${triggerlist}"
+    local -a composed_args=()
+    if [ -s "$composed_list" ]
+    then
+      composed_args=("$composed_root" "$composed_list")
+    fi
+    if /root/bin/archive-clips.sh "$overlaymerged" "${sentrylist}" ${composed_args[@]+"${composed_args[@]}"} \
+         "${triggerdir}" "${triggerlist}"
     then
       message="Archiving completed successfully. "
     else
@@ -593,6 +640,19 @@ function archive_teslacam_clips () {
         echo "$line" >> "${sentrylist_archived}"
       fi
     done < ${sentrylist}
+
+    # When raw BMW clips aren't uploaded, a clip counts as archived once its
+    # composite has been uploaded (the archive module removes uploaded files).
+    if [ "${BMW_ARCHIVE_RAW:-true}" != "true" ]
+    then
+      while IFS=$'\t' read -r composite source
+      do
+        if [ ! -e "$composed_root/$composite" ]
+        then
+          echo "$source" >> "${sentrylist_archived}"
+        fi
+      done < "$composed_map"
+    fi
 
     # copy the list of archived files back to /mutable if it has changed
     if ! diff -q -N "${sentrylist_archived}" "${sentrylist_previously_archived}" > /dev/null
@@ -848,6 +908,14 @@ then
 fi
 logrotator &
 wifichecker &
+
+# Experimental: record how the car writes files (see doc/BMW.md)
+if [ "${BMW_PROBE:-false}" = "true" ] && has_cam_disk
+then
+  log "Starting bmw_probe"
+  /root/bin/bmw_probe.py run --interval "${BMW_PROBE_INTERVAL:-5}" \
+      --save-partials "${BMW_PROBE_SAVE_PARTIALS_MB:-0}" >> /tmp/bmw_probe.log 2>&1 &
+fi
 
 fix_errors_in_images
 # always remove files that fsck recoverd

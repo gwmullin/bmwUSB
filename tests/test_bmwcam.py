@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Unit tests for run/bmwcam.py.  Run: python3 tests/test_bmwcam.py
+
+Tests marked 'ffmpeg' are skipped when ffmpeg/libx265 aren't installed."""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "run"))
+import bmwcam  # noqa: E402
+
+HAVE_FFMPEG = shutil.which("ffmpeg") and "libx265" in bmwcam.ffmpeg_caps()["encoders"]
+
+
+def info(w=1920, h=1080, fps=30.0, dur=10.0, audio=False):
+    return {"width": w, "height": h, "fps": fps, "duration": dur, "codec": "h264", "has_audio": audio}
+
+
+class ParseTest(unittest.TestCase):
+    def test_basic(self):
+        c = bmwcam.parse_clip("/x/2026-10-07_08-27-18_Manual_Camera_Left.mp4")
+        self.assertEqual((c.stamp, c.event_type, c.camera), ("2026-10-07_08-27-18", "Manual", "Left"))
+        self.assertEqual(c.start.hour, 8)
+
+    def test_type_with_underscore_and_case(self):
+        c = bmwcam.parse_clip("2026-10-07_08-27-18_Theft_Attempt_camera_REAR.MP4")
+        self.assertEqual((c.event_type, c.camera), ("Theft_Attempt", "Rear"))
+
+    def test_rejects(self):
+        for name in ("2026-10-07_08-27-18_Manual_Camera_Top.mp4", "2026-13-07_08-27-18_Manual_Camera_Left.mp4",
+                     "2026-10-07_08-27-18_Camera_Left.mp4", "clip.mp4", "2026-10-07_08-27-18_Manual_Camera_Left.mov"):
+            self.assertIsNone(bmwcam.parse_clip(name), name)
+
+
+class GroupTest(unittest.TestCase):
+    def clips(self, *names):
+        return [bmwcam.parse_clip(n) for n in names]
+
+    def test_grouping(self):
+        sets = bmwcam.group_clips(self.clips(
+            "2026-10-07_08-27-18_Manual_Camera_Front.mp4",
+            "2026-10-07_08-27-19_Manual_Camera_Rear.mp4",       # 1 s skew, same set
+            "2026-10-07_08-27-18_Accident_Camera_Front.mp4",    # different type
+            "2026-10-07_08-28-18_Manual_Camera_Front.mp4",      # next recording
+            "2026-10-07_08-28-19_Manual_Camera_Front.mp4",      # same camera again -> new set
+        ), tolerance=2)
+        self.assertEqual([(s.event_type, s.cameras) for s in sets],
+                         [("Accident", ["Front"]), ("Manual", ["Front", "Rear"]),
+                          ("Manual", ["Front"]), ("Manual", ["Front"])])
+        self.assertEqual(sets[1].offset("Rear"), 1.0)
+        self.assertEqual(sets[1].output_relpath(),
+                         "BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4")
+
+
+class CommandTest(unittest.TestCase):
+    def setUp(self):
+        for k in list(os.environ):
+            if k.startswith("BMW_"):
+                del os.environ[k]
+
+    def build(self, cams, accel="software", infos=None):
+        s = bmwcam.group_clips([bmwcam.parse_clip(f"2026-10-07_08-27-18_Manual_Camera_{c}.mp4") for c in cams])[0]
+        infos = infos or {c: info() for c in cams}
+        cmd = bmwcam.build_command(s, infos, "out.mp4", accel)
+        return cmd, cmd[cmd.index("-filter_complex") + 1]
+
+    def test_quad_software(self):
+        cmd, fg = self.build(bmwcam.CAMERAS)
+        self.assertIn("xstack=inputs=4", fg)
+        self.assertIn("scale=960:540", fg)
+        self.assertIn("libx265", cmd)
+        self.assertIn("hvc1", cmd)
+
+    def test_three_has_black_tile(self):
+        _, fg = self.build(["Front", "Rear", "Left"])
+        self.assertIn("color=c=black:s=960x540", fg)
+        self.assertIn("xstack=inputs=4", fg)
+
+    def test_two_and_one(self):
+        _, fg = self.build(["Front", "Left"])
+        self.assertIn("hstack=inputs=2", fg)
+        _, fg = self.build(["Rear"])
+        self.assertTrue(fg.endswith("[vout]"))
+        self.assertNotIn("stack", fg)
+
+    def test_rkmpp(self):
+        cmd, fg = self.build(bmwcam.CAMERAS, accel="rkmpp")
+        self.assertEqual(cmd.count("-hwaccel"), 4)
+        self.assertIn("scale_rkrga=w=960:h=540:format=nv12,hwdownload,format=nv12", fg)
+        self.assertIn("hevc_rkmpp", cmd)
+
+    def test_aspect_padding_and_audio(self):
+        infos = {c: info() for c in bmwcam.CAMERAS}
+        infos["Left"] = info(640, 480)
+        infos["Rear"] = info(audio=True)
+        cmd, fg = self.build(bmwcam.CAMERAS, infos=infos)
+        self.assertIn("scale=720:540,pad=960:540", fg)
+        self.assertIn("1:a:0", cmd)
+
+    def test_layout_validation(self):
+        os.environ["BMW_COMPOSE_LAYOUT"] = "Front,Front;Left,Right"
+        with self.assertRaises(ValueError):
+            bmwcam.parse_layout()
+
+
+class InspectTest(unittest.TestCase):
+    def box(self, typ, payload=b"", size=None):
+        import struct
+        return struct.pack(">I4s", size if size is not None else 8 + len(payload), typ) + payload
+
+    def test_open_mdat_and_prealloc(self):
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(self.box(b"ftyp", b"isom" + b"\0" * 8) + self.box(b"mdat", b"x" * 100, size=0))
+        try:
+            r = bmwcam.inspect_mp4(f.name)
+            self.assertTrue(r["mdat_open"])
+            self.assertFalse(r["moov"])
+            self.assertFalse(r["complete"])
+            self.assertEqual(r["brand"], "isom")
+        finally:
+            os.unlink(f.name)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(self.box(b"ftyp", b"isom" + b"\0" * 8) + b"\0" * 8192)
+        try:
+            r = bmwcam.inspect_mp4(f.name)
+            self.assertTrue(r["tail_zero"])
+        finally:
+            os.unlink(f.name)
+
+    @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg")
+    def test_real_file_and_truncation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.mp4")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=2",
+                            "-c:v", "libx264", "-preset", "ultrafast", p], check=True)
+            r = bmwcam.inspect_mp4(p)
+            self.assertTrue(r["complete"])
+            self.assertEqual(r["tracks"][0]["width"], 320)
+            self.assertEqual(r["tracks"][0]["fps"], 25.0)
+            with open(p, "r+b") as f:
+                f.truncate(os.path.getsize(p) // 2)
+            r = bmwcam.inspect_mp4(p)
+            self.assertFalse(r["complete"])
+            self.assertTrue(r["truncated"])
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg")
+class ComposeListTest(unittest.TestCase):
+    def test_compose_list(self):
+        os.environ["BMW_COMPOSE_ALLOW_SOFTWARE"] = "true"
+        os.environ["BMW_COMPOSE_TILE"] = "160x90"
+        with tempfile.TemporaryDirectory() as d:
+            root, store = os.path.join(d, "root"), os.path.join(d, "store")
+            os.makedirs(os.path.join(root, "BMWClips/Manual/2026-10-07"))
+            os.makedirs(store)
+            rels = []
+            for cam in ("Front", "Rear"):
+                name = f"2026-10-07_08-27-18_Manual_Camera_{cam}.mp4"
+                subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=1",
+                                "-c:v", "libx264", "-preset", "ultrafast", os.path.join(store, name)], check=True)
+                rel = f"BMWClips/Manual/2026-10-07/{name}"
+                os.symlink(os.path.join(store, name), os.path.join(root, rel))
+                rels.append(rel)
+            lst = os.path.join(d, "list")
+            with open(lst, "w") as f:
+                f.write("SavedClips/2026-10-07_08-00-00/front.mp4\n" + "\n".join(rels) + "\n")
+            out_root, out_list, mp = (os.path.join(d, x) for x in ("out", "outlist", "map"))
+            rc = bmwcam.main(["compose-list", "--root", root, "--list", lst, "--out-root", out_root,
+                              "--out-list", out_list, "--map", mp, "--accel", "software"])
+            self.assertEqual(rc, 0)
+            composite = "BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4"
+            self.assertEqual(open(out_list).read().split(), [composite])
+            self.assertEqual(sorted(l.split("\t")[1] for l in open(mp).read().splitlines()), sorted(rels))
+            self.assertTrue(bmwcam.inspect_mp4(os.path.join(out_root, composite))["complete"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

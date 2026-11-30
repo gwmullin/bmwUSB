@@ -1,0 +1,804 @@
+#!/usr/bin/env python3
+"""bmwcam - BMW Drive Recorder clip tooling for bmwUSB.
+
+The BMW Drive Recorder writes one file per camera per recording, e.g.
+
+    2026-10-07_08-27-18_Manual_Camera_Left.mp4
+    <date>_____<time>___<type>_Camera_<position>.mp4
+
+Positions are Front, Rear, Left and Right; each one is optional (the driver
+chooses which cameras record).  <type> is "Manual" for a manually started
+recording; the car also records on theft attempts and accidents (the exact
+type strings for those are still to be confirmed against real footage, so any
+token is accepted and passed through).
+
+This module groups the per-camera files of one recording into a "clip set"
+and re-encodes the set into a single H.265 video: a 2x2 grid when 3 or 4
+cameras are present, side by side for 2, and a plain re-encode for 1.
+
+On the Radxa Zero 3W (RK3566) the hardware path uses the Rockchip MPP
+decoder/encoder and the RGA scaler through ffmpeg-rockchip
+(https://github.com/nyanmisaka/ffmpeg-rockchip).  When those aren't available
+it falls back to libx265 (slow on the A55 cores; disabled for the automatic
+archive step unless BMW_COMPOSE_ALLOW_SOFTWARE=true).
+
+Subcommands:
+    scan DIR...           list the clip sets found under DIR(s)
+    inspect FILE...       dump MP4 box structure (works on partial files)
+    compose PATH... -o D  build composites for the clip sets in PATH(s)
+    compose-list ...      archiveloop entry point (see run/archiveloop)
+    doctor                check ffmpeg / MPP / RGA support and benchmark
+
+Only the Python standard library is used; ffmpeg/ffprobe must be on PATH
+(or set BMW_FFMPEG / BMW_FFPROBE).
+"""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+CAMERAS = ("Front", "Rear", "Left", "Right")
+
+# date _ time _ type _Camera_ position .mp4   (type may itself contain "_")
+FILENAME_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})_(?P<time>\d{2}-\d{2}-\d{2})_"
+    r"(?P<type>.+?)_Camera_(?P<camera>front|rear|left|right)\.mp4$",
+    re.IGNORECASE,
+)
+
+# Same pattern for find(1) -regextype posix-extended -iregex (whole path).
+FIND_REGEX = (r".*/[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_"
+              r"[^/]+_Camera_(Front|Rear|Left|Right)\.mp4")
+
+DEFAULT_LAYOUT = "Front,Rear;Left,Right"
+
+
+def env(name, default=None):
+    value = os.environ.get(name)
+    return default if value in (None, "") else value
+
+
+def log(*parts):
+    stamp = datetime.datetime.now().strftime("%a %b %d %H:%M:%S %Z %Y").replace("  ", " ")
+    print(f"{stamp}: bmwcam:", *parts, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Filenames and grouping
+# ---------------------------------------------------------------------------
+
+class Clip:
+    __slots__ = ("path", "rel", "start", "event_type", "camera", "stamp")
+
+    def __init__(self, path, rel, start, event_type, camera, stamp):
+        self.path = path            # path used to open the file
+        self.rel = rel              # path as given (e.g. relative to an archive root)
+        self.start = start          # datetime from the filename (car local time)
+        self.event_type = event_type
+        self.camera = camera        # one of CAMERAS
+        self.stamp = stamp          # "YYYY-MM-DD_HH-MM-SS" as in the filename
+
+    def __repr__(self):
+        return f"Clip({self.stamp} {self.event_type} {self.camera})"
+
+
+def parse_clip(path, rel=None):
+    """Return a Clip for a BMW-named file, or None if the name doesn't match."""
+    m = FILENAME_RE.match(os.path.basename(path))
+    if not m:
+        return None
+    try:
+        start = datetime.datetime.strptime(m["date"] + "_" + m["time"], "%Y-%m-%d_%H-%M-%S")
+    except ValueError:
+        return None
+    camera = m["camera"].capitalize()
+    return Clip(path, rel if rel is not None else path, start, m["type"], camera,
+                m["date"] + "_" + m["time"])
+
+
+class ClipSet:
+    """All camera files belonging to one recording."""
+
+    def __init__(self, event_type):
+        self.event_type = event_type
+        self.clips = {}             # camera -> Clip
+
+    @property
+    def start(self):
+        return min(c.start for c in self.clips.values())
+
+    @property
+    def stamp(self):
+        return min(self.clips.values(), key=lambda c: c.start).stamp
+
+    @property
+    def cameras(self):
+        return [c for c in CAMERAS if c in self.clips]
+
+    def offset(self, camera):
+        """Seconds this camera started after the earliest camera of the set."""
+        return (self.clips[camera].start - self.start).total_seconds()
+
+    def output_relpath(self):
+        date = self.stamp[:10]
+        return f"BMWComposed/{self.event_type}/{date}/{self.stamp}_{self.event_type}_Composite.mp4"
+
+    def __repr__(self):
+        return f"ClipSet({self.stamp} {self.event_type} {'+'.join(self.cameras)})"
+
+
+def group_clips(clips, tolerance=None):
+    """Group clips into ClipSets.
+
+    Files of the same event type whose filename timestamps are within
+    `tolerance` seconds of the set's first file belong together, as long as
+    the camera isn't already in the set (cameras may not start in exactly
+    the same second).
+    """
+    if tolerance is None:
+        tolerance = float(env("BMW_GROUP_TOLERANCE", "2"))
+    sets = []
+    open_sets = {}                  # event_type -> current ClipSet
+    for clip in sorted(clips, key=lambda c: (c.event_type.lower(), c.start, CAMERAS.index(c.camera))):
+        key = clip.event_type.lower()
+        cur = open_sets.get(key)
+        if (cur is None or clip.camera in cur.clips
+                or (clip.start - cur.start).total_seconds() > tolerance):
+            cur = ClipSet(clip.event_type)
+            sets.append(cur)
+            open_sets[key] = cur
+        cur.clips[clip.camera] = clip
+    sets.sort(key=lambda s: (s.start, s.event_type))
+    return sets
+
+
+def find_clips(paths):
+    """Find BMW-named files under the given files/directories."""
+    clips = []
+    for p in paths:
+        if os.path.isdir(p):
+            for dirpath, dirnames, filenames in os.walk(p, followlinks=True):
+                dirnames.sort()
+                for name in sorted(filenames):
+                    c = parse_clip(os.path.join(dirpath, name))
+                    if c:
+                        clips.append(c)
+        else:
+            c = parse_clip(p)
+            if c:
+                clips.append(c)
+    return clips
+
+
+# ---------------------------------------------------------------------------
+# MP4 structure inspection (no ffprobe needed; tolerant of partial files)
+# ---------------------------------------------------------------------------
+
+CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf",
+              b"mvex", b"moof", b"traf", b"udta"}
+
+
+def _fourcc(t):
+    try:
+        s = t.decode("ascii")
+        if s.isprintable():
+            return s
+    except UnicodeDecodeError:
+        pass
+    return "0x" + t.hex()
+
+
+def iter_boxes(read_at, start, end):
+    """Yield (type, offset, size, header_len, flags) for boxes in [start, end).
+
+    read_at(offset, n) returns up to n bytes.  flags is a set containing
+    'open' (size field 0: runs to end of file, typical of a writer that will
+    patch the size on close), 'truncated' (box extends past `end`) or
+    'corrupt' (impossible size; iteration stops).
+    """
+    pos = start
+    while pos + 8 <= end:
+        hdr = read_at(pos, 16)
+        if len(hdr) < 8:
+            return
+        size, typ = struct.unpack(">I4s", hdr[:8])
+        hlen = 8
+        flags = set()
+        if size == 1:
+            if len(hdr) < 16:
+                yield typ, pos, end - pos, hlen, {"truncated"}
+                return
+            size = struct.unpack(">Q", hdr[8:16])[0]
+            hlen = 16
+        elif size == 0:
+            size = end - pos
+            flags.add("open")
+        if size < hlen:
+            yield typ, pos, end - pos, hlen, {"corrupt"}
+            return
+        if pos + size > end:
+            flags.add("truncated")
+        yield typ, pos, size, hlen, flags
+        pos += size
+
+
+def _parse_trak(buf, start, end):
+    info = {}
+
+    def rd(off, n):
+        return buf[off:off + n]
+
+    def walk(s, e):
+        for typ, off, size, hlen, _ in iter_boxes(rd, s, e):
+            body = off + hlen
+            box_end = min(off + size, e)
+            if typ in (b"mdia", b"minf", b"stbl"):
+                walk(body, box_end)
+            elif typ == b"mdhd":
+                ver = buf[body]
+                if ver == 1:
+                    ts, dur = struct.unpack(">IQ", buf[body + 20:body + 32])
+                else:
+                    ts, dur = struct.unpack(">II", buf[body + 12:body + 20])
+                info["timescale"] = ts
+                info["duration_s"] = round(dur / ts, 3) if ts else None
+            elif typ == b"hdlr":
+                info["handler"] = _fourcc(buf[body + 8:body + 12])
+            elif typ == b"stsd":
+                entry = body + 8
+                if entry + 8 <= box_end:
+                    info["codec"] = _fourcc(buf[entry + 4:entry + 8])
+                    if info.get("handler") == "vide" and entry + 36 <= box_end:
+                        w, h = struct.unpack(">HH", buf[entry + 32:entry + 36])
+                        info["width"], info["height"] = w, h
+            elif typ == b"stts":
+                count = struct.unpack(">I", buf[body + 4:body + 8])[0]
+                samples = 0
+                p = body + 8
+                for _ in range(count):
+                    if p + 8 > box_end:
+                        break
+                    n, _delta = struct.unpack(">II", buf[p:p + 8])
+                    samples += n
+                    p += 8
+                info["samples"] = samples
+
+    walk(start, end)
+    if info.get("handler") == "vide" and info.get("samples") and info.get("duration_s"):
+        info["fps"] = round(info["samples"] / info["duration_s"], 3)
+    return info
+
+
+def inspect_mp4(path, max_moov=64 * 1024 * 1024):
+    """Describe the top-level structure of a (possibly incomplete) MP4."""
+    st = os.stat(path)
+    size = st.st_size
+    result = {"size": size, "boxes": [], "brand": None, "moov": False,
+              "moov_before_mdat": None, "fragmented": False, "moof_count": 0,
+              "mdat_open": False, "truncated": False, "complete": False,
+              "tail_zero": False, "tracks": []}
+    if size == 0:
+        return result
+    with open(path, "rb") as f:
+        def read_at(off, n):
+            f.seek(off)
+            return f.read(n)
+
+        seen_mdat = False
+        boxes = result["boxes"]
+        for typ, off, bsize, hlen, flags in iter_boxes(read_at, 0, size):
+            name = _fourcc(typ)
+            rec = {"type": name, "offset": off, "size": bsize}
+            if flags:
+                rec["flags"] = sorted(flags)
+            # keep the record small for fragmented files: first 16 + last box
+            if len(boxes) < 16:
+                boxes.append(rec)
+            else:
+                result["boxes_omitted"] = result.get("boxes_omitted", 0) + 1
+                result["last_box"] = rec
+            if flags & {"truncated", "corrupt"}:
+                result["truncated"] = True
+            if typ == b"ftyp":
+                result["brand"] = _fourcc(read_at(off + hlen, 4))
+            elif typ == b"mdat":
+                seen_mdat = True
+                if flags & {"open", "truncated"}:
+                    result["mdat_open"] = True
+            elif typ == b"moof":
+                result["moof_count"] += 1
+                result["fragmented"] = True
+            elif typ == b"moov":
+                result["moov"] = True
+                result["moov_before_mdat"] = not seen_mdat
+                if "truncated" not in flags and bsize <= max_moov:
+                    buf = read_at(off, bsize)
+                    for t2, o2, s2, h2, _ in iter_boxes(lambda o, n: buf[o:o + n], hlen, bsize):
+                        if t2 == b"mvex":
+                            result["fragmented"] = True
+                        elif t2 == b"mvhd":
+                            b = o2 + h2
+                            if buf[b] == 1:
+                                ts, dur = struct.unpack(">IQ", buf[b + 20:b + 32])
+                            else:
+                                ts, dur = struct.unpack(">II", buf[b + 12:b + 20])
+                            result["duration_s"] = round(dur / ts, 3) if ts else None
+                        elif t2 == b"trak":
+                            result["tracks"].append(_parse_trak(buf, o2 + h2, o2 + s2))
+        tail = read_at(max(0, size - 4096), 4096)
+        result["tail_zero"] = bool(tail) and not tail.strip(b"\0")
+    result["complete"] = result["moov"] and not result["truncated"] and not result["mdat_open"]
+    return result
+
+
+# ---------------------------------------------------------------------------
+# ffmpeg capabilities
+# ---------------------------------------------------------------------------
+
+FFMPEG = env("BMW_FFMPEG", "ffmpeg")
+FFPROBE = env("BMW_FFPROBE", "ffprobe")
+_caps = None
+
+
+def ffmpeg_caps():
+    """Return {'encoders': set, 'decoders': set, 'filters': set, 'version': str}."""
+    global _caps
+    if _caps is not None:
+        return _caps
+    caps = {"encoders": set(), "decoders": set(), "filters": set(), "hwaccels": set(), "version": None}
+    try:
+        for kind in ("encoders", "decoders", "filters"):
+            out = subprocess.run([FFMPEG, "-hide_banner", "-" + kind], capture_output=True,
+                                 text=True, timeout=30).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and not line.startswith(" ="):
+                    caps[kind].add(parts[1])
+        out = subprocess.run([FFMPEG, "-hide_banner", "-hwaccels"], capture_output=True,
+                             text=True, timeout=30).stdout
+        caps["hwaccels"] = {l.strip() for l in out.splitlines()[1:] if l.strip()}
+        out = subprocess.run([FFMPEG, "-version"], capture_output=True, text=True, timeout=30).stdout
+        caps["version"] = out.splitlines()[0] if out else None
+    except (OSError, subprocess.SubprocessError) as e:
+        caps["error"] = str(e)
+    _caps = caps
+    return caps
+
+
+def choose_accel(requested=None):
+    """Pick 'rkmpp' (MPP decode + RGA scale + MPP encode), 'rkmpp-enc'
+    (software decode/scale, MPP encode) or 'software' (libx265)."""
+    requested = requested or env("BMW_COMPOSE_ACCEL", "auto")
+    caps = ffmpeg_caps()
+    full = ("hevc_rkmpp" in caps["encoders"] and "scale_rkrga" in caps["filters"]
+            and "rkmpp" in caps["hwaccels"])
+    enc = "hevc_rkmpp" in caps["encoders"]
+    if requested == "auto":
+        return "rkmpp" if full else "rkmpp-enc" if enc else "software"
+    if requested == "rkmpp" and not full:
+        raise RuntimeError("rkmpp requested but ffmpeg lacks hevc_rkmpp/scale_rkrga/rkmpp hwaccel")
+    if requested == "rkmpp-enc" and not enc:
+        raise RuntimeError("rkmpp-enc requested but ffmpeg lacks hevc_rkmpp")
+    if requested == "software" and "libx265" not in caps["encoders"]:
+        raise RuntimeError("software requested but ffmpeg lacks libx265")
+    return requested
+
+
+def ffprobe(path):
+    """Return basic stream info, falling back to inspect_mp4 if ffprobe fails."""
+    info = {"width": None, "height": None, "fps": None, "duration": None,
+            "codec": None, "has_audio": False}
+    try:
+        out = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json",
+                              "-show_streams", "-show_format", path],
+                             capture_output=True, text=True, timeout=60)
+        data = json.loads(out.stdout or "{}")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        data = {}
+    for s in data.get("streams", []):
+        if s.get("codec_type") == "video" and info["width"] is None:
+            info["width"], info["height"] = s.get("width"), s.get("height")
+            info["codec"] = s.get("codec_name")
+            fr = s.get("avg_frame_rate") or s.get("r_frame_rate") or "0/0"
+            try:
+                n, d = (int(x) for x in fr.split("/"))
+                info["fps"] = n / d if d else None
+            except ValueError:
+                pass
+            if s.get("duration"):
+                info["duration"] = float(s["duration"])
+        elif s.get("codec_type") == "audio":
+            info["has_audio"] = True
+    if info["duration"] is None and data.get("format", {}).get("duration"):
+        info["duration"] = float(data["format"]["duration"])
+    if info["width"] is None:
+        try:
+            mp4 = inspect_mp4(path)
+        except OSError:
+            mp4 = {"tracks": []}
+        for t in mp4["tracks"]:
+            if t.get("handler") == "vide":
+                info.update(width=t.get("width"), height=t.get("height"), fps=t.get("fps"),
+                            duration=t.get("duration_s"), codec=t.get("codec"))
+            elif t.get("handler") == "soun":
+                info["has_audio"] = True
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Composite command
+# ---------------------------------------------------------------------------
+
+def parse_layout(spec=None):
+    spec = spec or env("BMW_COMPOSE_LAYOUT", DEFAULT_LAYOUT)
+    rows = [[c.strip().capitalize() for c in row.split(",") if c.strip()] for row in spec.split(";")]
+    flat = [c for row in rows for c in row]
+    if len(rows) != 2 or any(len(r) != 2 for r in rows) or sorted(flat) != sorted(CAMERAS):
+        raise ValueError(f"layout must be 2 rows of 2 using each of {CAMERAS} once: {spec!r}")
+    return rows
+
+
+def _even(x):
+    return max(2, int(x) // 2 * 2)
+
+
+def tile_size(infos):
+    spec = env("BMW_COMPOSE_TILE", "960x540").lower()
+    if spec == "native":
+        return (_even(max(i["width"] or 0 for i in infos) or 960),
+                _even(max(i["height"] or 0 for i in infos) or 540))
+    w, h = spec.split("x")
+    return _even(w), _even(h)
+
+
+def fit(iw, ih, tw, th):
+    if not iw or not ih:
+        return tw, th
+    s = min(tw / iw, th / ih)
+    return _even(iw * s), _even(ih * s)
+
+
+def build_command(clipset, infos, out_path, accel):
+    """Return the ffmpeg argv for one ClipSet.  infos: camera -> ffprobe()."""
+    cams = clipset.cameras
+    rows = parse_layout()
+    if len(cams) >= 3:
+        slots = [c for row in rows for c in row]          # 2x2, blanks for missing
+    else:
+        slots = [c for row in rows for c in row if c in cams]
+    tw, th = tile_size(list(infos.values()))
+    first = infos[cams[0]]
+    fps = float(env("BMW_COMPOSE_FPS", "0")) or round(first["fps"] or 30, 3)
+    total = max((infos[c]["duration"] or 0) + clipset.offset(c) for c in cams) or None
+    pix = "nv12" if accel.startswith("rkmpp") else "yuv420p"
+
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", env("BMW_FFMPEG_LOGLEVEL", "error")]
+    input_index = {}
+    for cam in cams:
+        if accel == "rkmpp":
+            cmd += ["-hwaccel", "rkmpp", "-hwaccel_output_format", "drm_prime"]
+        cmd += ["-i", clipset.clips[cam].path]
+        input_index[cam] = len(input_index)
+
+    chains = []
+    labels = []
+    for n, cam in enumerate(slots):
+        label = f"v{n}"
+        labels.append(f"[{label}]")
+        if cam not in cams:
+            chains.append(f"color=c=black:s={tw}x{th}:r={fps}"
+                          + (f":d={total:.3f}" if total else "") + f",format={pix}[{label}]")
+            continue
+        info = infos[cam]
+        fw, fh = fit(info["width"], info["height"], tw, th)
+        steps = []
+        if accel == "rkmpp":
+            steps.append(f"scale_rkrga=w={fw}:h={fh}:format=nv12")
+            steps.append("hwdownload")
+            steps.append("format=nv12")
+        else:
+            steps.append(f"scale={fw}:{fh}")
+        if (fw, fh) != (tw, th):
+            steps.append(f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=black")
+        steps.append("setsar=1")
+        steps.append("setpts=PTS-STARTPTS")
+        steps.append(f"fps={fps}")
+        off = clipset.offset(cam)
+        if off > 0:
+            steps.append(f"tpad=start_duration={off:.3f}:color=black")
+        steps.append(f"format={pix}")
+        chains.append(f"[{input_index[cam]}:v]" + ",".join(steps) + f"[{label}]")
+
+    if len(slots) == 4:
+        chains.append("".join(labels) + "xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[vout]")
+    elif len(slots) == 2:
+        chains.append("".join(labels) + "hstack=inputs=2[vout]")
+    else:
+        chains[-1] = chains[-1].rsplit("[", 1)[0] + "[vout]"
+
+    cmd += ["-filter_complex", ";".join(chains), "-map", "[vout]"]
+
+    audio_cam = next((c for c in cams if infos[c]["has_audio"]), None)
+    if audio_cam is not None and env("BMW_COMPOSE_AUDIO", "true") == "true":
+        cmd += ["-map", f"{input_index[audio_cam]}:a:0", "-c:a", "aac", "-b:a", "96k"]
+
+    gop = str(max(1, round(fps * 2)))
+    if accel.startswith("rkmpp"):
+        cmd += ["-c:v", "hevc_rkmpp", "-b:v", env("BMW_COMPOSE_BITRATE", "8M"), "-g", gop]
+    else:
+        cmd += ["-c:v", "libx265", "-preset", env("BMW_COMPOSE_X265_PRESET", "ultrafast"),
+                "-crf", env("BMW_COMPOSE_CRF", "26"), "-g", gop, "-x265-params", "log-level=error"]
+    cmd += shlex.split(env("BMW_COMPOSE_EXTRA_ARGS", ""))
+    if total:
+        cmd += ["-t", f"{total:.3f}"]
+    title = f"{clipset.stamp.replace('_', ' ', 1)} {clipset.event_type}"
+    cmd += ["-tag:v", "hvc1", "-movflags", "+faststart",
+            "-metadata", f"title={title}",
+            "-metadata", f"comment=bmwUSB composite; cameras={','.join(cams)}; layout={','.join(slots)}",
+            "-f", "mp4", out_path]
+    return cmd
+
+
+def compose_set(clipset, out_path, accel=None, dry_run=False):
+    """Compose one ClipSet into out_path.  Returns a stats dict."""
+    accel = choose_accel(accel)
+    infos = {c: ffprobe(clipset.clips[c].path) for c in clipset.cameras}
+    bad = [c for c, i in infos.items() if not i["width"]]
+    if bad:
+        raise RuntimeError(f"unreadable input(s) for {clipset}: {', '.join(bad)} "
+                           "(incomplete recording? see 'bmwcam.py inspect')")
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    tmp = out_path + ".partial"
+    cmd = build_command(clipset, infos, tmp, accel)
+    stats = {"set": repr(clipset), "accel": accel, "cameras": clipset.cameras,
+             "inputs": {c: infos[c] for c in clipset.cameras}, "command": cmd}
+    if dry_run:
+        print(shlex.join(cmd))
+        return stats
+    log(f"composing {clipset} -> {out_path} ({accel})")
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    elapsed = time.monotonic() - t0
+    if proc.returncode != 0:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise RuntimeError(f"ffmpeg failed ({proc.returncode}) for {clipset}: {proc.stderr.strip()[-2000:]}")
+    os.replace(tmp, out_path)
+    out_info = ffprobe(out_path)
+    duration = out_info["duration"] or 0
+    stats.update(elapsed_s=round(elapsed, 2), duration_s=duration,
+                 speed=round(duration / elapsed, 2) if elapsed else None,
+                 out_size=os.path.getsize(out_path), output=out_info)
+    log(f"composed {clipset}: {duration:.1f}s of video in {elapsed:.1f}s "
+        f"({stats['speed']}x realtime), {stats['out_size'] / 1e6:.1f} MB")
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def cmd_scan(args):
+    sets = group_clips(find_clips(args.paths))
+    if args.json:
+        print(json.dumps([{"stamp": s.stamp, "type": s.event_type, "cameras": s.cameras,
+                           "offsets": {c: s.offset(c) for c in s.cameras},
+                           "files": {c: s.clips[c].path for c in s.cameras}} for s in sets], indent=1))
+        return 0
+    types = {}
+    for s in sets:
+        types[s.event_type] = types.get(s.event_type, 0) + 1
+        offs = ", ".join(f"{c}+{s.offset(c):.0f}s" for c in s.cameras if s.offset(c))
+        print(f"{s.stamp}  {s.event_type:<12} {'+'.join(s.cameras):<24} {offs}")
+    print(f"{len(sets)} clip set(s); event types: "
+          + (", ".join(f"{t}={n}" for t, n in sorted(types.items())) or "none"), file=sys.stderr)
+    return 0
+
+
+def cmd_inspect(args):
+    for p in args.files:
+        r = inspect_mp4(p)
+        if not args.verbose:
+            r.pop("boxes")
+        print(json.dumps({"file": p, **r}, indent=None if args.compact else 1))
+    return 0
+
+
+def cmd_compose(args):
+    sets = group_clips(find_clips(args.paths))
+    if not sets:
+        log("no BMW clips found")
+        return 1
+    failures = 0
+    all_stats = []
+    for s in sets:
+        out = os.path.join(args.output, s.output_relpath() if args.tree else os.path.basename(s.output_relpath()))
+        if os.path.exists(out) and not args.force:
+            log(f"skipping {s}: {out} exists")
+            continue
+        try:
+            all_stats.append(compose_set(s, out, args.accel, args.dry_run))
+        except RuntimeError as e:
+            log(str(e))
+            failures += 1
+    if args.stats_json:
+        with open(args.stats_json, "w") as f:
+            json.dump(all_stats, f, indent=1)
+    return 1 if failures else 0
+
+
+def cmd_compose_list(args):
+    """archiveloop entry point.
+
+    Reads the archive candidate list (paths relative to --root), composes
+    every BMW clip set in it into --out-root, then writes:
+      --out-list : every finished composite under --out-root (relative), so
+                   leftovers from an interrupted earlier run are uploaded too
+      --map      : "<composite>\t<source>" for each source of a composite
+    """
+    budget = float(args.max_seconds or env("BMW_COMPOSE_MAX_SECONDS", "0") or 0)
+    t_start = time.monotonic()
+    try:
+        accel = choose_accel(args.accel)
+    except RuntimeError as e:
+        log(str(e))
+        accel = None
+    if accel == "software" and env("BMW_COMPOSE_ALLOW_SOFTWARE", "false") != "true":
+        log("no hardware HEVC encoder (hevc_rkmpp) found; skipping composites. "
+            "Set BMW_COMPOSE_ALLOW_SOFTWARE=true to use libx265 (slow).")
+        accel = None
+
+    clips = []
+    with open(args.list) as f:
+        for line in f:
+            rel = line.rstrip("\n")
+            c = parse_clip(rel, rel=rel)
+            if c:
+                c.path = os.path.join(args.root, rel)
+                clips.append(c)
+    sets = group_clips(clips)
+    log(f"{len(clips)} BMW file(s) in {len(sets)} clip set(s) to compose")
+
+    mapping = []
+    if accel:
+        for s in sets:
+            if budget and time.monotonic() - t_start > budget:
+                log(f"compose time budget of {budget:.0f}s used up; remaining sets wait for next archive run")
+                break
+            rel_out = s.output_relpath()
+            out = os.path.join(args.out_root, rel_out)
+            try:
+                if os.path.exists(out) and inspect_mp4(out)["complete"]:
+                    log(f"{rel_out} already composed")
+                else:
+                    compose_set(s, out, accel)
+                mapping += [(rel_out, s.clips[c].rel) for c in s.cameras]
+            except (RuntimeError, OSError) as e:
+                log(str(e))
+
+    with open(args.map, "w") as f:
+        for out, src in mapping:
+            f.write(f"{out}\t{src}\n")
+    finished = []
+    if os.path.isdir(args.out_root):
+        for dirpath, _, filenames in os.walk(args.out_root):
+            for name in filenames:
+                if name.endswith(".mp4"):
+                    finished.append(os.path.relpath(os.path.join(dirpath, name), args.out_root))
+                elif name.endswith(".partial"):
+                    os.unlink(os.path.join(dirpath, name))
+    with open(args.out_list, "w") as f:
+        for rel in sorted(finished):
+            f.write(rel + "\n")
+    log(f"{len(finished)} composite(s) ready to upload")
+    return 0
+
+
+def cmd_doctor(args):
+    ok = True
+    try:
+        model = open("/sys/firmware/devicetree/base/model").read().strip("\0\n")
+    except OSError:
+        model = "unknown"
+    print(f"board:        {model}")
+    for dev in ("/dev/mpp_service", "/dev/rga", "/dev/dri/renderD128"):
+        print(f"{dev + ':':<14}{'present' if os.path.exists(dev) else 'MISSING'}")
+    caps = ffmpeg_caps()
+    print(f"ffmpeg:       {caps.get('version') or caps.get('error') or 'not found'}")
+    for kind, names in (("encoders", ("hevc_rkmpp", "h264_rkmpp", "libx265")),
+                        ("decoders", ("h264_rkmpp", "hevc_rkmpp")),
+                        ("filters", ("scale_rkrga", "overlay_rkrga", "xstack")),
+                        ("hwaccels", ("rkmpp",))):
+        print(f"{kind + ':':<14}" + "  ".join(f"{n}={'yes' if n in caps[kind] else 'no'}" for n in names))
+    try:
+        accel = choose_accel(args.accel)
+    except RuntimeError as e:
+        print(f"accel:        ERROR {e}")
+        return 1
+    print(f"accel:        {accel}")
+    if accel == "software":
+        print("              (no hardware encoder - see doc/BMW.md for building ffmpeg-rockchip)")
+        ok = False
+    if args.no_bench:
+        return 0 if ok else 1
+    # Benchmark: four synthetic 1080p H.264 camera files -> composite.
+    with tempfile.TemporaryDirectory() as d:
+        secs = str(args.bench_seconds)
+        log(f"generating {secs}s synthetic 1080p camera files for benchmark...")
+        enc = "h264_rkmpp" if "h264_rkmpp" in caps["encoders"] else "libx264"
+        for cam in CAMERAS:
+            p = os.path.join(d, f"2026-01-01_00-00-00_Manual_Camera_{cam}.mp4")
+            r = subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i",
+                                f"testsrc2=s=1920x1080:r=30:d={secs}", "-c:v", enc,
+                                "-b:v", "8M", "-pix_fmt", "yuv420p", p], capture_output=True, text=True)
+            if r.returncode:
+                print(f"benchmark input generation failed: {r.stderr.strip()[-500:]}")
+                return 1
+        s = group_clips(find_clips([d]))[0]
+        try:
+            st = compose_set(s, os.path.join(d, "out.mp4"), accel)
+        except RuntimeError as e:
+            print(f"benchmark FAILED: {e}")
+            return 1
+        print(f"benchmark:    4x1080p30 -> {st['output']['width']}x{st['output']['height']} "
+              f"{st['output']['codec']}: {st['speed']}x realtime ({st['elapsed_s']}s for {st['duration_s']}s)")
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("scan", help="list clip sets")
+    p.add_argument("paths", nargs="+")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_scan)
+
+    p = sub.add_parser("inspect", help="dump MP4 structure")
+    p.add_argument("files", nargs="+")
+    p.add_argument("-v", "--verbose", action="store_true", help="include the top-level box list")
+    p.add_argument("--compact", action="store_true", help="one JSON object per line")
+    p.set_defaults(func=cmd_inspect)
+
+    p = sub.add_parser("compose", help="build composites")
+    p.add_argument("paths", nargs="+", help="BMW clip files or directories")
+    p.add_argument("-o", "--output", required=True, help="output directory")
+    p.add_argument("--tree", action="store_true", help="write BMWComposed/<type>/<date>/ subfolders")
+    p.add_argument("--accel", choices=("auto", "rkmpp", "rkmpp-enc", "software"))
+    p.add_argument("--force", action="store_true", help="overwrite existing outputs")
+    p.add_argument("-n", "--dry-run", action="store_true", help="print ffmpeg commands only")
+    p.add_argument("--stats-json", help="write per-set timing/probe stats here")
+    p.set_defaults(func=cmd_compose)
+
+    p = sub.add_parser("compose-list", help="archiveloop entry point")
+    p.add_argument("--root", required=True)
+    p.add_argument("--list", required=True)
+    p.add_argument("--out-root", required=True)
+    p.add_argument("--out-list", required=True)
+    p.add_argument("--map", required=True)
+    p.add_argument("--accel", choices=("auto", "rkmpp", "rkmpp-enc", "software"))
+    p.add_argument("--max-seconds", type=float)
+    p.set_defaults(func=cmd_compose_list)
+
+    p = sub.add_parser("doctor", help="check hardware video support")
+    p.add_argument("--accel", choices=("auto", "rkmpp", "rkmpp-enc", "software"))
+    p.add_argument("--no-bench", action="store_true")
+    p.add_argument("--bench-seconds", type=int, default=10)
+    p.set_defaults(func=cmd_doctor)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

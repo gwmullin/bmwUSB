@@ -83,6 +83,31 @@ export SHARE_PASSWORD='password'
 #export ARCHIVE_SENTRYCLIPS=false
 #export ARCHIVE_TRACKMODECLIPS=false
 
+# BMW Drive Recorder clips (<date>_<time>_<type>_Camera_<position>.mp4) are
+# archived by default (under BMWClips/<type>/<date>/ on the archive).
+#export ARCHIVE_BMWCLIPS=false
+#
+# Before upload, the cameras of each BMW recording are combined into one
+# H.265 video (2x2 grid for 3-4 cameras, side by side for 2), uploaded under
+# BMWComposed/<type>/<date>/. Needs ffmpeg with hevc_rkmpp (see doc/BMW.md);
+# without a hardware encoder this step is skipped unless software encoding
+# (libx265, much slower than realtime on the Radxa Zero 3W) is allowed.
+#export BMW_COMPOSE=false
+#export BMW_ARCHIVE_RAW=false            # upload only composites, not raw clips
+#export BMW_COMPOSE_ALLOW_SOFTWARE=true
+#export BMW_COMPOSE_LAYOUT="Front,Rear;Left,Right"   # 2x2 order, row by row
+#export BMW_COMPOSE_TILE=960x540         # per-camera tile size, or "native"
+#export BMW_COMPOSE_BITRATE=8M           # hardware encoder bitrate
+#export BMW_COMPOSE_CRF=26               # libx265 quality
+#export BMW_COMPOSE_MAX_SECONDS=1800     # time budget per archive run
+#export BMW_COMPOSE_EXTRA_ARGS=""        # extra ffmpeg output options
+#
+# Experimental: record how the car writes files to the drive, to work out
+# near-realtime re-encoding. Sessions go to /backingfiles/bmwprobe/sessions/.
+#export BMW_PROBE=true
+#export BMW_PROBE_INTERVAL=5             # seconds between snapshots
+#export BMW_PROBE_SAVE_PARTIALS_MB=2000  # keep copies of in-progress files
+
 # Notes on sd card and image sizes:
 #   * A 128 GB or larger sd card (or USB drive, when using Pi4) is recommended.
 #     The minimum supported size is 64 GB.
@@ -490,6 +515,9 @@ export TEMPERATURE_POSTARCHIVE=true
 # Uncomment and change if you want setup scripts to be pulled
 # from a different repo than github.com/marcone/teslausb
 # export REPO=marcone
+# and set this if the repository isn't named "teslausb", e.g. for
+# github.com/gwmullin/bmwUSB use REPO=gwmullin and REPO_NAME=bmwUSB
+# export REPO_NAME=teslausb
 
 # Uncomment and change if you want a different branch than main-dev
 # export BRANCH=main-dev

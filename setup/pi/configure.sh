@@ -370,6 +370,8 @@ function install_archive_scripts () {
   copy_script run/remountfs_rw "$install_path"
   copy_script run/awake_start "$install_path"
   copy_script run/awake_stop "$install_path"
+  copy_script run/bmwcam.py "$install_path"
+  copy_script run/bmw_probe.py "$install_path"
   log_progress "Installing archive module scripts"
   copy_script "$archive_module"/verify-and-configure-archive.sh /tmp
   copy_script "$archive_module"/archive-clips.sh "$install_path"
@@ -379,6 +381,23 @@ function install_archive_scripts () {
   if [ -n "${MUSIC_SHARE_NAME:+x}" ] && grep -E "cifs|nfs" <<< "$archive_module"
   then
     copy_script "$archive_module"/copy-music.sh "$install_path"
+  fi
+}
+
+# BMW clip tools need python3, plus ffmpeg/ffprobe for composites. A distro
+# ffmpeg only provides the slow libx265 path; see doc/BMW.md and
+# tools/install-ffmpeg-rockchip.sh for the hardware (MPP/RGA) build, which
+# installs to /usr/local and takes precedence.
+function install_bmw_dependencies () {
+  if ! command -v python3 &> /dev/null
+  then
+    log_progress "Installing python3"
+    DEBIAN_FRONTEND=noninteractive apt-get -y --force-yes install python3
+  fi
+  if ! command -v ffprobe &> /dev/null
+  then
+    log_progress "Installing ffmpeg"
+    DEBIAN_FRONTEND=noninteractive apt-get -y --force-yes install ffmpeg
   fi
 }
 
@@ -808,6 +827,7 @@ rm -rf /mutable/TeslaCam/RecentClips/event.json
 archive_module="$( get_archive_module )"
 log_progress "Using archive module: $archive_module"
 
+install_bmw_dependencies
 install_archive_scripts /root/bin "$archive_module"
 /tmp/verify-and-configure-archive.sh
 

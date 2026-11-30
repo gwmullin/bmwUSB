@@ -101,6 +101,21 @@ function make_links_for_snapshot {
     fi
     ln -sf "$f" "$track"
   done
+  # BMW Drive Recorder clips, named <date>_<time>_<type>_Camera_<position>.mp4,
+  # are linked into BMWClips/<type>/<date>/ wherever the car put them.
+  local bmw=/mutable/TeslaCam/BMWClips
+  local name
+  while IFS= read -r -d '' f
+  do
+    name=${f##*/}
+    if [[ "$name" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{2}-[0-9]{2}-[0-9]{2}_(.+)_[Cc][Aa][Mm][Ee][Rr][Aa]_ ]]
+    then
+      mkdir -p "$bmw/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"
+      ln -sf "${f/"$curmnt"/$finalmnt}" "$bmw/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"
+    fi
+  done < <(find "$curmnt" -regextype posix-extended -type f \
+             -iregex '.*/[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[^/]+_Camera_(Front|Rear|Left|Right)\.mp4' \
+             -print0)
   log "made all links for $curmnt"
   $restore_nullglob
 }

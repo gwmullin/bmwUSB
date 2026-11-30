@@ -4,3 +4,8 @@
 *.ipr
 *.iws
 .idea/
+__pycache__/
+
+# Sample dashcam footage and probe sessions: large, kept local only
+sample-footage/*
+!sample-footage/README.md

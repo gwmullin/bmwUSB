@@ -1004,6 +1004,7 @@ video {
           <div id="sequencelocation" style="margin-top:8px;margin-bottom:8px;"></div>
           <div id="segmentname" style="margin-top:8px;margin-bottom:8px;"></div>
           <div id="bmwcomposite" style="margin-top:8px;margin-bottom:8px;"></div>
+          <div id="playbackerror" style="margin-top:8px;margin-bottom:8px;color:#f88;"></div>
           <div style="margin-top:8px;">
             <span id="currenttime"></span><span id="totaltime"></span>
             <div id="debuginfo" style="margin-top:20px;"></div>
@@ -2104,6 +2105,14 @@ class VideoSegment {
     if (this.activevideoelems.length == this.numangles) {
       log("all videos loaded. Longest: " + this.longestvideoelem.id + ": " + this.longestvideoelem.duration);
       this.readytoplay = true;
+      /* Browsers only let a video with sound start from a user gesture, and
+         only the longest video is started by the play button; the others
+         start from timeupdate. So keep the sound on the longest one only
+         (BMW clips have audio, Tesla clips don't), which also avoids
+         playing several copies of the same cabin audio. */
+      for (var vid of this.activevideoelems) {
+        vid.muted = (vid != this.longestvideoelem);
+      }
       this.longestvideoelem.ontimeupdate = this.onTimeUpdate;
       for (var vid of this.activevideoelems) {
         vid.onended=this.onVideoEnded;
@@ -2155,7 +2164,7 @@ class VideoSegment {
       for (var vid of this.activevideoelems) {
         if (vid != elem && vid.paused && !vid.ended && elem.currentTime > (elem.duration - vid.duration)) {
           log("starting vid");
-          vid.play();
+          playVideo(vid);
         }
       }
     } else {
@@ -2270,7 +2279,17 @@ class VideoSegment {
   play() {
     if (this.readytoplay == true) {
       log("direct play");
-      this.longestvideoelem.play();
+      clearPlaybackError();
+      playVideo(this.longestvideoelem);
+      /* start the others now too, while we're still in the user's click,
+         unless they're shorter and so start later (aligned at the end) */
+      var longest = this.longestvideoelem;
+      for (var vid of this.activevideoelems) {
+        if (vid != longest && vid.paused && !vid.ended &&
+            longest.currentTime >= (longest.duration - vid.duration) - 0.25) {
+          playVideo(vid);
+        }
+      }
       return;
     }
     log("deferred play");
@@ -2723,6 +2742,41 @@ var canvaselems = [
   document.getElementById('rightpillarviewfreeze'),
   document.getElementById('backviewfreeze')
 ];
+
+function clearPlaybackError() {
+  document.getElementById('playbackerror').textContent = "";
+}
+
+/* play() a video, retrying muted if the browser refuses because it has
+   sound and wasn't started by a user gesture */
+function playVideo(vid) {
+  var promise = vid.play();
+  if (promise == undefined) {
+    return;
+  }
+  promise.catch(function(e) {
+    if (e.name == "AbortError") {
+      return;     // interrupted by a pause or a new source, not an error
+    }
+    log("play() failed for " + vid.id + ": " + e.name + " " + e.message);
+    if (e.name == "NotAllowedError" && !vid.muted) {
+      vid.muted = true;
+      vid.play().catch(function(e2) { showPlaybackError(vid, e2); });
+    } else {
+      showPlaybackError(vid, e);
+    }
+  });
+}
+
+function showPlaybackError(vid, e) {
+  if (e.name == "AbortError") {
+    return;
+  }
+  var d = document.getElementById('playbackerror');
+  var name = vid.id.replace("view", "").replace("repeater", "").replace("back", "rear");
+  d.textContent = (d.textContent ? d.textContent + " " : "") +
+      "Couldn't play " + name + " camera: " + e.name + (e.message ? " (" + e.message + ")" : "") + ".";
+}
 
 function freezeVideoElems() {
   for (var i=0; i < 6;i++) {

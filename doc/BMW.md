@@ -126,6 +126,11 @@ the Tesla ones. Recordings are listed by day, one entry per recording, with
 the event type shown when it isn't `Manual`. Selecting one plays all of its
 cameras together: Front in the front tile, Rear in the rear tile, Left and
 Right in the side tiles. The timeline uses the recording's real length.
+Only one camera plays sound (the longest, which the play button starts);
+the others are muted. Browsers such as Safari refuse to start a video with
+sound unless it's started directly by a click, and the other cameras start
+from the player rather than the click. If a camera still can't start, the
+reason is shown under the clip's time.
 
 If the board has the recording's composite, a **Combined video** link opens
 it, marked "(uploaded)" or "(not uploaded yet)". Recordings whose raw clips

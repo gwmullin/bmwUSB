@@ -3,6 +3,8 @@
 bmwUSB adapts teslausb to the BMW Drive Recorder, running on a Radxa Zero 3W
 (RK3566). The car writes to the emulated USB drive as before; this document
 covers what's different for BMW footage.
+For how the system as a whole works (snapshots, the archive loop, every
+component), see [Architecture.md](Architecture.md).
 
 ## File naming
 

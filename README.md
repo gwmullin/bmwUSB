@@ -1,6 +1,34 @@
-# teslausb
+# bmwUSB
 
-## Intro
+bmwUSB is a fork of [teslausb](https://github.com/marcone/teslausb) that adds
+support for the **BMW Drive Recorder**, targeting the Radxa Zero 3W (RK3566).
+It keeps all of teslausb's Tesla features, and additionally:
+
+- archives BMW Drive Recorder clips (`<date>_<time>_<type>_Camera_<position>.mp4`)
+  grouped by event type and date
+- combines the cameras of each BMW recording into a single H.265 video
+  (2x2 grid or side by side), using the RK3566's hardware encoder
+- includes a probe for recording how the car writes its files, aimed at
+  near-realtime re-encoding
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [How bmwUSB works](doc/Architecture.md) | Architecture, storage layout, the archive loop, and a reference of every component and the program that runs it |
+| [BMW Drive Recorder support](doc/BMW.md) | BMW file naming, composites, hardware encoding, the probe experiment |
+| [One-step setup](doc/OneStepSetup.md) | Flashing an image and the config file |
+| [Archive to a CIFS/NFS share](doc/SetupShare.md) | Windows/Samba/NAS archive setup |
+| [Archive with rsync](doc/SetupRSync.md) | rsync over SSH |
+| [Archive with rclone](doc/SetupRClone.md) | Cloud storage (Google Drive, S3, ...) |
+| [Notifications](doc/ConfigureNotificationsForArchive.md) | Push notifications when archiving starts/finishes |
+| [External drive on a Pi 4](doc/Pi4ExternalDriveSetup.md) | Storing the drive images on a USB SSD |
+| [Building an image](pi-gen-sources/Readme.md) | Building a flashable Raspberry Pi OS image |
+
+To install from this fork rather than upstream teslausb, set `REPO=gwmullin`,
+`REPO_NAME=bmwUSB` and `BRANCH` in `teslausb_setup_variables.conf`.
+
+## Intro (from teslausb)
 
 Raspberry Pi and other [SBCs](## "Single Board Computers") can emulate a USB drive, so can act as a drive for your Tesla to write dashcam footage to. Because the SBC has full access to the emulated drive, it can:
 

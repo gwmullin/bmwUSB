@@ -148,6 +148,62 @@ class InspectTest(unittest.TestCase):
             self.assertTrue(r["truncated"])
 
 
+class WebListTest(unittest.TestCase):
+    @staticmethod
+    def mp4(seconds):
+        """Smallest file inspect_mp4 accepts as complete: ftyp, mdat, moov/mvhd."""
+        import struct
+
+        def box(typ, payload):
+            return struct.pack(">I4s", 8 + len(payload), typ) + payload
+        mvhd = box(b"mvhd", b"\0" * 12 + struct.pack(">II", 1000, int(seconds * 1000)) + b"\0" * 80)
+        return box(b"ftyp", b"isom" + b"\0" * 8) + box(b"mdat", b"x" * 16) + box(b"moov", mvhd)
+
+    def test_weblist(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as d:
+            root, store, composed = (os.path.join(d, x) for x in ("TeslaCam", "store", "composed"))
+            day = os.path.join(root, "BMWClips/Manual/2026-10-07")
+            os.makedirs(day)
+            os.makedirs(store)
+            for name, secs in (("2026-10-07_08-27-18_Manual_Camera_Front.mp4", 30),
+                               ("2026-10-07_08-27-19_Manual_Camera_Rear.mp4", 30)):
+                with open(os.path.join(store, name), "wb") as f:
+                    f.write(self.mp4(secs))
+                os.symlink(os.path.join(store, name), os.path.join(day, name))
+            # link into a snapshot that no longer exists
+            os.symlink(os.path.join(store, "gone.mp4"),
+                       os.path.join(day, "2026-10-07_09-00-00_Manual_Camera_Left.mp4"))
+            comp = os.path.join(composed, "BMWComposed/Manual/2026-10-07")
+            os.makedirs(comp)
+            open(os.path.join(comp, "2026-10-07_08-27-18_Manual_Composite.mp4"), "w").close()
+            cache = os.path.join(d, "cache.json")
+            for _ in range(2):      # second run is served from the cache
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bmwcam.main(["weblist", "--root", root, "--composed-root", composed, "--cache", cache])
+                self.assertEqual(rc, 0)
+                recs = json.loads(buf.getvalue())["recordings"]
+                self.assertEqual(len(recs), 1)
+                r = recs[0]
+                self.assertEqual((r["stamp"], r["type"], r["cameras"]), ("2026-10-07_08-27-18", "Manual", ["Front", "Rear"]))
+                self.assertEqual(r["files"]["Rear"], "BMWClips/Manual/2026-10-07/2026-10-07_08-27-19_Manual_Camera_Rear.mp4")
+                self.assertEqual(r["duration"], 31.0)      # Rear starts 1 s late and runs 30 s
+                self.assertEqual(r["composite"], "BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4")
+            self.assertEqual(len(json.load(open(cache))), 2)
+
+    def test_weblist_without_clips(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as d:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                bmwcam.main(["weblist", "--root", d, "--composed-root", d, "--cache", "", "--compact"])
+            self.assertEqual(buf.getvalue().strip(), '{"recordings": []}')
+
+
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg")
 class ComposeListTest(unittest.TestCase):
     def test_compose_list(self):

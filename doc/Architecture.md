@@ -223,7 +223,7 @@ Full details in [BMW.md](BMW.md).
 
 | Component | Program | Started by | Purpose |
 |---|---|---|---|
-| Clip tool | `run/bmwcam.py` (Python 3, stdlib only, needs ffmpeg/ffprobe) | archiveloop (`compose-list`), you | Finds BMW clips (`<date>_<time>_<type>_Camera_<pos>.mp4`), groups cameras of one recording into a clip set, and encodes each set into one H.265 video (2x2 grid / side by side / single). Picks Rockchip MPP+RGA hardware, MPP encode only, or libx265. Subcommands: `scan`, `inspect`, `compose`, `compose-list`, `doctor`. |
+| Clip tool | `run/bmwcam.py` (Python 3, stdlib only, needs ffmpeg/ffprobe) | archiveloop (`compose-list`), you | Finds BMW clips (`<date>_<time>_<type>_Camera_<pos>.mp4`), groups cameras of one recording into a clip set, and encodes each set into one H.265 video (2x2 grid / side by side / single). Picks Rockchip MPP+RGA hardware, MPP encode only, or libx265. Subcommands: `scan`, `inspect`, `compose`, `compose-list`, `weblist` (for the web viewer), `doctor`. |
 | Write-pattern probe | `run/bmw_probe.py` | archiveloop if `BMW_PROBE=true`, or you | Snapshots the cam image every few seconds and logs how the car creates and grows files (MP4 box layout, growth, renames) plus USB gadget write rates. `analyze` writes a summary of the findings. Used to design near-realtime re-encoding. |
 | Fake recorder | `tools/bmw_fake_recorder.py` | You (development) | Writes synthetic BMW clips progressively using different MP4 write strategies, to test the probe without the car. |
 | Hardware ffmpeg build | `tools/install-ffmpeg-rockchip.sh` | You, once | Builds ffmpeg-rockchip (MPP + RGA) into `/usr/local` on RK3566 boards. |
@@ -268,10 +268,10 @@ Set-up: [ConfigureNotificationsForArchive.md](ConfigureNotificationsForArchive.m
 
 | Component | Program | Purpose |
 |---|---|---|
-| Web server | nginx, config `teslausb-www/teslausb.nginx` | Serves `/var/www/html` on port 80. Optional basic auth when `WEB_USERNAME`/`WEB_PASSWORD` are set. |
-| Static UI | `teslausb-www/html/` (`index.html`, `filebrowser.js`, ...) plus the prebuilt viewer downloaded from teslausb-webui into `/var/www/html/new` | Video viewer, file browser for the music/lightshow/boombox drives, logs, diagnostics, settings. |
+| Web server | nginx, config `teslausb-www/teslausb.nginx` | Serves `/var/www/html` on port 80, plus `/BMWComposed/` from `/backingfiles/bmw_composed/` (composites not yet uploaded). Optional basic auth when `WEB_USERNAME`/`WEB_PASSWORD` are set. |
+| Static UI | `teslausb-www/html/` (`index.html`, `filebrowser.js`, ...) plus the prebuilt viewer downloaded from teslausb-webui into `/var/www/html/new` | Video viewer (Tesla clips, plus a BMW menu, see [BMW.md](BMW.md#web-viewer)), file browser for the music/lightshow/boombox drives, logs, diagnostics, settings. The optional `/new` UI comes from upstream and doesn't show BMW recordings. |
 | Video FS | `teslausb-www/cttseraser.cpp`, built to `/root/cttseraser` and mounted via `/sbin/mount.ctts` | Read-only FUSE view of `/mutable/TeslaCam` at `/var/www/html/TeslaCam` that blanks the MP4 `ctts` box so the car's videos play correctly in browsers. |
-| CGI scripts | `teslausb-www/html/cgi-bin/*.sh` via fcgiwrap (run as `www-data` with passwordless sudo) | `status.sh` (JSON status), `videolist.sh`, `config.sh`, `trigger_sync.sh`, `toggledrives.sh` (gadget on/off), `diagnose.sh`, `reboot.sh`; file operations `ls/cp/mv/rm/mkdir/upload/download/downloadzip.sh`; BLE `pairBLEkey.sh`, `checkBLEstatus.sh`; `randomdata.sh` (speed test). |
+| CGI scripts | `teslausb-www/html/cgi-bin/*.sh` via fcgiwrap (run as `www-data` with passwordless sudo) | `status.sh` (JSON status), `videolist.sh` (Tesla clips), `bmwclips.sh` (BMW recordings as JSON, via `bmwcam.py weblist`), `config.sh`, `trigger_sync.sh`, `toggledrives.sh` (gadget on/off), `diagnose.sh`, `reboot.sh`; file operations `ls/cp/mv/rm/mkdir/upload/download/downloadzip.sh`; BLE `pairBLEkey.sh`, `checkBLEstatus.sh`; `randomdata.sh` (speed test). |
 
 Logs are linked into the web root: `archiveloop.log`,
 `teslausb-headless-setup.log` and `diagnostics.txt`.

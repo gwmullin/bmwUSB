@@ -89,6 +89,25 @@ sudo tools/install-ffmpeg-rockchip.sh
 `doctor` encodes four synthetic 1080p30 cameras into a composite and reports
 the speed as a multiple of realtime.
 
+### Web viewer
+
+The viewer on the board's web page (Viewer tab) has a **BMW** menu next to
+the Tesla ones. Recordings are listed by day, one entry per recording, with
+the event type shown when it isn't `Manual`. Selecting one plays all of its
+cameras together: Front in the front tile, Rear in the rear tile, Left and
+Right in the side tiles. The timeline uses the recording's real length.
+
+If the recording's composite hasn't been uploaded yet, a **Combined video**
+link opens it from `/BMWComposed/` on the board. Archiving removes uploaded
+composites from the board, so after a successful upload that link goes away
+and the composite is only on your archive server.
+
+The list comes from `cgi-bin/bmwclips.sh`, which runs `bmwcam.py weblist`.
+That reads each clip's length from its MP4 header and caches the result in
+`/tmp/bmwcam_durations.json`, since snapshot files never change.
+
+Raw clips are also browsable as plain files at `/TeslaCam/BMWClips/`.
+
 ### Manual use
 
 ```
@@ -96,6 +115,7 @@ bmwcam.py scan /path/to/clips              # list clip sets and event types
 bmwcam.py compose /path/to/clips -o out/   # build composites
 bmwcam.py compose clips -o out -n          # print the ffmpeg commands only
 bmwcam.py inspect file.mp4 -v              # MP4 box structure, works on partial files
+bmwcam.py weblist                          # JSON list the web viewer uses
 ```
 
 ## Near-realtime re-encoding: the probe experiment

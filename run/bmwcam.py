@@ -27,6 +27,7 @@ Subcommands:
     inspect FILE...       dump MP4 box structure (works on partial files)
     compose PATH... -o D  build composites for the clip sets in PATH(s)
     compose-list ...      archiveloop entry point (see run/archiveloop)
+    weblist               JSON list of recordings for the web viewer
     doctor                check ffmpeg / MPP / RGA support and benchmark
 
 Only the Python standard library is used; ffmpeg/ffprobe must be on PATH
@@ -704,6 +705,87 @@ def cmd_compose_list(args):
     return 0
 
 
+def _cached_durations(cache_path):
+    try:
+        with open(cache_path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cmd_weblist(args):
+    """Print the recordings under <root>/BMWClips as JSON, for the web viewer.
+
+    Each recording lists its camera files (relative to --root), each
+    camera's start offset, the recording's duration (read from the MP4
+    header, no ffprobe) and its composite if one is waiting to be uploaded
+    in --composed-root.  Durations are cached by file identity because
+    snapshot files never change.
+    """
+    base = os.path.join(args.root, "BMWClips")
+    clips = []
+    if os.path.isdir(base):
+        for c in find_clips([base]):
+            if os.path.exists(c.path):          # skip links into released snapshots
+                c.rel = os.path.relpath(c.path, args.root)
+                clips.append(c)
+
+    cache = _cached_durations(args.cache) if args.cache else {}
+    new_cache = {}
+
+    def duration(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        key = f"{os.path.realpath(path)}:{st.st_size}:{int(st.st_mtime)}"
+        if key in cache:
+            d = cache[key]
+        else:
+            try:
+                r = inspect_mp4(path)
+                d = r.get("duration_s") if r["complete"] else None
+            except (OSError, ValueError, struct.error):
+                d = None
+        new_cache[key] = d
+        return d
+
+    recordings = []
+    for s in group_clips(clips):
+        total = None
+        durations = {}
+        for cam in s.cameras:
+            d = duration(s.clips[cam].path)
+            durations[cam] = d
+            if d:
+                total = max(total or 0, s.offset(cam) + d)
+        composite = s.output_relpath()
+        recordings.append({
+            "stamp": s.stamp,
+            "type": s.event_type,
+            "cameras": s.cameras,
+            "files": {cam: s.clips[cam].rel for cam in s.cameras},
+            "offsets": {cam: s.offset(cam) for cam in s.cameras},
+            "durations": durations,
+            "duration": round(total, 3) if total else None,
+            "composite": composite if os.path.isfile(os.path.join(args.composed_root, composite)) else None,
+        })
+
+    if args.cache and new_cache != cache:
+        try:
+            tmp = args.cache + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(new_cache, f)
+            os.replace(tmp, args.cache)
+        except OSError:
+            pass
+
+    json.dump({"recordings": recordings}, sys.stdout, indent=None if args.compact else 1)
+    print()
+    return 0
+
+
 def cmd_doctor(args):
     ok = True
     try:
@@ -789,6 +871,14 @@ def main(argv=None):
     p.add_argument("--accel", choices=("auto", "rkmpp", "rkmpp-enc", "software"))
     p.add_argument("--max-seconds", type=float)
     p.set_defaults(func=cmd_compose_list)
+
+    p = sub.add_parser("weblist", help="JSON list of recordings for the web viewer")
+    p.add_argument("--root", default="/mutable/TeslaCam", help="folder holding BMWClips/")
+    p.add_argument("--composed-root", default="/backingfiles/bmw_composed")
+    p.add_argument("--cache", default="/tmp/bmwcam_durations.json",
+                   help="duration cache file, or empty to disable")
+    p.add_argument("--compact", action="store_true")
+    p.set_defaults(func=cmd_weblist)
 
     p = sub.add_parser("doctor", help="check hardware video support")
     p.add_argument("--accel", choices=("auto", "rkmpp", "rkmpp-enc", "software"))

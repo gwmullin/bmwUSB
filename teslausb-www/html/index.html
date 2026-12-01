@@ -959,6 +959,9 @@ video {
         <div class="subnav">SentryClips
           <div id="SentryClips" class="subnav-content"></div>
         </div>
+        <div class="subnav">BMW
+          <div id="BMWClips" class="subnav-content"></div>
+        </div>
 
         <div class="subnav layoutbtn" style="float:right;">
           <svg class="layoutsvg" width="52" height="26" viewBox="0 0 26 13">
@@ -1000,6 +1003,7 @@ video {
         <div id="infoholder" class="videogriditem infoview" style="margin-left:12px;color:white;">
           <div id="sequencelocation" style="margin-top:8px;margin-bottom:8px;"></div>
           <div id="segmentname" style="margin-top:8px;margin-bottom:8px;"></div>
+          <div id="bmwcomposite" style="margin-top:8px;margin-bottom:8px;"></div>
           <div style="margin-top:8px;">
             <span id="currenttime"></span><span id="totaltime"></span>
             <div id="debuginfo" style="margin-top:20px;"></div>
@@ -2015,9 +2019,15 @@ class VideoSegment {
   timestampMs;
 
   constructor(group, sequence) {
-    this.group = group; // RecentClips, SavedClips or SentryClips
+    this.group = group; // RecentClips, SavedClips, SentryClips or BMWClips
     this.sequence = sequence;
     this.numangles = 0;
+    /* length of this segment on the timeline. Tesla clips are one minute,
+       BMW recordings set their real length. */
+    this.durationms = 60000;
+    /* optional file name -> path relative to TeslaCam/, used when a
+       segment's files aren't all in group/sequence/ (BMW clips) */
+    this.paths = undefined;
     this.onDurationChange = this.onDurationChange.bind(this);
     this.onScanError = this.onScanError.bind(this);
     this.onTimeUpdate = this.onTimeUpdate.bind(this);
@@ -2036,7 +2046,20 @@ class VideoSegment {
   }
 
   addVideo(path) {
-    if (path.includes('front')) {
+    /* BMW Drive Recorder: <date>_<time>_<type>_Camera_<Front|Rear|Left|Right>.mp4 */
+    var bmw = path.match(/_camera_(front|rear|left|right)\.mp4$/i);
+    if (bmw) {
+      var cam = bmw[1].toLowerCase();
+      if (cam == 'front') {
+        this.front = path;
+      } else if (cam == 'rear') {
+        this.back = path;
+      } else if (cam == 'left') {
+        this.leftrepeater = path;
+      } else {
+        this.rightrepeater = path;
+      }
+    } else if (path.includes('front')) {
       this.front=path;
     } else if (path.includes('left_repeater')) {
       this.leftrepeater=path;
@@ -2114,8 +2137,11 @@ class VideoSegment {
   onTimeUpdate(event) {
     var elem = event.target;
     var slider=document.getElementById('position');
-    // assume all segments are 60 seconds long, but correct for any shortfall
-    slider.value=(60000 - (this.longestvideoelem.duration*1000)) + (currentsequence.currentSegmentIdx() * 60000) + (elem.currentTime * 1000);
+    // segments have a nominal length (60 seconds for Tesla clips); a shorter
+    // segment is aligned to the end of its slot, like the cameras within it
+    var idx = currentsequence.currentSegmentIdx();
+    var shortfall = Math.max(0, currentsequence.segmentDuration(idx) - (this.longestvideoelem.duration*1000));
+    slider.value = currentsequence.segmentStart(idx) + shortfall + (elem.currentTime * 1000);
     log("time: " + elem.currentTime);
 
     showCurrentTime(slider.value);
@@ -2156,35 +2182,39 @@ class VideoSegment {
 
   select() {
     var prefix = "TeslaCam/" + this.group + "/" + this.sequence + "/";
+    var paths = this.paths;
+    var url = function(name) {
+      return (paths != undefined && paths[name] != undefined) ? "TeslaCam/" + paths[name] : prefix + name;
+    };
     log("===== segment =====");
     freezeVideoElems();
     if (this.leftrepeater != undefined) {
-      videoelems[0].src = cachebustingurl(prefix + this.leftrepeater);
+      videoelems[0].src = cachebustingurl(url(this.leftrepeater));
     } else {
       videoelems[0].removeAttribute('src');
     }
     if (this.leftpillar != undefined) {
-      videoelems[1].src = cachebustingurl(prefix + this.leftpillar);
+      videoelems[1].src = cachebustingurl(url(this.leftpillar));
     } else {
       videoelems[1].removeAttribute('src');
     }
     if (this.front != undefined) {
-      videoelems[2].src = cachebustingurl(prefix + this.front);
+      videoelems[2].src = cachebustingurl(url(this.front));
     } else {
       videoelems[2].removeAttribute('src');
     }
     if (this.rightrepeater != undefined) {
-      videoelems[3].src = cachebustingurl(prefix + this.rightrepeater);
+      videoelems[3].src = cachebustingurl(url(this.rightrepeater));
     } else {
       videoelems[3].removeAttribute('src');
     }
     if (this.rightpillar != undefined) {
-      videoelems[4].src = cachebustingurl(prefix + this.rightpillar);
+      videoelems[4].src = cachebustingurl(url(this.rightpillar));
     } else {
       videoelems[4].removeAttribute('src');
     }
     if (this.back != undefined) {
-      videoelems[5].src = cachebustingurl(prefix + this.back);
+      videoelems[5].src = cachebustingurl(url(this.back));
     } else {
       videoelems[5].removeAttribute('src');
     }
@@ -2216,7 +2246,7 @@ class VideoSegment {
       }
     }
     var tt = document.getElementById('totaltime');
-    tt.innerText = " / " + timeString(currentsequence.length() * 60000);
+    tt.innerText = " / " + timeString(currentsequence.totalDuration());
 
     this.initdefaults();
   }
@@ -2336,6 +2366,36 @@ class VideoSequence {
     return this.segments[index]
   }
 
+  segmentDuration(index) {
+    var segment = this.segments[index];
+    return (segment != undefined && segment.durationms) ? segment.durationms : 60000;
+  }
+
+  /* timeline position (ms) at which segment 'index' starts */
+  segmentStart(index) {
+    var t = 0;
+    for (var i = 0; i < index && i < this.segments.length; i++) {
+      t += this.segmentDuration(i);
+    }
+    return t;
+  }
+
+  totalDuration() {
+    return this.segmentStart(this.segments.length);
+  }
+
+  /* index of the segment containing timeline position 'ms' */
+  segmentIndexAt(ms) {
+    var t = 0;
+    for (var i = 0; i < this.segments.length; i++) {
+      t += this.segmentDuration(i);
+      if (ms < t) {
+        return i;
+      }
+    }
+    return Math.max(0, this.segments.length - 1);
+  }
+
   currentSegmentIdx() {
     return this.currentsegmentidx;
   }
@@ -2352,7 +2412,8 @@ class VideoSequence {
     this.reset();
     currentsequence=this;
     var slider = document.getElementById('position');
-    slider.max = (this.length() * 60000) - 1;
+    slider.max = this.totalDuration() - 1;
+    showComposite(this.composite);
     slider.oninput = this.onSeek.bind(this);
     slider.onmousedown = this.onSeekStart.bind(this);
     slider.onchange =  this.onSeekEnd.bind(this);
@@ -2546,6 +2607,8 @@ class VideoSequence {
     var jp = this.currentJson();
     if (jp != undefined && jp.city != undefined) {
       d.innerText = jp.city;
+    } else if (this.eventtype != undefined) {
+      d.innerText = "BMW " + this.eventtype.replaceAll("_", " ");
     } else {
       d.innerText = "";
     }
@@ -2567,7 +2630,6 @@ class VideoSequence {
     if (seektime < 0) {
       seektime = 0;
     }
-    // assume each segment is exactly 1 minute long
     var slider=document.getElementById('position');
     if (seektime > parseInt(slider.max)) {
       log("seeking past max");
@@ -2575,7 +2637,7 @@ class VideoSequence {
     }
     slider.value=seektime;
     showCurrentTime(seektime);
-    var index = parseInt(seektime / 60000);
+    var index = this.segmentIndexAt(seektime);
     var segment = this.getSegmentByIndex(index);
     if (index != this.currentsegmentidx) {
       log("pausing current segment");
@@ -2591,7 +2653,7 @@ class VideoSequence {
       }
       this.currentsegmentidx=index;
     }
-    segment.seekTo((seektime % 60000) / 1000);
+    segment.seekTo((seektime - this.segmentStart(index)) / 1000);
     this.onMapResize();
     this.showSentryLocation();
   }
@@ -2602,7 +2664,7 @@ class VideoSequence {
     if (nextsegment >= this.length()) {
       return false;
     }
-    this.seekTo(nextsegment * 60000);
+    this.seekTo(this.segmentStart(nextsegment));
     return true;
   }
 
@@ -2780,10 +2842,8 @@ function newSentryDropdownItem(group, sequence, selected) {
   itemsub.className = "dropdownitemsub selectable";
   newitem.appendChild(itemsub);
 
-  var time = sequence.substring(11);
-
   itemmain.innerHTML = date;
-  itemsub.innerHTML = time.substring(0,5).replaceAll("-", ":");;
+  itemsub.innerText = sentryTimeLabel(group, sequence);
 
   newitem.group=group;
   newitem.sequence=videos[group][sequence];
@@ -2799,12 +2859,21 @@ function newSentryDropdownItem(group, sequence, selected) {
   return newitem;
 }
 
+/* "HH:MM", plus the event type for BMW recordings other than Manual */
+function sentryTimeLabel(group, sequence) {
+  var label = sequence.substring(11, 16).replaceAll("-", ":");
+  var seq = videos[group][sequence];
+  if (seq != undefined && seq.eventtype != undefined && seq.eventtype.toLowerCase() != "manual") {
+    label += " " + seq.eventtype.replaceAll("_", " ");
+  }
+  return label;
+}
+
 function addToSentryDropdownItem(parent, group, sequence, selected) {
   var itemsub = document.createElement("div");
   itemsub.className = "dropdownitemsub selectable";
   parent.appendChild(itemsub);
-  var time = sequence.substring(11);
-  itemsub.innerHTML = time.substring(0,5).replaceAll("-", ":");
+  itemsub.innerText = sentryTimeLabel(group, sequence);
   itemsub.sequence=videos[group][sequence];
   setDropdownClick(group, itemsub);
   if (selected) {
@@ -2833,7 +2902,7 @@ function makeDropdownItem(group, sequence, selected) {
 }
 
 function flipdropdowns() {
-    for (i of ["RecentClips", "SavedClips", "SentryClips"]) {
+    for (i of ["RecentClips", "SavedClips", "SentryClips", "BMWClips"]) {
       var d=document.getElementById(i);
       d.append(...Array.from(d.childNodes).reverse())
     }
@@ -2849,6 +2918,54 @@ function flipdropdownsfromclick() {
 
 readconfig();
 
+/* show a link to the multi-camera composite of a BMW recording, if it
+   hasn't been uploaded (and removed from the device) yet */
+function showComposite(path) {
+  var d = document.getElementById('bmwcomposite');
+  d.textContent = "";
+  if (path == undefined || path == null) {
+    return;
+  }
+  var a = document.createElement("a");
+  a.href = "/" + path.split('/').map(encodeURIComponent).join('/');
+  a.target = "_blank";
+  a.style.color = "white";
+  a.textContent = "Combined video";
+  d.appendChild(a);
+}
+
+/* BMW Drive Recorder recordings, from cgi-bin/bmwclips.sh. Each recording
+   becomes a one-segment sequence, shown like a Sentry event. */
+var bmwrecordings = [];
+
+function addBMWRecordings() {
+  var newest;
+  for (var rec of bmwrecordings) {
+    var name = rec.stamp + "_" + rec.type;
+    if (!videos.hasOwnProperty("BMWClips")) {
+      videos["BMWClips"] = {};
+    }
+    var sequence = new VideoSequence("BMWClips", name);
+    sequence.eventtype = rec.type;
+    sequence.composite = rec.composite;
+    videos["BMWClips"][name] = sequence;
+    var segment = sequence.getSegmentByName(rec.stamp);
+    segment.paths = {};
+    if (rec.duration) {
+      segment.durationms = Math.round(rec.duration * 1000);
+    }
+    for (var cam of rec.cameras) {
+      var rel = rec.files[cam];
+      var filename = rel.substring(rel.lastIndexOf('/') + 1);
+      segment.paths[filename] = rel;
+      segment.addVideo(filename);
+    }
+    newest = {stamp: rec.stamp, sequence: sequence};
+  }
+  return newest;
+}
+
+function loadVideoList() {
 readfile({url:'cgi-bin/videolist.sh', callback:function(value) {
   var newest="0-";
   var newestsequence;
@@ -2856,7 +2973,8 @@ readfile({url:'cgi-bin/videolist.sh', callback:function(value) {
   var haspillarviews = false;
   for (line of lines) {
     var [group, sequencename, filename] = line.split('/');
-    if (sequencename == undefined) {
+    if (sequencename == undefined || group == "BMWClips") {
+      /* BMW clips come from bmwclips.sh instead */
       continue;
     }
     if (filename.includes("~")) {
@@ -2917,14 +3035,20 @@ readfile({url:'cgi-bin/videolist.sh', callback:function(value) {
     nr.style.display="none";
     nr.style.display='';
   }
-  for (i of ["RecentClips", "SavedClips", "SentryClips"]) {
+  var bmwnewest = addBMWRecordings();
+  if (bmwnewest != undefined && bmwnewest.stamp > newest) {
+    newest = bmwnewest.stamp;
+    newestsequence = bmwnewest.sequence;
+  }
+
+  for (i of ["RecentClips", "SavedClips", "SentryClips", "BMWClips"]) {
     var d=document.getElementById(i);
     for (c in videos[i]) {
       // Regular expression to match the date format
       var datePattern = /^\d{4}-\d{2}-\d{2}(_\d{2}-\d{2}-\d{2})?$/;
 
-      // Check if c matches the date pattern
-      if (!datePattern.test(c)) {
+      // Check if c matches the date pattern (BMW names add _<type>)
+      if (!datePattern.test(i == "BMWClips" ? c.substring(0, 19) : c)) {
         log("skipping invalid date format " + i + "/" + c);
         continue;
       }
@@ -2971,6 +3095,25 @@ readfile({url:'cgi-bin/videolist.sh', callback:function(value) {
   initialize();
 }
 });
+}
+
+/* fetch the BMW list first; always go on to the Tesla list, even if
+   bmwclips.sh is missing or fails */
+(function() {
+  var request = new XMLHttpRequest();
+  request.open('GET', cachebustingurl('cgi-bin/bmwclips.sh'));
+  request.onloadend = function() {
+    if (request.status === 200) {
+      try {
+        bmwrecordings = JSON.parse(request.responseText).recordings || [];
+      } catch (e) {
+        log("couldn't parse BMW recordings: " + e);
+      }
+    }
+    loadVideoList();
+  };
+  request.send();
+})();
 
 function stringtoseconds(s) {
   var secs = (3600 * s.substring(0, 2)) +
@@ -3006,8 +3149,7 @@ function slidermousemove(e) {
   if (off < 0) {
     off = 0;
   }
-  var len = seq.length();
-  var idx = Math.trunc(len * off / width);
+  var idx = seq.segmentIndexAt(seq.totalDuration() * off / width);
   var bub = document.querySelector('.sliderpositionbubble');
   bub.style.setProperty('--position', "" + (e.target.getBoundingClientRect().x + off - 25) + 'px');
   var segment = seq.getSegmentByIndex(idx);

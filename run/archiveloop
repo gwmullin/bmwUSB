@@ -513,21 +513,32 @@ function archive_teslacam_clips () {
   filterfile "${sentrylist}"
 
   # Build multi-camera H.265 composites of the BMW clip sets being archived.
-  # bmwcam.py also lists composites left over from an interrupted earlier
-  # run, so they get uploaded too.
+  # Composites stay in $composed_root after upload so they can be watched on
+  # the device (manage_free_space.sh deletes them, uploaded ones first, when
+  # space runs low). $composed_uploaded lists the ones already uploaded;
+  # bmwcam.py lists every other finished composite, including leftovers from
+  # an interrupted earlier run.
   local -r composed_root=/backingfiles/bmw_composed
+  local -r composed_uploaded=$composed_root/.uploaded
   local -r composed_list=/tmp/bmw_composed_files
   local -r composed_map=/tmp/bmw_composed_map
+  local -r upload_root=/backingfiles/bmw_upload
   true > "$composed_list"
   true > "$composed_map"
-  if [ "${BMW_COMPOSE:-true}" = "true" ] && [ "${ARCHIVE_SYSTEM:-none}" != "none" ] &&
+  if [ "${BMW_COMPOSE:-true}" = "true" ] &&
      { grep -q '^BMWClips/' "$sentrylist" || [ -d "$composed_root" ]; }
   then
     log "Building BMW composites..."
     if ! /root/bin/bmwcam.py compose-list --root "$overlaymerged" --list "$sentrylist" \
-         --out-root "$composed_root" --out-list "$composed_list" --map "$composed_map" >> "$LOG_FILE" 2>&1
+         --out-root "$composed_root" --out-list "$composed_list" --map "$composed_map" \
+         --uploaded "$composed_uploaded" >> "$LOG_FILE" 2>&1
     then
       log "BMW compose step failed"
+    fi
+    if [ "${ARCHIVE_SYSTEM:-none}" = "none" ]
+    then
+      # nothing to upload to; the composites are just kept on the device
+      true > "$composed_list"
     fi
     if [ "${BMW_ARCHIVE_RAW:-true}" != "true" ]
     then
@@ -608,10 +619,26 @@ function archive_teslacam_clips () {
       echo "${TRIGGER_FILE_ANY}" >> "${triggerlist}"
     fi
 
+    # Upload composites through hard links, since the archive modules delete
+    # each file they upload. The composite itself stays; its link is gone
+    # once it has been uploaded.
     local -a composed_args=()
+    local -r composed_staged=/tmp/bmw_composed_staged
+    rm -rf "$upload_root"
+    true > "$composed_staged"
     if [ -s "$composed_list" ]
     then
-      composed_args=("$composed_root" "$composed_list")
+      while IFS= read -r rel
+      do
+        mkdir -p "$upload_root/$(dirname "$rel")"
+        if ln "$composed_root/$rel" "$upload_root/$rel"
+        then
+          echo "$rel" >> "$composed_staged"
+        else
+          log "couldn't stage $rel for upload"
+        fi
+      done < "$composed_list"
+      composed_args=("$upload_root" "$composed_list")
     fi
     if /root/bin/archive-clips.sh "$overlaymerged" "${sentrylist}" ${composed_args[@]+"${composed_args[@]}"} \
          "${triggerdir}" "${triggerlist}"
@@ -641,13 +668,25 @@ function archive_teslacam_clips () {
       fi
     done < ${sentrylist}
 
+    # A composite whose staged link is gone has been uploaded.
+    local -i composed_archived=0
+    while IFS= read -r rel
+    do
+      if [ ! -e "$upload_root/$rel" ]
+      then
+        echo "$rel" >> "$composed_uploaded"
+        composed_archived=$((composed_archived + 1))
+      fi
+    done < "$composed_staged"
+    rm -rf "$upload_root"
+
     # When raw BMW clips aren't uploaded, a clip counts as archived once its
-    # composite has been uploaded (the archive module removes uploaded files).
-    if [ "${BMW_ARCHIVE_RAW:-true}" != "true" ]
+    # composite has been uploaded.
+    if [ "${BMW_ARCHIVE_RAW:-true}" != "true" ] && [ -s "$composed_uploaded" ]
     then
       while IFS=$'\t' read -r composite source
       do
-        if [ ! -e "$composed_root/$composite" ]
+        if grep -qxF "$composite" "$composed_uploaded"
         then
           echo "$source" >> "${sentrylist_archived}"
         fi
@@ -668,8 +707,17 @@ function archive_teslacam_clips () {
     elif [[ $sentry_count -gt 0 ]]
     then
       message+="${sentry_archived} files"
-    else
+    elif [[ $trackmode_count -gt 0 ]]
+    then
       message+="${trackmode_archived} trackmode files"
+    fi
+    if [[ $composed_count -gt 0 ]]
+    then
+      if [[ $sentry_count -gt 0 || $trackmode_count -gt 0 ]]
+      then
+        message+=" and "
+      fi
+      message+="${composed_archived} of ${composed_count} multi-camera video(s)"
     fi
     local -r end_ts=$(date --utc --date "now" +%s)
     local -r delta=$((end_ts - start_ts))
@@ -905,6 +953,10 @@ if has_cam_disk
 then
   snapshotloop &
   freespacemanager &
+  # BMW composites are kept on the device; show them next to the clips
+  # (Recordings tab, Samba share)
+  mkdir -p /backingfiles/bmw_composed/BMWComposed /mutable/TeslaCam
+  ln -sfn /backingfiles/bmw_composed/BMWComposed /mutable/TeslaCam/BMWComposed
 fi
 logrotator &
 wifichecker &

@@ -55,6 +55,9 @@ FILENAME_RE = re.compile(
     re.IGNORECASE,
 )
 
+COMPOSITE_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})_(?P<time>\d{2}-\d{2}-\d{2})_(?P<type>.+?)_Composite\.mp4$")
+
 # Same pattern for find(1) -regextype posix-extended -iregex (whole path).
 FIND_REGEX = (r".*/[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_"
               r"[^/]+_Camera_(Front|Rear|Left|Right)\.mp4")
@@ -643,9 +646,14 @@ def cmd_compose_list(args):
 
     Reads the archive candidate list (paths relative to --root), composes
     every BMW clip set in it into --out-root, then writes:
-      --out-list : every finished composite under --out-root (relative), so
-                   leftovers from an interrupted earlier run are uploaded too
+      --out-list : every finished composite under --out-root (relative) that
+                   isn't in --uploaded yet, so leftovers from an interrupted
+                   earlier run are uploaded too
       --map      : "<composite>\t<source>" for each source of a composite
+
+    Composites stay in --out-root after upload (archiveloop uploads a hard
+    link and records the upload in --uploaded), so they can be watched on
+    the device; manage_free_space.sh deletes them when space runs low.
     """
     budget = float(args.max_seconds or env("BMW_COMPOSE_MAX_SECONDS", "0") or 0)
     t_start = time.monotonic()
@@ -698,11 +706,32 @@ def cmd_compose_list(args):
                     finished.append(os.path.relpath(os.path.join(dirpath, name), args.out_root))
                 elif name.endswith(".partial"):
                     os.unlink(os.path.join(dirpath, name))
+    uploaded = read_uploaded(args.uploaded) if args.uploaded else set()
+    if args.uploaded and os.path.isdir(os.path.dirname(os.path.abspath(args.uploaded))):
+        # forget composites that have since been deleted
+        write_uploaded(args.uploaded, uploaded & set(finished))
+    pending = sorted(set(finished) - uploaded)
     with open(args.out_list, "w") as f:
-        for rel in sorted(finished):
+        for rel in pending:
             f.write(rel + "\n")
-    log(f"{len(finished)} composite(s) ready to upload")
+    log(f"{len(pending)} composite(s) ready to upload, {len(finished) - len(pending)} already uploaded")
     return 0
+
+
+def read_uploaded(path):
+    try:
+        with open(path) as f:
+            return {line.rstrip("\n") for line in f if line.strip()}
+    except OSError:
+        return set()
+
+
+def write_uploaded(path, names):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        for rel in sorted(names):
+            f.write(rel + "\n")
+    os.replace(tmp, path)
 
 
 def _cached_durations(cache_path):
@@ -719,9 +748,10 @@ def cmd_weblist(args):
 
     Each recording lists its camera files (relative to --root), each
     camera's start offset, the recording's duration (read from the MP4
-    header, no ffprobe) and its composite if one is waiting to be uploaded
-    in --composed-root.  Durations are cached by file identity because
-    snapshot files never change.
+    header, no ffprobe) and its composite if one is in --composed-root.
+    Composites whose raw clips are gone are listed too, with no cameras.
+    Durations are cached by file identity because snapshot and composite
+    files never change.
     """
     base = os.path.join(args.root, "BMWClips")
     clips = []
@@ -751,6 +781,7 @@ def cmd_weblist(args):
         new_cache[key] = d
         return d
 
+    uploaded = read_uploaded(os.path.join(args.composed_root, ".uploaded"))
     recordings = []
     for s in group_clips(clips):
         total = None
@@ -761,6 +792,7 @@ def cmd_weblist(args):
             if d:
                 total = max(total or 0, s.offset(cam) + d)
         composite = s.output_relpath()
+        have_composite = os.path.isfile(os.path.join(args.composed_root, composite))
         recordings.append({
             "stamp": s.stamp,
             "type": s.event_type,
@@ -769,8 +801,31 @@ def cmd_weblist(args):
             "offsets": {cam: s.offset(cam) for cam in s.cameras},
             "durations": durations,
             "duration": round(total, 3) if total else None,
-            "composite": composite if os.path.isfile(os.path.join(args.composed_root, composite)) else None,
+            "composite": composite if have_composite else None,
+            "composite_uploaded": have_composite and composite in uploaded,
         })
+
+    # composites kept after their raw footage was deleted
+    listed = {r["composite"] for r in recordings if r["composite"]}
+    orphans = []
+    if os.path.isdir(args.composed_root):
+        for dirpath, _, filenames in os.walk(args.composed_root):
+            for name in filenames:
+                m = COMPOSITE_RE.match(name)
+                rel = os.path.relpath(os.path.join(dirpath, name), args.composed_root)
+                if m and rel not in listed:
+                    orphans.append({
+                        "stamp": m["date"] + "_" + m["time"],
+                        "type": m["type"],
+                        "cameras": [],
+                        "files": {},
+                        "offsets": {},
+                        "durations": {},
+                        "duration": duration(os.path.join(dirpath, name)),
+                        "composite": rel,
+                        "composite_uploaded": rel in uploaded,
+                    })
+    recordings = sorted(recordings + orphans, key=lambda r: (r["stamp"], r["type"]))
 
     if args.cache and new_cache != cache:
         try:
@@ -870,6 +925,7 @@ def main(argv=None):
     p.add_argument("--map", required=True)
     p.add_argument("--accel", choices=("auto", "rkmpp", "rkmpp-enc", "software"))
     p.add_argument("--max-seconds", type=float)
+    p.add_argument("--uploaded", help="list of composites already uploaded (relative to --out-root)")
     p.set_defaults(func=cmd_compose_list)
 
     p = sub.add_parser("weblist", help="JSON list of recordings for the web viewer")

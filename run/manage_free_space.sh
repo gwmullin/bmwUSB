@@ -22,10 +22,47 @@ then
   fi
 fi
 
+readonly composed_root=/backingfiles/bmw_composed
+
+# Print the oldest BMW composite (relative to $composed_root), preferring ones
+# that have already been uploaded. Composites are named <date>_<time>_..., so
+# sorting by file name sorts by age.
+function oldest_composite {
+  local -r uploaded="$composed_root/.uploaded"
+  local f
+  if [ -s "$uploaded" ]
+  then
+    while IFS= read -r f
+    do
+      [ -f "$composed_root/$f" ] && printf '%s\t%s\n' "${f##*/}" "$f"
+    done < "$uploaded" | sort | head -1 | cut -f2
+  fi | grep . && return
+  (cd "$composed_root" 2> /dev/null && find BMWComposed -type f -name '*.mp4' -printf '%f\t%p\n') | sort | head -1 | cut -f2
+}
+
+function delete_oldest_composite {
+  local victim
+  victim=$(oldest_composite)
+  if [ -z "$victim" ]
+  then
+    return 1
+  fi
+  if grep -qxF "$victim" "$composed_root/.uploaded" 2> /dev/null
+  then
+    log "low space, deleting uploaded BMW composite $victim"
+  else
+    log "Warning: low space, deleting BMW composite $victim, which hasn't been uploaded"
+  fi
+  rm -f "$composed_root/$victim"
+  find "$composed_root/BMWComposed" -mindepth 1 -type d -empty -delete 2> /dev/null || true
+}
+
 function manage_free_space {
   # Try to make free space equal to 10 GB plus three percent of the total
   # available space. This should be enough to hold the next hour of
   # recordings without completely filling up the filesystem.
+  # Raw footage goes first: old snapshots are deleted down to the newest
+  # one, and only then BMW composites, uploaded ones first.
   # todo: this could be put in a background task and with a lower free
   # space requirement, to delete old snapshots just before running out
   # of space and thus make better use of space
@@ -38,17 +75,19 @@ function manage_free_space {
     then
       exit 0
     fi
-    if ! stat /backingfiles/snapshots/snap-*/snap.bin > /dev/null 2>&1
-    then
-      log "Warning: low space for new snapshots, but no snapshots exist."
-      log "Please use a larger storage medium or reduce CAM_SIZE"
-      exit 1
-    fi
     # if there's only one snapshot then we likely just took it, so don't immediately delete it
     if [ "$(find /backingfiles/snapshots/ -name snap.bin 2> /dev/null | wc -l)" -lt 2 ]
     then
-      # there's only one snapshot and yet we're low on space
-      log "Warning: low space for new snapshots, but only one snapshot exists."
+      if delete_oldest_composite
+      then
+        continue
+      fi
+      if ! stat /backingfiles/snapshots/snap-*/snap.bin > /dev/null 2>&1
+      then
+        log "Warning: low space for new snapshots, but no snapshots exist."
+      else
+        log "Warning: low space for new snapshots, but only one snapshot exists."
+      fi
       log "Please use a larger storage medium or reduce CAM_SIZE"
       exit 1
     fi

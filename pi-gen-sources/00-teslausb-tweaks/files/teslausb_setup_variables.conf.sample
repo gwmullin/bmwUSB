@@ -93,6 +93,10 @@ export SHARE_PASSWORD='password'
 # without a hardware encoder this step is skipped unless software encoding
 # (libx265, much slower than realtime on the Radxa Zero 3W) is allowed.
 #export BMW_COMPOSE=false
+# Composites are kept on the board after upload (deleted only when space
+# runs out, after the raw footage). Set BMW_ARCHIVE_RAW=false to never upload
+# raw footage: a raw clip then counts as archived once its composite is
+# uploaded.
 #export BMW_ARCHIVE_RAW=false            # upload only composites, not raw clips
 #export BMW_COMPOSE_ALLOW_SOFTWARE=true
 #export BMW_COMPOSE_LAYOUT="Front,Rear;Left,Right"   # 2x2 order, row by row

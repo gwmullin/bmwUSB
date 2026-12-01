@@ -179,6 +179,11 @@ class WebListTest(unittest.TestCase):
             comp = os.path.join(composed, "BMWComposed/Manual/2026-10-07")
             os.makedirs(comp)
             open(os.path.join(comp, "2026-10-07_08-27-18_Manual_Composite.mp4"), "w").close()
+            # composite whose raw clips have been deleted
+            with open(os.path.join(comp, "2026-10-06_10-00-00_Manual_Composite.mp4"), "wb") as f:
+                f.write(self.mp4(90))
+            with open(os.path.join(composed, ".uploaded"), "w") as f:
+                f.write("BMWComposed/Manual/2026-10-07/2026-10-06_10-00-00_Manual_Composite.mp4\n")
             cache = os.path.join(d, "cache.json")
             for _ in range(2):      # second run is served from the cache
                 buf = io.StringIO()
@@ -186,13 +191,36 @@ class WebListTest(unittest.TestCase):
                     rc = bmwcam.main(["weblist", "--root", root, "--composed-root", composed, "--cache", cache])
                 self.assertEqual(rc, 0)
                 recs = json.loads(buf.getvalue())["recordings"]
-                self.assertEqual(len(recs), 1)
-                r = recs[0]
+                self.assertEqual(len(recs), 2)
+                orphan, r = recs
+                self.assertEqual((orphan["stamp"], orphan["cameras"], orphan["duration"], orphan["composite_uploaded"]),
+                                 ("2026-10-06_10-00-00", [], 90.0, True))
                 self.assertEqual((r["stamp"], r["type"], r["cameras"]), ("2026-10-07_08-27-18", "Manual", ["Front", "Rear"]))
                 self.assertEqual(r["files"]["Rear"], "BMWClips/Manual/2026-10-07/2026-10-07_08-27-19_Manual_Camera_Rear.mp4")
                 self.assertEqual(r["duration"], 31.0)      # Rear starts 1 s late and runs 30 s
                 self.assertEqual(r["composite"], "BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4")
-            self.assertEqual(len(json.load(open(cache))), 2)
+                self.assertFalse(r["composite_uploaded"])
+            self.assertEqual(len(json.load(open(cache))), 3)
+
+    def test_compose_list_skips_uploaded(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "out")
+            day = "BMWComposed/Manual/2026-10-07"
+            os.makedirs(os.path.join(out, day))
+            names = [f"{day}/2026-10-07_0{h}-00-00_Manual_Composite.mp4" for h in (1, 2)]
+            for n in names:
+                open(os.path.join(out, n), "w").close()
+            uploaded = os.path.join(out, ".uploaded")
+            with open(uploaded, "w") as f:
+                f.write(names[0] + "\n" + f"{day}/deleted_Composite.mp4\n")
+            lst, out_list, mp = (os.path.join(d, x) for x in ("list", "outlist", "map"))
+            open(lst, "w").close()
+            rc = bmwcam.main(["compose-list", "--root", d, "--list", lst, "--out-root", out,
+                              "--out-list", out_list, "--map", mp, "--uploaded", uploaded])
+            self.assertEqual(rc, 0)
+            self.assertEqual(open(out_list).read().split(), [names[1]])
+            # entries for deleted composites are dropped
+            self.assertEqual(open(uploaded).read().split(), [names[0]])
 
     def test_weblist_without_clips(self):
         import io

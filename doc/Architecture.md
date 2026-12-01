@@ -83,7 +83,7 @@ Inside `/backingfiles`:
 | `cam_disk.bin` | The dashcam drive the car records to (`CAM_SIZE`). |
 | `music_disk.bin`, `lightshow_disk.bin`, `boombox_disk.bin` | Optional extra drives (Tesla features), exposed as extra LUNs. |
 | `snapshots/snap-NNNNNN/snap.bin` | Reflink snapshot of `cam_disk.bin`. `snap.bin.toc` lists its files; `mnt` links to the autofs mount point. |
-| `bmw_composed/` | BMW multi-camera composites waiting to be uploaded. |
+| `bmw_composed/` | BMW multi-camera composites, kept after upload (`.uploaded` lists the uploaded ones). |
 | `bmwprobe/sessions/` | Output of `bmw_probe.py` runs. |
 
 Inside `/mutable/TeslaCam` (all symlinks into snapshots):
@@ -119,7 +119,7 @@ runs, reads the config through `envsetup.sh`, and starts background helpers:
 | Helper (process name) | What it does |
 |---|---|
 | `snapshotloop` | Every `SNAPSHOT_INTERVAL` seconds (default 3480), calls `waitforidle` to wait for a gap in the car's writes, then `make_snapshot.sh`. |
-| `freespacemanager` | Every 30 s, checks free space on `/backingfiles`. Below 10 GB + 3 % of the disk, runs `manage_free_space.sh`, which deletes the oldest snapshots. |
+| `freespacemanager` | Every 30 s, checks free space on `/backingfiles`. Below 10 GB + 3 % of the disk, runs `manage_free_space.sh`, which deletes the oldest snapshots, then BMW composites (uploaded ones first). |
 | `logrotator` | Rotates the nginx logs every 30 minutes. |
 | `wifichecker` | Watches `dmesg` for a Broadcom Wi-Fi firmware failure and reloads the driver. |
 | `temperature_monitor` | Optional CPU temperature logging and alerts. |
@@ -145,7 +145,8 @@ Then the main sequence:
         recordings, and anything the optional `/root/bin/archive-filter`
         removes.
       - BMW clips: `bmwcam.py compose-list` builds H.265 composites into
-        `/backingfiles/bmw_composed/`.
+        `/backingfiles/bmw_composed/`. They're uploaded through hard links,
+        so they stay on the board afterwards.
       - Send a "starting" notification, then run `archive-clips.sh` with
         the file lists. Most backends delete each source as it's uploaded,
         so a missing symlink afterwards means "archived".
@@ -188,7 +189,7 @@ Everything under `run/` is installed to `/root/bin/` on the device.
 | USB gadget off | `run/disable_gadget.sh` | archiveloop, web UI | Detaches and tears down that gadget so the board can safely fsck/mount the images. |
 | Snapshot | `run/make_snapshot.sh` | archiveloop | `cp --reflink` of `cam_disk.bin`, optional fsck, write a `.toc`, discard it if identical to the last one, otherwise build the `/mutable/TeslaCam` symlinks (Tesla folders plus BMW clips by type and date). |
 | Snapshot release | `run/release_snapshot.sh` | `manage_free_space.sh`, `make_snapshot.sh` | Unmounts and deletes a snapshot and removes the symlinks that pointed into it. |
-| Free-space manager | `run/manage_free_space.sh` | archiveloop `freespacemanager` | Deletes oldest snapshots until free space reaches the reserve. |
+| Free-space manager | `run/manage_free_space.sh` | archiveloop `freespacemanager` | Deletes the oldest snapshots (down to the newest one), then the oldest BMW composites, uploaded ones first, until free space reaches the reserve. |
 | Idle detector | `run/waitforidle` | archiveloop `snapshotloop` | Watches the gadget's `file-storage` kernel thread write counter and waits (up to 90 s) for 5 s with no writes, so snapshots don't land mid-burst. |
 | Snapshot automount map | `run/auto.teslausb` (dash) | autofs | Returns mount options for `/tmp/snapshots/snap-*`: the image file, read-only, at the partition offset. |
 | Extra-drive automount map | `run/auto.www` (dash) | autofs | Same for Music, LightShow and Boombox under `/var/www/html/fs/`, read-write (for the web file browser). |
@@ -268,7 +269,7 @@ Set-up: [ConfigureNotificationsForArchive.md](ConfigureNotificationsForArchive.m
 
 | Component | Program | Purpose |
 |---|---|---|
-| Web server | nginx, config `teslausb-www/teslausb.nginx` | Serves `/var/www/html` on port 80, plus `/BMWComposed/` from `/backingfiles/bmw_composed/` (composites not yet uploaded). Optional basic auth when `WEB_USERNAME`/`WEB_PASSWORD` are set. |
+| Web server | nginx, config `teslausb-www/teslausb.nginx` | Serves `/var/www/html` on port 80, plus `/BMWComposed/` and `/TeslaCam/BMWComposed/` from `/backingfiles/bmw_composed/` (composites kept on the board). Optional basic auth when `WEB_USERNAME`/`WEB_PASSWORD` are set. |
 | Static UI | `teslausb-www/html/` (`index.html`, `filebrowser.js`, ...) plus the prebuilt viewer downloaded from teslausb-webui into `/var/www/html/new` | Video viewer (Tesla clips, plus a BMW menu, see [BMW.md](BMW.md#web-viewer)), file browser for the music/lightshow/boombox drives, logs, diagnostics, settings. The optional `/new` UI comes from upstream and doesn't show BMW recordings. |
 | Video FS | `teslausb-www/cttseraser.cpp`, built to `/root/cttseraser` and mounted via `/sbin/mount.ctts` | Read-only FUSE view of `/mutable/TeslaCam` at `/var/www/html/TeslaCam` that blanks the MP4 `ctts` box so the car's videos play correctly in browsers. |
 | CGI scripts | `teslausb-www/html/cgi-bin/*.sh` via fcgiwrap (run as `www-data` with passwordless sudo) | `status.sh` (JSON status), `videolist.sh` (Tesla clips), `bmwclips.sh` (BMW recordings as JSON, via `bmwcam.py weblist`), `config.sh`, `trigger_sync.sh`, `toggledrives.sh` (gadget on/off), `diagnose.sh`, `reboot.sh`; file operations `ls/cp/mv/rm/mkdir/upload/download/downloadzip.sh`; BLE `pairBLEkey.sh`, `checkBLEstatus.sh`; `randomdata.sh` (speed test). |

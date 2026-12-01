@@ -2048,7 +2048,10 @@ class VideoSegment {
   addVideo(path) {
     /* BMW Drive Recorder: <date>_<time>_<type>_Camera_<Front|Rear|Left|Right>.mp4 */
     var bmw = path.match(/_camera_(front|rear|left|right)\.mp4$/i);
-    if (bmw) {
+    if (path.match(/_composite\.mp4$/i)) {
+      /* BMW multi-camera composite, played in the front tile */
+      this.front = path;
+    } else if (bmw) {
       var cam = bmw[1].toLowerCase();
       if (cam == 'front') {
         this.front = path;
@@ -2413,7 +2416,7 @@ class VideoSequence {
     currentsequence=this;
     var slider = document.getElementById('position');
     slider.max = this.totalDuration() - 1;
-    showComposite(this.composite);
+    showComposite(this.composite, this.compositeuploaded);
     slider.oninput = this.onSeek.bind(this);
     slider.onmousedown = this.onSeekStart.bind(this);
     slider.onchange =  this.onSeekEnd.bind(this);
@@ -2918,9 +2921,8 @@ function flipdropdownsfromclick() {
 
 readconfig();
 
-/* show a link to the multi-camera composite of a BMW recording, if it
-   hasn't been uploaded (and removed from the device) yet */
-function showComposite(path) {
+/* show a link to the multi-camera composite of a BMW recording */
+function showComposite(path, uploaded) {
   var d = document.getElementById('bmwcomposite');
   d.textContent = "";
   if (path == undefined || path == null) {
@@ -2932,6 +2934,7 @@ function showComposite(path) {
   a.style.color = "white";
   a.textContent = "Combined video";
   d.appendChild(a);
+  d.appendChild(document.createTextNode(uploaded ? " (uploaded)" : " (not uploaded yet)"));
 }
 
 /* BMW Drive Recorder recordings, from cgi-bin/bmwclips.sh. Each recording
@@ -2948,14 +2951,19 @@ function addBMWRecordings() {
     var sequence = new VideoSequence("BMWClips", name);
     sequence.eventtype = rec.type;
     sequence.composite = rec.composite;
+    sequence.compositeuploaded = rec.composite_uploaded;
     videos["BMWClips"][name] = sequence;
     var segment = sequence.getSegmentByName(rec.stamp);
     segment.paths = {};
     if (rec.duration) {
       segment.durationms = Math.round(rec.duration * 1000);
     }
-    for (var cam of rec.cameras) {
-      var rel = rec.files[cam];
+    var rels = rec.cameras.map(function(cam) { return rec.files[cam]; });
+    if (rels.length == 0 && rec.composite) {
+      /* raw clips are gone, only the composite is left */
+      rels = [rec.composite];
+    }
+    for (var rel of rels) {
       var filename = rel.substring(rel.lastIndexOf('/') + 1);
       segment.paths[filename] = rel;
       segment.addVideo(filename);

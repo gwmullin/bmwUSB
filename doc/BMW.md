@@ -33,11 +33,41 @@ Files of the same type whose timestamps are within 2 seconds of each other
 2. `archiveloop` picks up `BMWClips/*` like SavedClips (`ARCHIVE_BMWCLIPS`).
 3. Before uploading, `bmwcam.py compose-list` re-encodes each clip set into a
    single H.265 video in `/backingfiles/bmw_composed/`, uploaded to
-   `BMWComposed/<type>/<date>/<stamp>_<type>_Composite.mp4`.
-4. Raw clips are uploaded too unless `BMW_ARCHIVE_RAW=false`. In that case a
-   raw clip is marked archived once its composite has been uploaded.
-5. When space is low after archiving, archived BMW clips on the car's drive
+   `BMWComposed/<type>/<date>/<stamp>_<type>_Composite.mp4`. This also runs
+   with `ARCHIVE_SYSTEM=none`, in which case composites are only kept on the
+   board.
+4. **Composites stay on the board after upload.** archiveloop uploads a hard
+   link from `/backingfiles/bmw_upload/` (every archive module deletes what it
+   uploads), so the composite itself is kept. Uploaded composites are listed
+   in `/backingfiles/bmw_composed/.uploaded` and aren't uploaded again.
+5. Raw clips are uploaded too unless `BMW_ARCHIVE_RAW=false`. With that
+   setting **raw footage is never uploaded**: a raw clip is marked archived
+   once its composite has been uploaded, and is then deleted from the car's
+   drive when space is needed. A clip set that couldn't be composed (no
+   hardware encoder, or a broken file) keeps its raw clips on the board
+   until it can be.
+6. When space is low after archiving, archived BMW clips on the car's drive
    are deleted oldest first, like Tesla clips.
+
+### Which footage is deleted first
+
+Composites are kept in preference to raw footage. When `/backingfiles` runs
+low (`manage_free_space.sh`, the same check that protects room for new
+recordings):
+
+1. Old snapshots (raw footage) are deleted, oldest first, down to the newest
+   one.
+2. Then composites that have been uploaded, oldest first.
+3. Then composites that haven't been uploaded yet, oldest first, with a
+   warning in `archiveloop.log`. This only happens when there's nothing else
+   left to delete, because the car must always have room to record.
+
+On the car's drive itself, raw clips are deleted oldest first after a
+successful archive run, as before. Composites aren't on the car's drive, so
+they aren't affected.
+
+At the default 8 Mbit/s a composite takes about 60 MB per minute of
+recording.
 
 ### Composite layout
 
@@ -97,16 +127,23 @@ the event type shown when it isn't `Manual`. Selecting one plays all of its
 cameras together: Front in the front tile, Rear in the rear tile, Left and
 Right in the side tiles. The timeline uses the recording's real length.
 
-If the recording's composite hasn't been uploaded yet, a **Combined video**
-link opens it from `/BMWComposed/` on the board. Archiving removes uploaded
-composites from the board, so after a successful upload that link goes away
-and the composite is only on your archive server.
+If the board has the recording's composite, a **Combined video** link opens
+it, marked "(uploaded)" or "(not uploaded yet)". Recordings whose raw clips
+have been deleted are still listed as long as their composite is on the
+board, and play the composite in the main tile.
+
+Composites are H.265. Safari plays them; Chrome and Edge only do when the
+computer has an HEVC hardware decoder; Firefox mostly doesn't. Download the
+file or use VLC if it doesn't play.
 
 The list comes from `cgi-bin/bmwclips.sh`, which runs `bmwcam.py weblist`.
 That reads each clip's length from its MP4 header and caches the result in
 `/tmp/bmwcam_durations.json`, since snapshot files never change.
 
-Raw clips are also browsable as plain files at `/TeslaCam/BMWClips/`.
+In the **Recordings** tab, `BMWClips` holds the raw clips and `BMWComposed`
+the composites on the board (also at `/BMWComposed/`). `BMWComposed` is a
+link in `/mutable/TeslaCam` to `/backingfiles/bmw_composed/BMWComposed`, so it
+also appears in the Samba share when that's enabled.
 
 ### Manual use
 

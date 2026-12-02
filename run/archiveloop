@@ -512,7 +512,9 @@ function archive_teslacam_clips () {
   # apply custom removals/additions
   filterfile "${sentrylist}"
 
-  # Build multi-camera H.265 composites of the BMW clip sets being archived.
+  # BMW clips: hold back files the car may still be writing (so a truncated
+  # copy isn't uploaded and marked archived), and build multi-camera H.265
+  # composites of the clip sets being archived.
   # Composites stay in $composed_root after upload so they can be watched on
   # the device (manage_free_space.sh deletes them, uploaded ones first, when
   # space runs low). $composed_uploaded lists the ones already uploaded;
@@ -522,18 +524,32 @@ function archive_teslacam_clips () {
   local -r composed_uploaded=$composed_root/.uploaded
   local -r composed_list=/tmp/bmw_composed_files
   local -r composed_map=/tmp/bmw_composed_map
+  local -r bmw_defer_list=/tmp/bmw_deferred_files
   local -r upload_root=/backingfiles/bmw_upload
   true > "$composed_list"
   true > "$composed_map"
-  if [ "${BMW_COMPOSE:-true}" = "true" ] &&
+  true > "$bmw_defer_list"
+  if { [ "${BMW_COMPOSE:-true}" = "true" ] || [ "${ARCHIVE_SYSTEM:-none}" != "none" ]; } &&
      { grep -q '^BMWClips/' "$sentrylist" || [ -d "$composed_root" ]; }
   then
-    log "Building BMW composites..."
+    local -a compose_opts=()
+    if [ "${BMW_COMPOSE:-true}" = "true" ]
+    then
+      log "Building BMW composites..."
+    else
+      compose_opts=("--no-compose")
+    fi
     if ! /root/bin/bmwcam.py compose-list --root "$overlaymerged" --list "$sentrylist" \
          --out-root "$composed_root" --out-list "$composed_list" --map "$composed_map" \
-         --uploaded "$composed_uploaded" >> "$LOG_FILE" 2>&1
+         --uploaded "$composed_uploaded" --defer "$bmw_defer_list" --state /mutable/bmw_state.json \
+         ${compose_opts[@]+"${compose_opts[@]}"} >> "$LOG_FILE" 2>&1
     then
       log "BMW compose step failed"
+    fi
+    if [ -s "$bmw_defer_list" ]
+    then
+      log "Holding back $(wc -l < "$bmw_defer_list") BMW file(s) until they are finished"
+      prunefile "${sentrylist}" "$bmw_defer_list"
     fi
     if [ "${ARCHIVE_SYSTEM:-none}" = "none" ]
     then

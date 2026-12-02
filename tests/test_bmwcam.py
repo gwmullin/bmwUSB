@@ -3,6 +3,7 @@
 
 Tests marked 'ffmpeg' are skipped when ffmpeg/libx265 aren't installed."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -99,7 +100,38 @@ class CommandTest(unittest.TestCase):
         infos["Rear"] = info(audio=True)
         cmd, fg = self.build(bmwcam.CAMERAS, infos=infos)
         self.assertIn("scale=720:540,pad=960:540", fg)
-        self.assertIn("1:a:0", cmd)
+        self.assertIn("[1:a:0]asetpts=PTS-STARTPTS[aout]", fg)
+        self.assertIn("[aout]", cmd)
+
+    def test_audio_delayed_with_its_camera(self):
+        clips = [bmwcam.parse_clip("2026-10-07_08-27-18_Manual_Camera_Front.mp4"),
+                 bmwcam.parse_clip("2026-10-07_08-27-19_Manual_Camera_Rear.mp4")]
+        s = bmwcam.group_clips(clips, tolerance=2)[0]
+        infos = {"Front": info(), "Rear": info(audio=True)}
+        fg = bmwcam.build_command(s, infos, "out.mp4", "software")
+        fg = fg[fg.index("-filter_complex") + 1]
+        self.assertIn("tpad=start_duration=1.000", fg)
+        self.assertIn("[1:a:0]asetpts=PTS-STARTPTS,adelay=delays=1000:all=1[aout]", fg)
+
+    def test_single_camera_with_audio(self):
+        cmd, fg = self.build(["Rear"], infos={"Rear": info(audio=True)})
+        self.assertIn("[vout];[0:a:0]", fg)
+
+    def test_timeout(self):
+        s = bmwcam.group_clips([bmwcam.parse_clip("2026-10-07_08-27-18_Manual_Camera_Front.mp4")])[0]
+        self.assertEqual(bmwcam.compose_timeout(s, {"Front": info(dur=10)}), 300)
+        self.assertEqual(bmwcam.compose_timeout(s, {"Front": info(dur=60)}), 600)
+        os.environ["BMW_COMPOSE_TIMEOUT"] = "42"
+        self.assertEqual(bmwcam.compose_timeout(s, {"Front": info(dur=60)}), 42)
+
+    def test_validate_settings(self):
+        bmwcam.validate_settings()
+        for name, value in (("BMW_COMPOSE_TILE", "960"), ("BMW_GROUP_TOLERANCE", "two"),
+                            ("BMW_COMPOSE_LAYOUT", "Front;Rear")):
+            os.environ[name] = value
+            with self.assertRaises(ValueError, msg=name):
+                bmwcam.validate_settings()
+            del os.environ[name]
 
     def test_layout_validation(self):
         os.environ["BMW_COMPOSE_LAYOUT"] = "Front,Front;Left,Right"
@@ -128,6 +160,18 @@ class InspectTest(unittest.TestCase):
         try:
             r = bmwcam.inspect_mp4(f.name)
             self.assertTrue(r["tail_zero"])
+        finally:
+            os.unlink(f.name)
+
+    def test_malformed_moov(self):
+        # mvhd claims version 1 but is too short to hold the fields
+        moov = self.box(b"moov", self.box(b"mvhd", b"\x01"))
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(self.box(b"ftyp", b"isom" + b"\0" * 8) + self.box(b"mdat", b"x" * 64) + moov)
+        try:
+            r = bmwcam.inspect_mp4(f.name)
+            self.assertFalse(r["complete"])
+            self.assertTrue(r["truncated"])
         finally:
             os.unlink(f.name)
 
@@ -257,34 +301,179 @@ class FragmentedTest(unittest.TestCase):
             self.assertTrue(0 < r["duration_s"] < 6.0)
 
 
+def make_clip(path, seconds=1, audio=False):
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=s=320x180:r=25:d={seconds}"]
+    if audio:
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}", "-c:a", "aac"]
+    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", path]
+    subprocess.run(cmd, check=True)
+
+
+def read_lines(path):
+    with open(path) as f:
+        return f.read().splitlines()
+
+
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg")
 class ComposeListTest(unittest.TestCase):
-    def test_compose_list(self):
+    DAY = "BMWClips/Manual/2026-10-07"
+    COMPOSITE = "BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4"
+
+    def setUp(self):
+        for k in list(os.environ):
+            if k.startswith("BMW_"):
+                del os.environ[k]
         os.environ["BMW_COMPOSE_ALLOW_SOFTWARE"] = "true"
         os.environ["BMW_COMPOSE_TILE"] = "160x90"
-        with tempfile.TemporaryDirectory() as d:
-            root, store = os.path.join(d, "root"), os.path.join(d, "store")
-            os.makedirs(os.path.join(root, "BMWClips/Manual/2026-10-07"))
-            os.makedirs(store)
-            rels = []
-            for cam in ("Front", "Rear"):
-                name = f"2026-10-07_08-27-18_Manual_Camera_{cam}.mp4"
-                subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=1",
-                                "-c:v", "libx264", "-preset", "ultrafast", os.path.join(store, name)], check=True)
-                rel = f"BMWClips/Manual/2026-10-07/{name}"
-                os.symlink(os.path.join(store, name), os.path.join(root, rel))
-                rels.append(rel)
-            lst = os.path.join(d, "list")
-            with open(lst, "w") as f:
-                f.write("SavedClips/2026-10-07_08-00-00/front.mp4\n" + "\n".join(rels) + "\n")
-            out_root, out_list, mp = (os.path.join(d, x) for x in ("out", "outlist", "map"))
-            rc = bmwcam.main(["compose-list", "--root", root, "--list", lst, "--out-root", out_root,
-                              "--out-list", out_list, "--map", mp, "--accel", "software"])
-            self.assertEqual(rc, 0)
-            composite = "BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4"
-            self.assertEqual(open(out_list).read().split(), [composite])
-            self.assertEqual(sorted(l.split("\t")[1] for l in open(mp).read().splitlines()), sorted(rels))
-            self.assertTrue(bmwcam.inspect_mp4(os.path.join(out_root, composite))["complete"])
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.root, self.store = os.path.join(d, "root"), os.path.join(d, "store")
+        os.makedirs(os.path.join(self.root, self.DAY))
+        os.makedirs(self.store)
+        self.lst, self.out_root, self.out_list, self.map, self.defer, self.state = (
+            os.path.join(d, x) for x in ("list", "out", "outlist", "map", "defer", "state.json"))
+        self.ffmpeg, self.short = bmwcam.FFMPEG, bmwcam.SHORT_BYTES
+        bmwcam.SHORT_BYTES = 1000           # test clips are far smaller than real ones
+
+    def tearDown(self):
+        bmwcam.FFMPEG, bmwcam.SHORT_BYTES = self.ffmpeg, self.short
+        self.tmp.cleanup()
+
+    def add(self, cam, stamp="08-27-18", seconds=1, truncate=False):
+        name = f"2026-10-07_{stamp}_Manual_Camera_{cam}.mp4"
+        src = os.path.join(self.store, name)
+        make_clip(src, seconds)
+        if truncate:
+            with open(src, "r+b") as f:
+                f.truncate(os.path.getsize(src) // 2)
+        rel = f"{self.DAY}/{name}"
+        os.symlink(src, os.path.join(self.root, rel))
+        return rel
+
+    def run_list(self, rels, *extra):
+        with open(self.lst, "w") as f:
+            f.write("SavedClips/2026-10-07_08-00-00/front.mp4\n" + "".join(r + "\n" for r in rels))
+        rc = bmwcam.main(["compose-list", "--root", self.root, "--list", self.lst,
+                          "--out-root", self.out_root, "--out-list", self.out_list, "--map", self.map,
+                          "--defer", self.defer, "--state", self.state, "--accel", "software", *extra])
+        self.assertEqual(rc, 0)
+
+    def test_compose_list(self):
+        rels = [self.add("Front"), self.add("Rear")]
+        self.run_list(rels)
+        self.assertEqual(read_lines(self.out_list), [self.COMPOSITE])
+        self.assertEqual(sorted(l.split("\t")[1] for l in read_lines(self.map)), sorted(rels))
+        self.assertEqual(read_lines(self.defer), [])
+        self.assertTrue(bmwcam.inspect_mp4(os.path.join(self.out_root, self.COMPOSITE))["complete"])
+
+    def test_siblings_complete_the_set(self):
+        # Front and Rear were archived earlier; only Left is a candidate now.
+        self.add("Front")
+        self.add("Rear")
+        left = self.add("Left")
+        self.run_list([left])
+        out = bmwcam.ffprobe(os.path.join(self.out_root, self.COMPOSITE))
+        self.assertEqual((out["width"], out["height"]), (320, 180))   # 2x2 grid, not one tile
+        self.assertEqual([l.split("\t")[1] for l in read_lines(self.map)], [left])
+
+    def test_unfinished_clip_is_held_back_then_released(self):
+        front = self.add("Front")
+        rear = self.add("Rear", truncate=True)
+        self.run_list([front, rear])
+        # the unfinished file and the rest of its set wait for the next run
+        self.assertEqual(read_lines(self.defer), sorted([front, rear]))
+        self.assertEqual(read_lines(self.map), [])
+        self.assertEqual(read_lines(self.out_list), [])
+        # same size on the next run: cut off for good, upload it as is and
+        # compose the rest of the set without it
+        self.run_list([front, rear])
+        self.assertEqual(read_lines(self.defer), [])
+        self.assertEqual([l.split("\t")[1] for l in read_lines(self.map)], [front])
+
+    def test_fragmented_clip_needs_mfra(self):
+        # Between two fragments a file the car is still writing parses as
+        # complete; only the mfra at the end says it's finished.
+        name = "2026-10-07_08-27-18_Manual_Camera_Front.mp4"
+        src = os.path.join(self.store, name)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=4",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
+                        "-movflags", "+frag_keyframe+empty_moov+default_base_moof", src], check=True)
+        self.assertTrue(bmwcam.clip_complete(src))
+        r = bmwcam.inspect_mp4(src)
+        mfra = next(b for b in r["boxes"] if b["type"] == "mfra")
+        with open(src, "r+b") as f:
+            f.truncate(mfra["offset"])          # cut at a fragment boundary
+        r = bmwcam.inspect_mp4(src)
+        self.assertTrue(r["complete"] and r["fragmented"] and not r["mfra"])
+        self.assertFalse(bmwcam.clip_complete(src))
+        rel = f"{self.DAY}/{name}"
+        os.symlink(src, os.path.join(self.root, rel))
+        self.run_list([rel])
+        self.assertEqual(read_lines(self.defer), [rel])
+
+    def test_cut_off_recording_composed_live_is_not_held_back(self):
+        front = self.add("Front")
+        rear = self.add("Rear", truncate=True)
+        os.makedirs(os.path.dirname(os.path.join(self.out_root, self.COMPOSITE)))
+        make_clip(os.path.join(self.out_root, self.COMPOSITE))
+        self.run_list([front, rear])
+        self.assertEqual(read_lines(self.defer), [])
+        self.assertEqual(sorted(l.split("\t")[1] for l in read_lines(self.map)), sorted([front, rear]))
+
+    def test_live_composite_is_picked_up(self):
+        # bmwlive.py composed it already: mapped without encoding again
+        front = self.add("Front")
+        os.makedirs(os.path.dirname(os.path.join(self.out_root, self.COMPOSITE)))
+        make_clip(os.path.join(self.out_root, self.COMPOSITE))
+        bmwcam.ffmpeg_caps()
+        bmwcam.FFMPEG = "false"
+        self.run_list([front])
+        self.assertEqual(read_lines(self.map), [f"{self.COMPOSITE}\t{front}"])
+
+    def test_no_compose_only_defers_unfinished(self):
+        front = self.add("Front")
+        rear = self.add("Rear", truncate=True)
+        self.run_list([front, rear], "--no-compose")
+        self.assertEqual(read_lines(self.defer), [rear])
+        self.assertEqual(read_lines(self.map), [])
+
+    def test_failures_are_counted_and_given_up(self):
+        os.environ["BMW_COMPOSE_MAX_FAILURES"] = "2"
+        rels = [self.add("Front"), self.add("Rear")]
+        bmwcam.ffmpeg_caps()
+        bmwcam.FFMPEG = "false"             # every encode fails
+        for expected in (1, 2, 2):
+            self.run_list(rels)
+            with open(self.state) as f:
+                self.assertEqual(json.load(f)["failures"], {self.COMPOSITE: expected})
+            self.assertEqual(read_lines(self.map), [])
+
+    def test_bad_setting_still_lists_leftovers(self):
+        os.makedirs(os.path.dirname(os.path.join(self.out_root, self.COMPOSITE)))
+        make_clip(os.path.join(self.out_root, self.COMPOSITE))
+        os.environ["BMW_COMPOSE_TILE"] = "huge"
+        front = self.add("Front")
+        self.run_list([front])
+        # nothing can be encoded, but the existing composite is still listed
+        # for upload and counts for its clip
+        self.assertEqual(read_lines(self.out_list), [self.COMPOSITE])
+        self.assertEqual(read_lines(self.map), [f"{self.COMPOSITE}\t{front}"])
+
+    def test_audio_follows_delayed_camera(self):
+        front = self.add("Front", seconds=3)
+        name = "2026-10-07_08-27-19_Manual_Camera_Rear.mp4"
+        make_clip(os.path.join(self.store, name), seconds=2, audio=True)
+        rear = f"{self.DAY}/{name}"
+        os.symlink(os.path.join(self.store, name), os.path.join(self.root, rear))
+        self.run_list([front, rear])
+        out = os.path.join(self.out_root, self.COMPOSITE)
+        r = subprocess.run(["ffmpeg", "-v", "info", "-i", out, "-map", "0:a", "-af",
+                            "silencedetect=n=-50dB:d=0.5", "-f", "null", "-"],
+                           capture_output=True, text=True)
+        end = [l for l in r.stderr.splitlines() if "silence_end" in l]
+        self.assertTrue(end, r.stderr[-500:])
+        silence = float(end[0].split("silence_end:")[1].split()[0])
+        self.assertAlmostEqual(silence, 1.0, delta=0.15)
 
 
 if __name__ == "__main__":

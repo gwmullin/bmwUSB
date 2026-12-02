@@ -146,9 +146,12 @@ Then the main sequence:
       - Remove entries already in `/mutable/sentry_files_archived`, short
         recordings, and anything the optional `/root/bin/archive-filter`
         removes.
-      - BMW clips: `bmwcam.py compose-list` builds H.265 composites into
-        `/backingfiles/bmw_composed/`. They're uploaded through hard links,
-        so they stay on the board afterwards.
+      - BMW clips: `bmwcam.py compose-list` holds back clips that aren't
+        finished MP4s yet (for fragmented files: no `mfra`), together with the
+        rest of their recording, so nothing is uploaded truncated. It then
+        builds H.265 composites into `/backingfiles/bmw_composed/`, or picks
+        up the ones `bmwlive.py` already made. They're uploaded through hard
+        links, so they stay on the board afterwards.
       - Send a "starting" notification, then run `archive-clips.sh` with
         the file lists. Most backends delete each source as it's uploaded,
         so a missing symlink afterwards means "archived".
@@ -360,7 +363,7 @@ latest scripts from `REPO`/`BRANCH`, run `setup-teslausb upgrade` instead.
 | Full health report | `sudo /root/bin/setup-teslausb diagnose` (web: Diagnostics) |
 | Service status | `systemctl status teslausb`, `journalctl -u teslausb` |
 | USB connection state | `cat /sys/class/udc/*/state` (`configured` = the car is using the drive) |
-| BMW composite step | `archiveloop.log` lines from `bmwcam`; `bmwcam.py doctor` for encoder checks |
+| BMW composite step | `archiveloop.log` lines from `bmwcam`; `bmwcam.py doctor` for encoder checks; held-back clips and failure counts in `/mutable/bmw_state.json` |
 | BMW probe | `/tmp/bmw_probe.log`, `/backingfiles/bmwprobe/sessions/` |
 
 Useful manual triggers:
@@ -402,4 +405,7 @@ sample-footage/           local-only real footage (git-ignored)
   `bmwcam.py compose -n` to print ffmpeg commands without running them.
 - **Installing from this fork:** set `REPO=gwmullin`, `REPO_NAME=bmwUSB` and
   `BRANCH=<your branch>` in the config so `rc.local` and `setup-teslausb`
-  download this repository instead of upstream teslausb.
+  download this repository instead of upstream teslausb. On the Radxa the
+  generic installer needs an extra step, see [RadxaZero3W.md](RadxaZero3W.md).
+- More on iterating on the board, conventions and CI coverage:
+  [Development.md](Development.md).

@@ -18,6 +18,9 @@ It keeps all of teslausb's Tesla features, and additionally:
 | [How bmwUSB works](doc/Architecture.md) | Architecture, storage layout, the archive loop, and a reference of every component and the program that runs it |
 | [BMW Drive Recorder support](doc/BMW.md) | BMW file naming, composites, hardware encoding, the probe experiment |
 | [Live transcoding](doc/LiveTranscoding.md) | Composing BMW recordings while the car is still recording them |
+| [Installing on a Radxa Zero 3W](doc/RadxaZero3W.md) | Generic installer, pointing setup at this fork, building ffmpeg-rockchip |
+| [Development](doc/Development.md) | Repo layout, tests, trying changes on the board |
+| [Code review notes](doc/CodeReview.md) | Known issues and suggested fixes |
 | [One-step setup](doc/OneStepSetup.md) | Flashing an image and the config file |
 | [Archive to a CIFS/NFS share](doc/SetupShare.md) | Windows/Samba/NAS archive setup |
 | [Archive with rsync](doc/SetupRSync.md) | rsync over SSH |
@@ -28,6 +31,8 @@ It keeps all of teslausb's Tesla features, and additionally:
 
 To install from this fork rather than upstream teslausb, set `REPO=gwmullin`,
 `REPO_NAME=bmwUSB` and `BRANCH` in `teslausb_setup_variables.conf`.
+On the Radxa Zero 3W, see [RadxaZero3W.md](doc/RadxaZero3W.md): the generic
+installer needs an extra step to use this fork.
 
 ## Intro (from teslausb)
 

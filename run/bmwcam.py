@@ -330,6 +330,26 @@ def _parse_moof(buf, trex):
     return out
 
 
+def _parse_moov(buf, start, end, result, trex):
+    for t2, o2, s2, h2, _ in iter_boxes(lambda o, n: buf[o:o + n], start, end):
+        if t2 == b"mvex":
+            result["fragmented"] = True
+            for t3, o3, s3, h3, _ in iter_boxes(lambda o, n: buf[o:o + n], o2 + h2, o2 + s2):
+                if t3 == b"trex":
+                    b3 = o3 + h3
+                    tid, _desc, ddur = struct.unpack(">III", buf[b3 + 4:b3 + 16])
+                    trex[tid] = ddur
+        elif t2 == b"mvhd":
+            b = o2 + h2
+            if buf[b] == 1:
+                ts, dur = struct.unpack(">IQ", buf[b + 20:b + 32])
+            else:
+                ts, dur = struct.unpack(">II", buf[b + 12:b + 20])
+            result["duration_s"] = round(dur / ts, 3) if ts else None
+        elif t2 == b"trak":
+            result["tracks"].append(_parse_trak(buf, o2 + h2, o2 + s2))
+
+
 def inspect_mp4(path, max_moov=64 * 1024 * 1024):
     """Describe the top-level structure of a (possibly incomplete) MP4."""
     st = os.stat(path)
@@ -377,7 +397,7 @@ def inspect_mp4(path, max_moov=64 * 1024 * 1024):
                             acc = frag.setdefault(tid, [0, 0])
                             acc[0] += n
                             acc[1] += d
-                    except struct.error:
+                    except (struct.error, IndexError):
                         pass
             elif typ == b"mfra":
                 result["mfra"] = True
@@ -386,23 +406,12 @@ def inspect_mp4(path, max_moov=64 * 1024 * 1024):
                 result["moov_before_mdat"] = not seen_mdat
                 if "truncated" not in flags and bsize <= max_moov:
                     buf = read_at(off, bsize)
-                    for t2, o2, s2, h2, _ in iter_boxes(lambda o, n: buf[o:o + n], hlen, bsize):
-                        if t2 == b"mvex":
-                            result["fragmented"] = True
-                            for t3, o3, s3, h3, _ in iter_boxes(lambda o, n: buf[o:o + n], o2 + h2, o2 + s2):
-                                if t3 == b"trex":
-                                    b3 = o3 + h3
-                                    tid, _desc, ddur = struct.unpack(">III", buf[b3 + 4:b3 + 16])
-                                    trex[tid] = ddur
-                        elif t2 == b"mvhd":
-                            b = o2 + h2
-                            if buf[b] == 1:
-                                ts, dur = struct.unpack(">IQ", buf[b + 20:b + 32])
-                            else:
-                                ts, dur = struct.unpack(">II", buf[b + 12:b + 20])
-                            result["duration_s"] = round(dur / ts, 3) if ts else None
-                        elif t2 == b"trak":
-                            result["tracks"].append(_parse_trak(buf, o2 + h2, o2 + s2))
+                    try:
+                        _parse_moov(buf, hlen, bsize, result, trex)
+                    except (struct.error, IndexError, ZeroDivisionError):
+                        # malformed index: treat like a damaged/unfinished file
+                        result["truncated"] = True
+                        result["moov_error"] = True
         tail = read_at(max(0, size - 4096), 4096)
         result["tail_zero"] = bool(tail) and not tail.strip(b"\0")
     # Fragmented MP4 (the BMW Drive Recorder writes these): the moov carries
@@ -505,7 +514,7 @@ def ffprobe(path):
     if info["width"] is None:
         try:
             mp4 = inspect_mp4(path)
-        except OSError:
+        except Exception:           # never let a damaged file stop the caller
             mp4 = {"tracks": []}
         for t in mp4["tracks"]:
             if t.get("handler") == "vide":
@@ -622,11 +631,19 @@ def build_command(clipset, infos, out_path, accel, live=False):
     else:
         chains[-1] = chains[-1].rsplit("[", 1)[0] + "[vout]"
 
-    cmd += ["-filter_complex", ";".join(chains), "-map", "[vout]"]
-
+    # Audio from the first camera that has it, delayed by the same amount as
+    # that camera's video so the two stay in sync.
+    maps = ["-map", "[vout]"]
     audio_cam = next((c for c in cams if infos[c]["has_audio"]), None)
     if audio_cam is not None and env("BMW_COMPOSE_AUDIO", "true") == "true":
-        cmd += ["-map", f"{input_index[audio_cam]}:a:0", "-c:a", "aac", "-b:a", "96k"]
+        achain = f"[{input_index[audio_cam]}:a:0]asetpts=PTS-STARTPTS"
+        off_ms = round(clipset.offset(audio_cam) * 1000)
+        if off_ms > 0:
+            achain += f",adelay=delays={off_ms}:all=1"
+        chains.append(achain + "[aout]")
+        maps += ["-map", "[aout]", "-c:a", "aac", "-b:a", "96k"]
+
+    cmd += ["-filter_complex", ";".join(chains)] + maps
 
     gop = str(max(1, round(fps * 2)))
     if accel.startswith("rkmpp"):
@@ -645,6 +662,24 @@ def build_command(clipset, infos, out_path, accel, live=False):
     return cmd
 
 
+def _unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def compose_timeout(clipset, infos):
+    """Seconds to allow ffmpeg for one set: BMW_COMPOSE_TIMEOUT, or 10x the
+    video length (software encoding can be far slower than realtime), with a
+    5 minute floor."""
+    fixed = float(env("BMW_COMPOSE_TIMEOUT", "0"))
+    if fixed > 0:
+        return fixed
+    total = max((infos[c]["duration"] or 0) + clipset.offset(c) for c in clipset.cameras)
+    return max(300.0, 10 * total)
+
+
 def compose_set(clipset, out_path, accel=None, dry_run=False):
     """Compose one ClipSet into out_path.  Returns a stats dict."""
     accel = choose_accel(accel)
@@ -661,15 +696,19 @@ def compose_set(clipset, out_path, accel=None, dry_run=False):
     if dry_run:
         print(shlex.join(cmd))
         return stats
-    log(f"composing {clipset} -> {out_path} ({accel})")
+    timeout = compose_timeout(clipset, infos)
+    log(f"composing {clipset} -> {out_path} ({accel}, timeout {timeout:.0f}s)")
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # subprocess.run has already killed ffmpeg
+        _unlink(tmp)
+        raise RuntimeError(f"ffmpeg timed out after {timeout:.0f}s for {clipset} "
+                           "(hung hardware encoder?)")
     elapsed = time.monotonic() - t0
     if proc.returncode != 0:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        _unlink(tmp)
         raise RuntimeError(f"ffmpeg failed ({proc.returncode}) for {clipset}: {proc.stderr.strip()[-2000:]}")
     os.replace(tmp, out_path)
     out_info = ffprobe(out_path)
@@ -735,46 +774,216 @@ def cmd_compose(args):
     return 1 if failures else 0
 
 
+SHORT_BYTES = 100000                # archiveloop skips files smaller than this
+
+
+def validate_settings():
+    """Raise ValueError naming the first malformed BMW_* setting."""
+    parse_layout()
+    try:
+        if env("BMW_COMPOSE_TILE", "960x540").lower() != "native":
+            tile_size([])
+    except ValueError:
+        raise ValueError(f"BMW_COMPOSE_TILE must be WxH or native: {env('BMW_COMPOSE_TILE')!r}")
+    for name, default in (("BMW_GROUP_TOLERANCE", "2"), ("BMW_COMPOSE_FPS", "0"),
+                          ("BMW_COMPOSE_TIMEOUT", "0"), ("BMW_COMPOSE_MAX_SECONDS", "1800"),
+                          ("BMW_COMPOSE_MAX_FAILURES", "3"), ("BMW_INCOMPLETE_RUNS", "2"),
+                          ("BMW_LIVE_WAIT", "300")):
+        try:
+            float(env(name, default))
+        except ValueError:
+            raise ValueError(f"{name} must be a number: {env(name)!r}")
+    try:
+        shlex.split(env("BMW_COMPOSE_EXTRA_ARGS", ""))
+    except ValueError as e:
+        raise ValueError(f"BMW_COMPOSE_EXTRA_ARGS: {e}")
+
+
+def _env_number(name, default, cast=float):
+    try:
+        return cast(float(env(name, str(default))))
+    except ValueError:
+        return cast(default)
+
+
+def clip_complete(path):
+    """True if path is a finished MP4.
+
+    Plain MP4: the index (moov) is present and no box is open or cut short.
+    Fragmented MP4, as the BMW Drive Recorder writes: additionally the mfra
+    box the car writes when it closes the file, since a snapshot taken
+    between two fragments otherwise looks complete."""
+    try:
+        r = inspect_mp4(path)
+    except Exception:
+        return False
+    return bool(r["complete"] and (r.get("mfra") or not r["fragmented"]))
+
+
+def load_state(path):
+    state = {}
+    if path:
+        try:
+            with open(path) as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = {}
+    if not isinstance(state, dict):
+        state = {}
+    for key in ("incomplete", "failures"):
+        if not isinstance(state.get(key), dict):
+            state[key] = {}
+    return state
+
+
+def save_state(path, state):
+    if not path:
+        return
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
 def cmd_compose_list(args):
     """archiveloop entry point.
 
-    Reads the archive candidate list (paths relative to --root), composes
-    every BMW clip set in it into --out-root, then writes:
+    Reads the archive candidate list (paths relative to --root) and writes:
+      --defer    : BMW clips to hold back from this upload. A clip is held
+                   back while it isn't a finished MP4 (the car may still be
+                   writing it), until it has looked the same for
+                   BMW_INCOMPLETE_RUNS runs; when composing, the rest of its
+                   clip set is held back with it, so the set is composed
+                   once, complete.
       --out-list : every finished composite under --out-root (relative) that
                    isn't in --uploaded yet, so leftovers from an interrupted
                    earlier run are uploaded too
-      --map      : "<composite>\t<source>" for each source of a composite
+      --map      : "<composite>\t<source>" for each candidate in a composite
+
+    Clip sets are completed with the other cameras' files in the same folder
+    under --root, even ones archived earlier, so a run that only sees some of
+    a recording's cameras doesn't produce (and upload) a partial composite.
+    Recordings bmwlive.py is composing are waited for (BMW_LIVE_WAIT) rather
+    than encoded twice. --state keeps the incomplete-file and failure
+    counters between runs.
 
     Composites stay in --out-root after upload (archiveloop uploads a hard
     link and records the upload in --uploaded), so they can be watched on
     the device; manage_free_space.sh deletes them when space runs low.
     """
-    budget = float(args.max_seconds or env("BMW_COMPOSE_MAX_SECONDS", "0") or 0)
+    budget = float(args.max_seconds if args.max_seconds is not None
+                   else _env_number("BMW_COMPOSE_MAX_SECONDS", 1800))
     t_start = time.monotonic()
-    try:
-        accel = choose_accel(args.accel)
-    except RuntimeError as e:
-        log(str(e))
-        accel = None
-    if accel == "software" and env("BMW_COMPOSE_ALLOW_SOFTWARE", "false") != "true":
-        log("no hardware HEVC encoder (hevc_rkmpp) found; skipping composites. "
-            "Set BMW_COMPOSE_ALLOW_SOFTWARE=true to use libx265 (slow).")
-        accel = None
+    state = load_state(args.state)
 
-    clips = []
+    accel = None
+    if not args.no_compose:
+        try:
+            validate_settings()
+            accel = choose_accel(args.accel)
+        except (ValueError, RuntimeError) as e:
+            log(f"{e}; skipping composites")
+            accel = None
+        if accel == "software" and env("BMW_COMPOSE_ALLOW_SOFTWARE", "false") != "true":
+            log("no hardware HEVC encoder (hevc_rkmpp) found; skipping composites. "
+                "Set BMW_COMPOSE_ALLOW_SOFTWARE=true to use libx265 (slow).")
+            accel = None
+    composing = accel is not None
+
+    candidates = {}                 # rel -> Clip
     with open(args.list) as f:
         for line in f:
             rel = line.rstrip("\n")
             c = parse_clip(rel, rel=rel)
             if c:
                 c.path = os.path.join(args.root, rel)
-                clips.append(c)
-    sets = group_clips(clips)
-    log(f"{len(clips)} BMW file(s) in {len(sets)} clip set(s) to compose")
+                candidates[rel] = c
 
-    mapping = []
-    live_wait = float(env("BMW_LIVE_WAIT", "300"))
+    # 1. Hold back clips the car may still be writing. A file that stays
+    #    unfinished at the same size across runs was cut off (power loss)
+    #    and is let through to be uploaded as it is.
+    wait_runs = _env_number("BMW_INCOMPLETE_RUNS", 2, int)
+    waiting, abandoned, incomplete = set(), set(), {}
+    for rel, c in sorted(candidates.items()):
+        if clip_complete(c.path):
+            continue
+        try:
+            size = os.path.getsize(c.path)
+        except OSError:
+            size = -1
+        prev = state["incomplete"].get(rel)
+        seen = prev.get("seen", 0) + 1 if isinstance(prev, dict) and prev.get("size") == size else 1
+        incomplete[rel] = {"size": size, "seen": seen}
+        if seen >= wait_runs:
+            abandoned.add(rel)
+            log(f"{rel} is still unfinished at {size} bytes after {seen} run(s); uploading it as is")
+        else:
+            waiting.add(rel)
+            log(f"{rel} is unfinished (still being recorded?); holding it back")
+    state["incomplete"] = incomplete
+    usable = {rel: c for rel, c in candidates.items() if rel not in waiting and rel not in abandoned}
+
+    # 2. Group, completing each set with the other cameras' files from the
+    #    same folder (finished, not short, not already a candidate).
+    pool = list(usable.values()) + [candidates[r] for r in waiting]
+    for d in sorted({os.path.dirname(rel) for rel in usable}):
+        try:
+            names = sorted(os.listdir(os.path.join(args.root, d)))
+        except OSError:
+            continue
+        for name in names:
+            rel = os.path.join(d, name)
+            if rel in candidates:
+                continue
+            c = parse_clip(rel, rel=rel)
+            if not c:
+                continue
+            c.path = os.path.join(args.root, rel)
+            try:
+                if os.path.getsize(c.path) < SHORT_BYTES:
+                    continue
+            except OSError:
+                continue
+            if clip_complete(c.path):
+                pool.append(c)
+    sets = group_clips(pool, _env_number("BMW_GROUP_TOLERANCE", 2))
+
+    defer = set(waiting)
+    to_compose = []
     for s in sets:
+        members = [c.rel for c in s.clips.values()]
+        if any(r in waiting for r in members):
+            out = os.path.join(args.out_root, s.output_relpath())
+            if os.path.exists(out) and not live_busy(args.live_root, s) and clip_complete(out):
+                # bmwlive.py finished this recording after the car stopped
+                # writing to it (switched off mid-recording, so no mfra):
+                # it's as finished as it will get
+                for r in members:
+                    if r in waiting:
+                        log(f"{r} has no end marker but was composed live; archiving it")
+                        waiting.discard(r)
+                        defer.discard(r)
+                        state["incomplete"].pop(r, None)
+                        usable[r] = candidates[r]
+                to_compose.append(s)
+                continue
+            if composing:
+                defer.update(r for r in members if r in candidates)
+            continue
+        if any(r in usable for r in members):
+            to_compose.append(s)
+    log(f"{len(candidates)} BMW file(s) to archive, {len(to_compose)} clip set(s) to compose, "
+        f"{len(defer)} file(s) held back")
+
+    # 3. Compose, or pick up what bmwlive.py or an earlier run composed. A
+    #    set that keeps failing is given up on after BMW_COMPOSE_MAX_FAILURES
+    #    runs (its raw clips are still archived).
+    max_fail = _env_number("BMW_COMPOSE_MAX_FAILURES", 3, int)
+    live_wait = _env_number("BMW_LIVE_WAIT", 300)
+    current = {s.output_relpath() for s in sets}
+    failures = {k: v for k, v in state["failures"].items() if k in current and isinstance(v, int)}
+    mapping = []
+    for s in to_compose:
         if budget and time.monotonic() - t_start > budget:
             log(f"compose time budget of {budget:.0f}s used up; remaining sets wait for next archive run")
             break
@@ -791,23 +1000,34 @@ def cmd_compose_list(args):
                     break
                 time.sleep(5)
                 busy = live_busy(args.live_root, s)
+        nfail = failures.get(rel_out, 0)
         try:
-            if os.path.exists(out) and inspect_mp4(out)["complete"]:
+            if os.path.exists(out) and clip_complete(out):
                 log(f"{rel_out} already composed")
             elif busy:
                 log(f"{s} is still being composed live; it goes with the next archive run")
                 continue
-            elif accel:
-                compose_set(s, out, accel)
-            else:
+            elif not composing:
                 continue
-            mapping += [(rel_out, s.clips[c].rel) for c in s.cameras]
-        except (RuntimeError, OSError) as e:
-            log(str(e))
+            elif max_fail > 0 and nfail >= max_fail:
+                log(f"skipping {s}: failed {nfail} time(s) before")
+                continue
+            else:
+                compose_set(s, out, accel)
+            mapping += [(rel_out, c.rel) for c in s.clips.values() if c.rel in usable]
+            failures.pop(rel_out, None)
+        except Exception as e:  # one bad set must not stop the others
+            failures[rel_out] = nfail + 1
+            log(f"{e} (failure {nfail + 1}" + (f" of {max_fail})" if max_fail > 0 else ")"))
+    state["failures"] = failures
 
     with open(args.map, "w") as f:
         for out, src in mapping:
             f.write(f"{out}\t{src}\n")
+    if args.defer:
+        with open(args.defer, "w") as f:
+            for rel in sorted(defer):
+                f.write(rel + "\n")
     finished = []
     if os.path.isdir(args.out_root):
         for dirpath, _, filenames in os.walk(args.out_root):
@@ -815,7 +1035,7 @@ def cmd_compose_list(args):
                 if name.endswith(".mp4"):
                     finished.append(os.path.relpath(os.path.join(dirpath, name), args.out_root))
                 elif name.endswith(".partial"):
-                    os.unlink(os.path.join(dirpath, name))
+                    _unlink(os.path.join(dirpath, name))
     uploaded = read_uploaded(args.uploaded) if args.uploaded else set()
     if args.uploaded and os.path.isdir(os.path.dirname(os.path.abspath(args.uploaded))):
         # forget composites that have since been deleted
@@ -824,6 +1044,10 @@ def cmd_compose_list(args):
     with open(args.out_list, "w") as f:
         for rel in pending:
             f.write(rel + "\n")
+    try:
+        save_state(args.state, state)
+    except OSError as e:
+        log(f"couldn't save state to {args.state}: {e}")
     log(f"{len(pending)} composite(s) ready to upload, {len(finished) - len(pending)} already uploaded")
     return 0
 
@@ -1051,6 +1275,10 @@ def main(argv=None):
     p.add_argument("--accel", choices=("auto", "rkmpp", "rkmpp-enc", "software"))
     p.add_argument("--max-seconds", type=float)
     p.add_argument("--uploaded", help="list of composites already uploaded (relative to --out-root)")
+    p.add_argument("--defer", help="write BMW clips to hold back from this upload here")
+    p.add_argument("--state", help="JSON file keeping counters between runs")
+    p.add_argument("--no-compose", action="store_true",
+                   help="only work out which clips to hold back; build no composites")
     p.add_argument("--live-root", default="/backingfiles/bmw_live",
                    help="bmwlive.py spool directory; recordings it's working on are waited for")
     p.set_defaults(func=cmd_compose_list)

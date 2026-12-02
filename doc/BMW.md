@@ -46,23 +46,35 @@ archive time as described below.
 1. `make_snapshot.sh` links every BMW clip in the snapshot into
    `/mutable/TeslaCam/BMWClips/<type>/<date>/`, next to the Tesla folders.
 2. `archiveloop` picks up `BMWClips/*` like SavedClips (`ARCHIVE_BMWCLIPS`).
-3. Before uploading, `bmwcam.py compose-list` re-encodes each clip set that
-   doesn't have a composite yet (most will already have been composed live)
-   into a single H.265 video in `/backingfiles/bmw_composed/`, uploaded to
-   `BMWComposed/<type>/<date>/<stamp>_<type>_Composite.mp4`. This also runs
-   with `ARCHIVE_SYSTEM=none`, in which case composites are only kept on the
+3. `bmwcam.py compose-list` holds back any clip that isn't a finished MP4
+   yet, together with the rest of its clip set, so nothing is uploaded
+   truncated. For the car's fragmented files "finished" means the `mfra` box
+   is present, since a snapshot taken between two fragments otherwise looks
+   complete. A clip still unfinished at the same size after
+   `BMW_INCOMPLETE_RUNS` archive runs was cut off (for example by a power
+   loss) and is uploaded as it is.
+4. It then re-encodes each clip set that doesn't have a composite yet (most
+   will already have been composed live) into a single H.265 video in
+   `/backingfiles/bmw_composed/`, uploaded to
+   `BMWComposed/<type>/<date>/<stamp>_<type>_Composite.mp4`. A set always
+   includes every finished camera file in its folder, even ones archived on
+   an earlier run, so a partly archived recording still gets a full
+   composite. A set that fails `BMW_COMPOSE_MAX_FAILURES` times is given up
+   on; counters are kept in `/mutable/bmw_state.json`. This also runs with
+   `ARCHIVE_SYSTEM=none`, in which case composites are only kept on the
    board.
-4. **Composites stay on the board after upload.** archiveloop uploads a hard
+5. **Composites stay on the board after upload.** archiveloop uploads a hard
    link from `/backingfiles/bmw_upload/` (every archive module deletes what it
    uploads), so the composite itself is kept. Uploaded composites are listed
    in `/backingfiles/bmw_composed/.uploaded` and aren't uploaded again.
-5. Raw clips are uploaded too unless `BMW_ARCHIVE_RAW=false`. With that
-   setting **raw footage is never uploaded**: a raw clip is marked archived
-   once its composite has been uploaded, and is then deleted from the car's
-   drive when space is needed. A clip set that couldn't be composed (no
-   hardware encoder, or a broken file) keeps its raw clips on the board
-   until it can be.
-6. When space is low after archiving, archived BMW clips on the car's drive
+6. Raw clips are uploaded too unless `BMW_ARCHIVE_RAW=false`. With that
+   setting a raw clip that went into a composite isn't uploaded: it is
+   marked archived once its composite has been uploaded, and is then deleted
+   from the car's drive when space is needed. Raw clips of a set that
+   couldn't be composed (no hardware encoder, a broken file, or given up
+   after `BMW_COMPOSE_MAX_FAILURES`) are uploaded raw instead, so they
+   aren't lost.
+7. When space is low after archiving, archived BMW clips on the car's drive
    are deleted oldest first, like Tesla clips.
 
 ### Which footage is deleted first
@@ -109,8 +121,9 @@ with black bars if its aspect ratio differs, so a 4-camera composite is
 1920x1080. That matches the RK3566 encoder's rated 1080p60, which leaves
 about 2x realtime headroom for 30 fps footage. Larger tiles may exceed what
 the encoder can do in realtime. A camera that started later than the others
-(by its filename timestamp) is delayed by that amount, and audio comes from
-the first camera that has an audio track. Output is tagged `hvc1` with
+(by its filename timestamp) is delayed by that amount. Audio comes from the
+first camera that has an audio track and is delayed along with its video (the
+Drive Recorder's own files have no audio). Output is tagged `hvc1` with
 faststart, so it plays in QuickTime/Safari.
 
 ### Hardware encoding
@@ -266,3 +279,69 @@ tools/bmw_fake_recorder.py /tmp/cam --mode classic --segment 20 --segments 2
 
 All of these have to read the drive through snapshots, never the live image,
 which caps latency at roughly the snapshot interval plus segment overhead.
+
+## Configuration reference
+
+All variables go in the config file as `export NAME=value`. On an installed
+system the active file is `/root/teslausb_setup_variables.conf` (edit it after
+`/root/bin/remountfs_rw`, or put a complete replacement in
+`/teslausb/teslausb_setup_variables.conf`, which is moved into place at the
+next boot). archiveloop reads it at startup, so changes take effect after a
+reboot; setup doesn't need to run again. The `bmwcam.py` variables also work
+on the command line, e.g. `BMW_COMPOSE_TILE=native bmwcam.py compose ...`.
+The live composer's settings (`BMW_LIVE*`) are in
+[LiveTranscoding.md](LiveTranscoding.md).
+
+### Archiving
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ARCHIVE_BMWCLIPS` | `true` | Archive raw BMW clips (`BMWClips/<type>/<date>/`). |
+| `BMW_COMPOSE` | `true` | Build composites before uploading. Skipped when `ARCHIVE_SYSTEM=none`. |
+| `BMW_ARCHIVE_RAW` | `true` | `false`: upload only composites. A raw clip is marked archived once its composite is uploaded; if composing fails (or no hardware encoder), the raw clips are uploaded instead. |
+| `BMW_COMPOSE_MAX_SECONDS` | `1800` | Stop starting new composites after this many seconds per archive run (`0` = no limit). Remaining sets wait for the next run. Uploads start only after composing, so this also bounds the delay before uploading. |
+| `BMW_COMPOSE_TIMEOUT` | 10x the video length, at least 300 | Seconds before a single ffmpeg run is killed (protects against a hung hardware encoder). |
+| `BMW_COMPOSE_MAX_FAILURES` | `3` | Give up composing a clip set after this many failed runs (`0` = never give up). |
+| `BMW_INCOMPLETE_RUNS` | `2` | Archive runs an unfinished clip may stay unchanged before it's uploaded as it is. `1` uploads unfinished clips straight away. |
+| `BMW_GROUP_TOLERANCE` | `2` | Max seconds between the filename timestamps of cameras in one clip set. |
+
+### Composite encoding (`bmwcam.py`)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `BMW_COMPOSE_ACCEL` | `auto` | `rkmpp`, `rkmpp-enc`, `software` or `auto` (best available). |
+| `BMW_COMPOSE_ALLOW_SOFTWARE` | `false` | Let the archive step use libx265 when there's no hardware encoder. |
+| `BMW_COMPOSE_LAYOUT` | `Front,Rear;Left,Right` | 2x2 order, rows separated by `;`. Must use each camera once. |
+| `BMW_COMPOSE_TILE` | `960x540` | Per-camera tile size, or `native` (largest input size). Sizes are rounded down to even numbers. |
+| `BMW_COMPOSE_FPS` | first camera's rate | Output frame rate. |
+| `BMW_COMPOSE_BITRATE` | `8M` | `hevc_rkmpp` bitrate. |
+| `BMW_COMPOSE_CRF` | `26` | libx265 quality. |
+| `BMW_COMPOSE_X265_PRESET` | `ultrafast` | libx265 preset. |
+| `BMW_COMPOSE_AUDIO` | `true` | Copy audio (as 96 kbit/s AAC) from the first camera that has it. |
+| `BMW_COMPOSE_EXTRA_ARGS` | empty | Extra ffmpeg output options, shell-quoted. |
+| `BMW_FFMPEG`, `BMW_FFPROBE` | `ffmpeg`, `ffprobe` | Binaries to use. |
+| `BMW_FFMPEG_LOGLEVEL` | `error` | ffmpeg `-loglevel`. |
+
+### Probe (`bmw_probe.py`)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `BMW_PROBE` | `false` | Start the probe at boot. |
+| `BMW_PROBE_INTERVAL` | `5` | Seconds between snapshots. |
+| `BMW_PROBE_SAVE_PARTIALS_MB` | `0` | Space for copies of in-progress files. |
+| `BMW_PROBE_DIR` | `/backingfiles/bmwprobe` | Where sessions and the work snapshot go. |
+
+Probe sessions are never deleted automatically. They live on
+`/backingfiles`, which is shared with snapshots, so clean them up
+(`rm -rf /backingfiles/bmwprobe/sessions/<id>`) once you've copied them off.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| No `BMWClips` folder in `/mutable/TeslaCam` | `bmwcam.py scan /backingfiles/snapshots/snap-*/mnt/` (as root). If nothing is listed, the file names don't match the expected pattern; check what the car actually writes. |
+| "no hardware HEVC encoder" in `archiveloop.log` | `bmwcam.py doctor`. Missing `/dev/mpp_service` means a non-vendor kernel; missing `hevc_rkmpp` means the distro ffmpeg is in use, so run `tools/install-ffmpeg-rockchip.sh`. |
+| "holding it back" / "Holding back N BMW file(s)" | The file wasn't a finished MP4 in the snapshot. Normal while the car is recording; it's picked up on a later run. `bmwcam.py inspect -v <file>` shows whether `moov` is missing. |
+| "failed N time(s) before" | That set has hit `BMW_COMPOSE_MAX_FAILURES`. Fix the cause, then delete its entry from `/mutable/bmw_state.json` to retry. |
+| "ffmpeg timed out" | The encoder hung or is far slower than expected. Run `bmwcam.py doctor`; raise `BMW_COMPOSE_TIMEOUT` if encoding is just slow. |
+| Composites pile up in `/backingfiles/bmw_composed` | They are deleted only after a successful upload. Check the archive module's errors in `archiveloop.log`. |

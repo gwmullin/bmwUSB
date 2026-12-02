@@ -103,7 +103,10 @@ export SHARE_PASSWORD='password'
 #export BMW_COMPOSE_TILE=960x540         # per-camera tile size, or "native"
 #export BMW_COMPOSE_BITRATE=8M           # hardware encoder bitrate
 #export BMW_COMPOSE_CRF=26               # libx265 quality
-#export BMW_COMPOSE_MAX_SECONDS=1800     # time budget per archive run
+#export BMW_COMPOSE_MAX_SECONDS=1800     # time budget per archive run (0 = none)
+#export BMW_COMPOSE_TIMEOUT=600          # kill one ffmpeg run after this long
+#export BMW_COMPOSE_MAX_FAILURES=3       # give up on a clip set after N failures
+#export BMW_INCOMPLETE_RUNS=2            # runs to wait for an unfinished clip
 #export BMW_COMPOSE_EXTRA_ARGS=""        # extra ffmpeg output options
 #
 # Composites are built while the car is still recording (bmwlive.py, see

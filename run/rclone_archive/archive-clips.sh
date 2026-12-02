@@ -11,6 +11,12 @@ fi
 
 while [ -n "${1+x}" ]
 do
+  if [ ! -s "$2" ]
+  then
+    # nothing in this list (e.g. raw clips with BMW_ARCHIVE_RAW=false)
+    shift 2
+    continue
+  fi
   rclone --config /root/.config/rclone/rclone.conf move "${flags[@]}" --files-from "$2" "$1" "$RCLONE_DRIVE:$RCLONE_PATH" >> "$LOG_FILE" 2>&1
   shift 2
 done

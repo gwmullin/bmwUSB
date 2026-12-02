@@ -84,6 +84,7 @@ Inside `/backingfiles`:
 | `music_disk.bin`, `lightshow_disk.bin`, `boombox_disk.bin` | Optional extra drives (Tesla features), exposed as extra LUNs. |
 | `snapshots/snap-NNNNNN/snap.bin` | Reflink snapshot of `cam_disk.bin`. `snap.bin.toc` lists its files; `mnt` links to the autofs mount point. |
 | `bmw_composed/` | BMW multi-camera composites, kept after upload (`.uploaded` lists the uploaded ones). |
+| `bmw_live/` | `bmwlive.py` spools: per-camera copies of recordings being composed live, deleted when done. |
 | `bmwprobe/sessions/` | Output of `bmw_probe.py` runs. |
 
 Inside `/mutable/TeslaCam` (all symlinks into snapshots):
@@ -123,6 +124,7 @@ runs, reads the config through `envsetup.sh`, and starts background helpers:
 | `logrotator` | Rotates the nginx logs every 30 minutes. |
 | `wifichecker` | Watches `dmesg` for a Broadcom Wi-Fi firmware failure and reloads the driver. |
 | `temperature_monitor` | Optional CPU temperature logging and alerts. |
+| `bmwlive.py run` | Composes BMW recordings while the car records them (`BMW_LIVE`, on by default with a hardware encoder). See [LiveTranscoding.md](LiveTranscoding.md). |
 | `bmw_probe.py run` | Optional (`BMW_PROBE=true`), see [BMW.md](BMW.md). |
 
 Then the main sequence:
@@ -225,8 +227,9 @@ Full details in [BMW.md](BMW.md).
 | Component | Program | Started by | Purpose |
 |---|---|---|---|
 | Clip tool | `run/bmwcam.py` (Python 3, stdlib only, needs ffmpeg/ffprobe) | archiveloop (`compose-list`), you | Finds BMW clips (`<date>_<time>_<type>_Camera_<pos>.mp4`), groups cameras of one recording into a clip set, and encodes each set into one H.265 video (2x2 grid / side by side / single). Picks Rockchip MPP+RGA hardware, MPP encode only, or libx265. Subcommands: `scan`, `inspect`, `compose`, `compose-list`, `weblist` (for the web viewer), `doctor`. |
+| Live composer | `run/bmwlive.py` | archiveloop (`BMW_LIVE=true`, default) | Snapshots the cam image every 5 s, spools each camera's new fragments, and runs ffmpeg on them while the car is still recording, so composites are ready before the car gets home. See [LiveTranscoding.md](LiveTranscoding.md). |
 | Write-pattern probe | `run/bmw_probe.py` | archiveloop if `BMW_PROBE=true`, or you | Snapshots the cam image every few seconds and logs how the car creates and grows files (MP4 box layout, growth, renames) plus USB gadget write rates. `analyze` writes a summary of the findings. Used to design near-realtime re-encoding. |
-| Fake recorder | `tools/bmw_fake_recorder.py` | You (development) | Writes synthetic BMW clips progressively using different MP4 write strategies, to test the probe without the car. |
+| Fake recorder | `tools/bmw_fake_recorder.py` | You (development) | Writes synthetic BMW clips progressively using different MP4 write strategies (`--mode car` behaves like the real car), to test the probe and bmwlive without the car. |
 | Hardware ffmpeg build | `tools/install-ffmpeg-rockchip.sh` | You, once | Builds ffmpeg-rockchip (MPP + RGA) into `/usr/local` on RK3566 boards. |
 
 The BMW path in a nutshell: `make_snapshot.sh` links clips into
@@ -388,8 +391,8 @@ sample-footage/           local-only real footage (git-ignored)
 
 - **Shell lint:** `./check.sh` runs ShellCheck on the main scripts. CI
   (`.github/workflows/shellcheck.yml`) runs it on every push and PR.
-- **BMW tooling:** `python3 tests/test_bmwcam.py` (pure Python. Tests that need
-  ffmpeg are skipped without it).
+- **BMW tooling:** `python3 tests/test_bmwcam.py` and `python3 tests/test_bmwlive.py`
+  (tests that need ffmpeg are skipped without it).
 - **Storage setup:** `tests/create-backingfiles-test.sh`,
   `tests/create-backingfiles-partition-test.sh` and `tests/losetuptest.sh`
   exercise partitioning and image creation on loop devices. Run them as root

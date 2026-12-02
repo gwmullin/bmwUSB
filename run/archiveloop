@@ -961,6 +961,31 @@ fi
 logrotator &
 wifichecker &
 
+# Compose BMW Drive Recorder recordings while the car records them, so they're
+# ready by the time the car gets home (see doc/LiveTranscoding.md). Restarted
+# if it stops; it exits straight away if there's no hardware encoder.
+function bmwlive {
+  echo -n bmwlivewatch > /proc/self/comm
+  while true
+  do
+    /root/bin/bmwlive.py run --plain 2>&1 | while IFS= read -r line
+    do
+      log "$line"
+    done
+    if [ "${PIPESTATUS[0]}" = "3" ]
+    then
+      log "bmwlive not available, not restarting it"
+      return
+    fi
+    sleep 30
+  done
+}
+if [ "${BMW_LIVE:-true}" = "true" ] && [ "${BMW_COMPOSE:-true}" = "true" ] && has_cam_disk &&
+   [ -x /root/bin/bmwlive.py ]
+then
+  bmwlive &
+fi
+
 # Experimental: record how the car writes files (see doc/BMW.md)
 if [ "${BMW_PROBE:-false}" = "true" ] && has_cam_disk
 then

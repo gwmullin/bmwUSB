@@ -38,6 +38,12 @@ rm -f /tmp/archive-rsync-cmd.log /tmp/archive-error.log
 
 while [ -n "${1+x}" ]
 do
+  if [ ! -s "$2" ]
+  then
+    # nothing in this list (e.g. raw clips with BMW_ARCHIVE_RAW=false)
+    shift 2
+    continue
+  fi
   if ! (rsync -avhRL --remove-source-files --temp-dir="$rsynctmp" --no-perms --omit-dir-times --stats \
         --log-file=/tmp/archive-rsync-cmd.log --ignore-missing-args \
         --files-from="$2" "$1/" "$ARCHIVE_MOUNT" &> /tmp/rsynclog || [[ "$?" = "24" ]] )

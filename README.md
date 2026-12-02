@@ -17,6 +17,7 @@ It keeps all of teslausb's Tesla features, and additionally:
 |---|---|
 | [How bmwUSB works](doc/Architecture.md) | Architecture, storage layout, the archive loop, and a reference of every component and the program that runs it |
 | [BMW Drive Recorder support](doc/BMW.md) | BMW file naming, composites, hardware encoding, the probe experiment |
+| [Live transcoding](doc/LiveTranscoding.md) | Composing BMW recordings while the car is still recording them |
 | [One-step setup](doc/OneStepSetup.md) | Flashing an image and the config file |
 | [Archive to a CIFS/NFS share](doc/SetupShare.md) | Windows/Samba/NAS archive setup |
 | [Archive with rsync](doc/SetupRSync.md) | rsync over SSH |

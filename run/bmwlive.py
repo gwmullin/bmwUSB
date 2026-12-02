@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""bmwlive - compose BMW Drive Recorder recordings while the car records them.
+
+The car writes each camera as a fragmented MP4 (ftyp, moov, then a moof+mdat
+fragment about every second, and an mfra box once the recording is finished)
+and updates the file's size on the drive about every 30 s.  Fragments can be
+decoded as they land, so instead of waiting until the car gets home, this
+daemon builds each recording's multi-camera composite during the drive:
+
+  * every --interval seconds it takes a copy-on-write snapshot of the cam
+    disk image and mounts it read-only (never the live image), like
+    bmw_probe.py and make_snapshot.sh do;
+  * for each camera of a recording it appends the newly visible, complete
+    MP4 boxes to a spool file in <root>/<stamp>_<type>/<Camera>.mp4 (a
+    byte-for-byte prefix of the car's file, so it survives restarts);
+  * one ffmpeg per recording reads the four spools through FIFOs, fed by a
+    thread per camera, and composes them with bmwcam.build_command(live=True).
+    ffmpeg waits for the slowest camera, which keeps them in sync;
+  * when every camera has its mfra (or has stopped growing for
+    BMW_LIVE_STALL_SECONDS, e.g. after a power cut), the feeds are closed,
+    ffmpeg finishes, and the composite is moved into
+    /backingfiles/bmw_composed/BMWComposed/... where archiveloop uploads it
+    like any other.
+
+Only recordings that are seen while being written, or that appear after the
+daemon started, are composed here; older finished recordings are left to
+'bmwcam.py compose-list' at archive time.  compose-list waits for a
+recording this daemon is working on (lock file in its directory) instead of
+encoding it twice.  A recording that fails here is recorded in <root>/.failed
+and left to compose-list.
+
+One recording is encoded at a time; others keep spooling and catch up (the
+RK3566 encodes a 4-camera composite at ~1.8x realtime).  Above
+BMW_LIVE_MAX_TEMP (C) the feeders pause until the board has cooled by 5 C.
+
+Usage:
+    bmwlive.py run [--interval 5]          (started by archiveloop when BMW_LIVE=true)
+    bmwlive.py run --dir PATH --once ...   (testing, with tools/bmw_fake_recorder.py)
+    bmwlive.py status
+"""
+
+import argparse
+import datetime
+import fcntl
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bmwcam  # noqa: E402
+import bmw_probe  # noqa: E402  (snapshot sources)
+
+DEFAULT_ROOT = "/backingfiles/bmw_live"
+DEFAULT_COMPOSED = "/backingfiles/bmw_composed"
+DEFAULT_IMAGE = "/backingfiles/cam_disk.bin"
+EXIT_UNAVAILABLE = 3    # archiveloop doesn't restart bmwlive after this
+KEY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_.+$")
+COPY_CHUNK = 4 * 1024 * 1024
+
+
+PLAIN_LOG = False      # --plain: archiveloop adds its own timestamps
+
+
+def log(*parts):
+    if PLAIN_LOG:
+        print("bmwlive:", *parts, flush=True)
+        return
+    stamp = datetime.datetime.now().strftime("%a %b %d %H:%M:%S %Z %Y").replace("  ", " ")
+    print(f"{stamp}: bmwlive:", *parts, flush=True)
+
+
+def env_float(name, default):
+    try:
+        return float(bmwcam.env(name, str(default)))
+    except ValueError:
+        return default
+
+
+def board_temp():
+    """CPU temperature in C, or None if the board doesn't report one."""
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as f:
+            return int(f.read().strip()) / 1000
+    except (OSError, ValueError):
+        return None
+
+
+def ends_with_mfra(path):
+    """True if a fragmented MP4 has been finished: it ends with mfra/mfro."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell() < 16:
+                return False
+            f.seek(-16, os.SEEK_END)
+            tail = f.read(16)
+    except OSError:
+        return False
+    return tail[4:8] == b"mfro"
+
+
+def copy_new_boxes(src, spool):
+    """Append the complete top-level boxes of src beyond the end of spool.
+
+    spool is always a whole-box prefix of src (a fragment's moof only goes in
+    with its mdat), so its size is where to continue.  Returns (bytes_added, finished), finished meaning the closing
+    mfra box has been copied."""
+    have = os.path.getsize(spool) if os.path.exists(spool) else 0
+    size = os.path.getsize(src)
+    if size < have:
+        raise RuntimeError(f"{src} shrank from {have} to {size} bytes")
+    end = have
+    finished = False
+    with open(src, "rb") as f:
+        def read_at(off, n):
+            f.seek(off)
+            return f.read(n)
+
+        for typ, off, bsize, _, flags in bmwcam.iter_boxes(read_at, have, size):
+            if flags & {"truncated", "corrupt", "open"}:
+                break
+            if typ == b"moof":
+                continue        # taken together with the mdat that follows it
+            end = off + bsize
+            if typ == b"mfra":
+                finished = True
+                break
+        if end > have:
+            f.seek(have)
+            with open(spool, "ab") as out:
+                left = end - have
+                while left:
+                    buf = f.read(min(COPY_CHUNK, left))
+                    if not buf:
+                        raise RuntimeError(f"short read from {src}")
+                    out.write(buf)
+                    left -= len(buf)
+                out.flush()
+                os.fsync(out.fileno())
+    if not finished and have and end == have and size == have:
+        # nothing new; it may already have been finished on an earlier poll
+        finished = ends_with_mfra(spool)
+    return end - have, finished
+
+
+class Recording:
+    """One recording (all its cameras) being spooled and composed."""
+
+    def __init__(self, root, key):
+        self.key = key
+        self.dir = os.path.join(root, key)
+        os.makedirs(self.dir, exist_ok=True)
+        self.lockf = open(os.path.join(self.dir, "lock"), "a")
+        fcntl.flock(self.lockf, fcntl.LOCK_EX)    # tells compose-list we're on it
+        self.clips = {}         # camera -> bmwcam.Clip (original file name)
+        self.src = {}           # camera -> path in the current snapshot
+        self.last_growth = {}   # camera -> monotonic time it last grew
+        self.polls = 0
+        self.failed_starts = 0
+        self.camera_added = time.monotonic()
+        for name in os.listdir(self.dir):
+            if name.endswith(".mp4") and not name.endswith(".partial.mp4"):
+                c = bmwcam.parse_clip(name)
+                if c:
+                    self.clips[c.camera] = c
+                    self.last_growth[c.camera] = time.monotonic()
+
+    # -- files -------------------------------------------------------------
+    def spool(self, cam):
+        return os.path.join(self.dir, os.path.basename(self.clips[cam].path))
+
+    def done_marker(self, cam):
+        return os.path.join(self.dir, cam + ".done")
+
+    def is_done(self, cam):
+        return os.path.exists(self.done_marker(cam))
+
+    def mark_done(self, cam, why):
+        if not self.is_done(cam):
+            with open(self.done_marker(cam), "w") as f:
+                f.write(why + "\n")
+            log(f"{self.key}: {cam} {why}")
+
+    def all_done(self):
+        return bool(self.clips) and all(self.is_done(c) for c in self.clips)
+
+    def ready_to_encode(self):
+        """Every camera has at least its header (ftyp+moov) and a fragment."""
+        if not self.clips or self.polls < 2:
+            return False
+        # cameras of one recording start within BMW_GROUP_TOLERANCE seconds;
+        # wait until no new one has turned up for that long
+        settle = max(2.0, env_float("BMW_GROUP_TOLERANCE", 2) + 1)
+        if time.monotonic() - self.camera_added < settle:
+            return False
+        for cam in self.clips:
+            try:
+                r = bmwcam.inspect_mp4(self.spool(cam))
+            except OSError:
+                return False
+            if not r["moov"] or not r["moof_count"]:
+                return False
+        return True
+
+    def clipset(self):
+        s = bmwcam.ClipSet(next(iter(self.clips.values())).event_type)
+        s.clips = dict(self.clips)
+        return s
+
+    # -- polling -----------------------------------------------------------
+    def update(self, clipset, stall_s):
+        """Spool new data from the snapshot's files; returns True if the set
+        of cameras changed (a running encode must restart)."""
+        self.polls += 1
+        changed = False
+        now = time.monotonic()
+        for cam in clipset.cameras:
+            clip = clipset.clips[cam]
+            if cam not in self.clips:
+                self.clips[cam] = bmwcam.Clip(clip.path, clip.rel, clip.start, clip.event_type,
+                                              clip.camera, clip.stamp)
+                self.last_growth[cam] = now
+                self.camera_added = now
+                changed = True
+            self.src[cam] = clip.path
+            if self.is_done(cam):
+                continue
+            try:
+                added, finished = copy_new_boxes(clip.path, self.spool(cam))
+            except (OSError, RuntimeError) as e:
+                log(f"{self.key}: {cam}: {e}")
+                continue
+            if added:
+                self.last_growth[cam] = now
+            if finished:
+                self.mark_done(cam, "finished")
+        self.check_stalled(stall_s, present=set(clipset.cameras))
+        return changed
+
+    def check_stalled(self, stall_s, present=()):
+        now = time.monotonic()
+        for cam in self.clips:
+            if self.is_done(cam):
+                continue
+            idle = now - self.last_growth.get(cam, now)
+            if idle > stall_s:
+                why = "stopped growing without being finished" if cam in present else "disappeared from the drive"
+                self.mark_done(cam, f"{why} ({idle:.0f}s); using what was written")
+
+    def close(self, remove):
+        try:
+            self.lockf.close()
+        except OSError:
+            pass
+        if remove:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class Encoder:
+    """ffmpeg composing one Recording from its spools, fed through FIFOs."""
+
+    def __init__(self, rec, accel):
+        self.rec = rec
+        self.accel = accel
+        self.stop = threading.Event()
+        self.out = os.path.join(rec.dir, "composite.partial.mp4")
+        self.threads = []
+        self.started = time.monotonic()
+        self.hot = False
+
+        cs = rec.clipset()
+        infos = {}
+        live_cs = bmwcam.ClipSet(cs.event_type)
+        for cam in cs.cameras:
+            spool = rec.spool(cam)
+            infos[cam] = self.spool_info(spool)
+            fifo = os.path.join(rec.dir, cam + ".fifo")
+            if os.path.exists(fifo):
+                os.unlink(fifo)
+            os.mkfifo(fifo)
+            c = cs.clips[cam]
+            live_cs.clips[cam] = bmwcam.Clip(fifo, c.rel, c.start, c.event_type, c.camera, c.stamp)
+        if os.path.exists(self.out):
+            os.unlink(self.out)
+        cmd = bmwcam.build_command(live_cs, infos, self.out, accel, live=True)
+        self.cameras = cs.cameras
+        self.logf = open(os.path.join(rec.dir, "ffmpeg.log"), "w")
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.logf, stderr=self.logf)
+        for cam in cs.cameras:
+            t = threading.Thread(target=self.feed, args=(cam, live_cs.clips[cam].path), daemon=True)
+            t.start()
+            self.threads.append(t)
+        log(f"{rec.key}: encoding {'+'.join(cs.cameras)} live ({accel})")
+
+    @staticmethod
+    def spool_info(path):
+        info = {"width": None, "height": None, "fps": None, "duration": None,
+                "codec": None, "has_audio": False}
+        r = bmwcam.inspect_mp4(path)
+        for t in r["tracks"]:
+            if t.get("handler") == "vide" and info["width"] is None:
+                info.update(width=t.get("width"), height=t.get("height"), fps=t.get("fps"),
+                            codec=t.get("codec"))
+            elif t.get("handler") == "soun":
+                info["has_audio"] = True
+        return info
+
+    def cool_enough(self):
+        limit = env_float("BMW_LIVE_MAX_TEMP", 80)
+        temp = board_temp()
+        if temp is None:
+            return True
+        if self.hot and temp < limit - 5:
+            self.hot = False
+            log(f"{self.rec.key}: board cooled to {temp:.0f}C, resuming")
+        elif not self.hot and temp >= limit:
+            self.hot = True
+            log(f"{self.rec.key}: board at {temp:.0f}C, pausing until it cools")
+        return not self.hot
+
+    def feed(self, cam, fifo):
+        spool = self.rec.spool(cam)
+        try:
+            with open(fifo, "wb") as out, open(spool, "rb") as src:
+                while not self.stop.is_set():
+                    if not self.cool_enough():
+                        time.sleep(2)
+                        continue
+                    buf = src.read(1024 * 1024)
+                    if buf:
+                        out.write(buf)
+                        continue
+                    if self.rec.is_done(cam) and src.tell() >= os.path.getsize(spool):
+                        break
+                    time.sleep(0.5)
+        except (BrokenPipeError, OSError):
+            pass    # ffmpeg exited; poll() reports it
+
+    def poll(self):
+        return self.proc.poll()
+
+    def kill(self):
+        self.stop.set()
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.cleanup()
+
+    def cleanup(self):
+        self.stop.set()
+        for t in self.threads:
+            t.join(2)
+        self.logf.close()
+        for cam in self.cameras:
+            try:
+                os.unlink(os.path.join(self.rec.dir, cam + ".fifo"))
+            except OSError:
+                pass
+
+    def error_text(self):
+        try:
+            with open(os.path.join(self.rec.dir, "ffmpeg.log")) as f:
+                return f.read().strip()[-1500:]
+        except OSError:
+            return ""
+
+
+class Live:
+    def __init__(self, args):
+        self.args = args
+        self.root = args.root
+        self.composed_root = args.composed_root
+        os.makedirs(self.root, exist_ok=True)
+        self.lockf = open(os.path.join(self.root, ".lock"), "a")
+        try:
+            fcntl.flock(self.lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log(f"another bmwlive is already running (lock {self.root}/.lock)")
+            sys.exit(EXIT_UNAVAILABLE)
+        if args.dir:
+            self.source = bmw_probe.DirSource(args.dir)
+        else:
+            if os.geteuid() != 0:
+                sys.exit("image mode needs root (mount); run with sudo or use --dir")
+            self.source = bmw_probe.ImageSource(args.image, os.path.join(self.root, ".work"))
+        self.stall_s = env_float("BMW_LIVE_STALL_SECONDS", 90)
+        self.recs = {}
+        self.encoder = None
+        self.first_poll = True
+        self.failed = self.read_failed()
+        self.stopping = False
+        self.handled = 0
+        try:
+            self.accel = bmwcam.choose_accel(args.accel)
+        except RuntimeError as e:
+            log(str(e))
+            sys.exit(EXIT_UNAVAILABLE)
+        if self.accel == "software" and bmwcam.env("BMW_COMPOSE_ALLOW_SOFTWARE", "false") != "true":
+            log("no hardware HEVC encoder (hevc_rkmpp); live composing needs one "
+                "(or BMW_COMPOSE_ALLOW_SOFTWARE=true). See doc/BMW.md.")
+            sys.exit(EXIT_UNAVAILABLE)
+        # recordings left from before a restart or power cut
+        for name in sorted(os.listdir(self.root)):
+            if KEY_RE.match(name) and os.path.isdir(os.path.join(self.root, name)):
+                rec = Recording(self.root, name)
+                if rec.clips:
+                    self.recs[name] = rec
+                    log(f"{name}: resuming after restart")
+                else:
+                    rec.close(remove=True)
+
+    # -- bookkeeping ---------------------------------------------------------
+    def failed_path(self):
+        return os.path.join(self.root, ".failed")
+
+    def read_failed(self):
+        try:
+            with open(self.failed_path()) as f:
+                return {line.strip() for line in f if line.strip()}
+        except OSError:
+            return set()
+
+    def mark_failed(self, rec, why):
+        log(f"{rec.key}: live compose failed, leaving it to the archive step: {why}")
+        self.failed.add(rec.key)
+        with open(self.failed_path(), "a") as f:
+            f.write(rec.key + "\n")
+        rec.close(remove=True)
+        self.recs.pop(rec.key, None)
+
+    def composite_path(self, clipset):
+        return os.path.join(self.composed_root, clipset.output_relpath())
+
+    # -- main loop -----------------------------------------------------------
+    def poll(self):
+        mnt, _ = self.source.acquire()
+        try:
+            sets = bmwcam.group_clips(bmwcam.find_clips([mnt]))
+            seen = set()
+            for s in sets:
+                key = f"{s.stamp}_{s.event_type}"
+                rec = self.recs.get(key)
+                if rec is None:
+                    if key in self.failed or os.path.exists(self.composite_path(s)):
+                        continue
+                    unfinished = any(not ends_with_mfra(s.clips[c].path) for c in s.cameras)
+                    if not (unfinished or not self.first_poll):
+                        continue    # finished before we started: compose-list's job
+                    rec = Recording(self.root, key)
+                    self.recs[key] = rec
+                    self.handled += 1
+                    log(f"{key}: new recording ({'+'.join(s.cameras)}"
+                        f"{', in progress' if unfinished else ''})")
+                seen.add(key)
+                if rec.update(s, self.stall_s) and self.encoder and self.encoder.rec is rec:
+                    log(f"{key}: camera set changed, restarting its encode")
+                    self.encoder.kill()
+                    self.encoder = None
+            for key, rec in list(self.recs.items()):
+                if key not in seen:
+                    rec.check_stalled(self.stall_s)
+        finally:
+            self.source.release()
+        self.first_poll = False
+
+    def schedule(self):
+        enc = self.encoder
+        if enc is not None:
+            rc = enc.poll()
+            if rc is None:
+                return
+            self.encoder = None
+            enc.cleanup()
+            self.finish(enc, rc)
+        for key in sorted(self.recs):
+            rec = self.recs[key]
+            if rec.ready_to_encode():
+                try:
+                    self.encoder = Encoder(rec, self.accel)
+                except (OSError, RuntimeError, ValueError) as e:
+                    self.mark_failed(rec, f"couldn't start ffmpeg: {e}")
+                return
+
+    def finish(self, enc, rc):
+        rec = enc.rec
+        if not rec.all_done():
+            # ffmpeg stopped before the recording ended: a camera's data is bad
+            # or ffmpeg crashed. Retry once from the spools, then give up.
+            rec.failed_starts += 1
+            if rec.failed_starts < 2:
+                log(f"{rec.key}: ffmpeg exited early ({rc}), restarting: {enc.error_text()[-300:]}")
+                return
+            self.mark_failed(rec, f"ffmpeg exited early ({rc}): {enc.error_text()}")
+            return
+        if rc != 0:
+            self.mark_failed(rec, f"ffmpeg failed ({rc}): {enc.error_text()}")
+            return
+        expected = 0.0
+        cs = rec.clipset()
+        for cam in cs.cameras:
+            d = bmwcam.inspect_mp4(rec.spool(cam)).get("duration_s") or 0
+            expected = max(expected, cs.offset(cam) + d)
+        r = bmwcam.inspect_mp4(enc.out)
+        got = r.get("duration_s") or 0
+        if not r["complete"] or got < expected - 2:
+            self.mark_failed(rec, f"composite incomplete ({got:.1f}s of {expected:.1f}s)")
+            return
+        final = self.composite_path(cs)
+        os.makedirs(os.path.dirname(final), exist_ok=True)
+        os.replace(enc.out, final)
+        took = time.monotonic() - enc.started
+        log(f"{rec.key}: composed {got:.1f}s of video live -> {os.path.relpath(final, self.composed_root)} "
+            f"({os.path.getsize(final) / 1e6:.1f} MB, encode ran {took:.0f}s)")
+        rec.close(remove=True)
+        self.recs.pop(rec.key, None)
+
+    def idle(self):
+        return not self.recs and self.encoder is None
+
+    def run(self):
+        signal.signal(signal.SIGTERM, lambda *_: setattr(self, "stopping", True))
+        signal.signal(signal.SIGINT, lambda *_: setattr(self, "stopping", True))
+        log(f"started (interval {self.args.interval}s, {self.accel}, stall {self.stall_s:.0f}s)")
+        started = time.monotonic()
+        try:
+            while not self.stopping:
+                t0 = time.monotonic()
+                try:
+                    self.poll()
+                except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                    log(f"poll failed: {e}")
+                self.schedule()
+                if self.args.once and self.idle() and self.handled:
+                    break
+                if self.args.duration and time.monotonic() - started > self.args.duration:
+                    break
+                while not self.stopping and time.monotonic() - t0 < self.args.interval:
+                    time.sleep(0.2)
+                    if self.encoder and self.encoder.poll() is not None:
+                        break   # finish promptly
+        finally:
+            if self.encoder:
+                log(f"{self.encoder.rec.key}: stopping, the encode restarts from its spool next time")
+                self.encoder.kill()
+            for rec in self.recs.values():
+                rec.close(remove=False)
+            self.source.cleanup()
+        return 0
+
+
+def cmd_run(args):
+    global PLAIN_LOG
+    PLAIN_LOG = args.plain
+    return Live(args).run()
+
+
+def cmd_status(args):
+    root = args.root
+    if not os.path.isdir(root):
+        print("no live recordings")
+        return 0
+    for name in sorted(os.listdir(root)):
+        d = os.path.join(root, name)
+        if not (KEY_RE.match(name) and os.path.isdir(d)):
+            continue
+        parts = []
+        for f in sorted(os.listdir(d)):
+            c = bmwcam.parse_clip(f)
+            if c:
+                done = os.path.exists(os.path.join(d, c.camera + ".done"))
+                r = bmwcam.inspect_mp4(os.path.join(d, f))
+                parts.append(f"{c.camera} {r.get('duration_s') or 0:.0f}s{' done' if done else ''}")
+        enc = os.path.exists(os.path.join(d, "composite.partial.mp4"))
+        print(f"{name}: {', '.join(parts)}{'  [encoding]' if enc else ''}")
+    failed = os.path.join(root, ".failed")
+    if os.path.exists(failed):
+        print("failed (left to the archive step):", ", ".join(open(failed).read().split()))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", default=DEFAULT_ROOT, help="spool directory (default %(default)s)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("run", help="watch the drive and compose recordings live")
+    p.add_argument("--interval", type=float, default=float(bmwcam.env("BMW_LIVE_INTERVAL", "5")))
+    p.add_argument("--image", default=DEFAULT_IMAGE)
+    p.add_argument("--dir", help="watch a plain directory instead of snapshots of --image (testing)")
+    p.add_argument("--composed-root", default=DEFAULT_COMPOSED)
+    p.add_argument("--accel", choices=("auto", "rkmpp", "rkmpp-enc", "software"))
+    p.add_argument("--once", action="store_true",
+                   help="exit once at least one recording has been handled and nothing is left to do")
+    p.add_argument("--duration", type=float, help="stop after this many seconds")
+    p.add_argument("--plain", action="store_true", help="log lines without timestamps")
+    p.set_defaults(func=cmd_run)
+    p = sub.add_parser("status", help="show recordings being composed")
+    p.set_defaults(func=cmd_status)
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

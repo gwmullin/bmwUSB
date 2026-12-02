@@ -106,6 +106,16 @@ export SHARE_PASSWORD='password'
 #export BMW_COMPOSE_MAX_SECONDS=1800     # time budget per archive run
 #export BMW_COMPOSE_EXTRA_ARGS=""        # extra ffmpeg output options
 #
+# Composites are built while the car is still recording (bmwlive.py, see
+# doc/LiveTranscoding.md), so they're ready when the car gets home. Needs the
+# hardware encoder. The archive step waits up to BMW_LIVE_WAIT seconds for a
+# recording that's still being composed live.
+#export BMW_LIVE=false
+#export BMW_LIVE_INTERVAL=5              # seconds between snapshots of the drive
+#export BMW_LIVE_STALL_SECONDS=90        # a camera file that stops growing this long counts as finished
+#export BMW_LIVE_MAX_TEMP=80             # pause live encoding above this CPU temperature (C)
+#export BMW_LIVE_WAIT=300
+#
 # Experimental: record how the car writes files to the drive, to work out
 # near-realtime re-encoding. Sessions go to /backingfiles/bmwprobe/sessions/.
 #export BMW_PROBE=true

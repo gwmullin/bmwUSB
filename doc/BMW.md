@@ -32,13 +32,23 @@ The car writes one file per camera per recording:
 Files of the same type whose timestamps are within 2 seconds of each other
 (`BMW_GROUP_TOLERANCE`) form one *clip set*.
 
+## Live composing
+
+While the car records, `bmwlive.py` builds each recording's composite as the
+fragments land, so it's normally ready within about a minute of the
+recording ending, before the car gets home. See
+[LiveTranscoding.md](LiveTranscoding.md). Recordings it didn't handle (for
+example ones already finished before the board started) are composed at
+archive time as described below.
+
 ## What happens on archive
 
 1. `make_snapshot.sh` links every BMW clip in the snapshot into
    `/mutable/TeslaCam/BMWClips/<type>/<date>/`, next to the Tesla folders.
 2. `archiveloop` picks up `BMWClips/*` like SavedClips (`ARCHIVE_BMWCLIPS`).
-3. Before uploading, `bmwcam.py compose-list` re-encodes each clip set into a
-   single H.265 video in `/backingfiles/bmw_composed/`, uploaded to
+3. Before uploading, `bmwcam.py compose-list` re-encodes each clip set that
+   doesn't have a composite yet (most will already have been composed live)
+   into a single H.265 video in `/backingfiles/bmw_composed/`, uploaded to
    `BMWComposed/<type>/<date>/<stamp>_<type>_Composite.mp4`. This also runs
    with `ARCHIVE_SYSTEM=none`, in which case composites are only kept on the
    board.

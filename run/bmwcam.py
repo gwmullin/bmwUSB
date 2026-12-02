@@ -36,6 +36,7 @@ Only the Python standard library is used; ffmpeg/ffprobe must be on PATH
 
 import argparse
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -548,8 +549,13 @@ def fit(iw, ih, tw, th):
     return _even(iw * s), _even(ih * s)
 
 
-def build_command(clipset, infos, out_path, accel):
-    """Return the ffmpeg argv for one ClipSet.  infos: camera -> ffprobe()."""
+def build_command(clipset, infos, out_path, accel, live=False):
+    """Return the ffmpeg argv for one ClipSet.  infos: camera -> ffprobe().
+
+    live=True is for bmwlive.py: inputs are pipes fed while the car is still
+    recording, so the length isn't known.  A missing camera's tile is then
+    left to xstack's fill colour instead of a fixed-length black source, and
+    there's no -t: the output ends when the inputs do."""
     cams = clipset.cameras
     rows = parse_layout()
     if len(cams) >= 3:
@@ -559,7 +565,7 @@ def build_command(clipset, infos, out_path, accel):
     tw, th = tile_size(list(infos.values()))
     first = infos[cams[0]]
     fps = float(env("BMW_COMPOSE_FPS", "0")) or round(first["fps"] or 30, 3)
-    total = max((infos[c]["duration"] or 0) + clipset.offset(c) for c in cams) or None
+    total = None if live else (max((infos[c]["duration"] or 0) + clipset.offset(c) for c in cams) or None)
     pix = "nv12" if accel.startswith("rkmpp") else "yuv420p"
 
     cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", env("BMW_FFMPEG_LOGLEVEL", "error")]
@@ -567,6 +573,8 @@ def build_command(clipset, infos, out_path, accel):
     for cam in cams:
         if accel == "rkmpp":
             cmd += ["-hwaccel", "rkmpp", "-hwaccel_output_format", "drm_prime"]
+        if live:
+            cmd += ["-f", "mov"]        # pipe: can't be probed by extension
         cmd += ["-i", clipset.clips[cam].path]
         input_index[cam] = len(input_index)
 
@@ -576,6 +584,9 @@ def build_command(clipset, infos, out_path, accel):
         label = f"v{n}"
         labels.append(f"[{label}]")
         if cam not in cams:
+            if live:
+                labels.pop()
+                continue
             chains.append(f"color=c=black:s={tw}x{th}:r={fps}"
                           + (f":d={total:.3f}" if total else "") + f",format={pix}[{label}]")
             continue
@@ -599,7 +610,12 @@ def build_command(clipset, infos, out_path, accel):
         steps.append(f"format={pix}")
         chains.append(f"[{input_index[cam]}:v]" + ",".join(steps) + f"[{label}]")
 
-    if len(slots) == 4:
+    if len(slots) == 4 and live and len(labels) == 3:
+        # any three of the four 2x2 positions still span the full grid
+        pos = ["0_0", "w0_0", "0_h0", "w0_h0"]
+        layout = "|".join(pos[i] for i, c in enumerate(slots) if c in cams)
+        chains.append("".join(labels) + f"xstack=inputs=3:layout={layout}:fill=black[vout]")
+    elif len(slots) == 4:
         chains.append("".join(labels) + "xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[vout]")
     elif len(slots) == 2:
         chains.append("".join(labels) + "hstack=inputs=2[vout]")
@@ -757,21 +773,37 @@ def cmd_compose_list(args):
     log(f"{len(clips)} BMW file(s) in {len(sets)} clip set(s) to compose")
 
     mapping = []
-    if accel:
-        for s in sets:
-            if budget and time.monotonic() - t_start > budget:
-                log(f"compose time budget of {budget:.0f}s used up; remaining sets wait for next archive run")
-                break
-            rel_out = s.output_relpath()
-            out = os.path.join(args.out_root, rel_out)
-            try:
-                if os.path.exists(out) and inspect_mp4(out)["complete"]:
-                    log(f"{rel_out} already composed")
-                else:
-                    compose_set(s, out, accel)
-                mapping += [(rel_out, s.clips[c].rel) for c in s.cameras]
-            except (RuntimeError, OSError) as e:
-                log(str(e))
+    live_wait = float(env("BMW_LIVE_WAIT", "300"))
+    for s in sets:
+        if budget and time.monotonic() - t_start > budget:
+            log(f"compose time budget of {budget:.0f}s used up; remaining sets wait for next archive run")
+            break
+        rel_out = s.output_relpath()
+        out = os.path.join(args.out_root, rel_out)
+        busy = live_busy(args.live_root, s)
+        if busy and not os.path.exists(out):
+            # bmwlive.py is composing this one (usually only its last
+            # seconds are left): wait for it rather than encode it twice
+            log(f"{s} is being composed live, waiting up to {live_wait:.0f}s")
+            deadline = time.monotonic() + live_wait
+            while busy and not os.path.exists(out) and time.monotonic() < deadline:
+                if budget and time.monotonic() - t_start > budget:
+                    break
+                time.sleep(5)
+                busy = live_busy(args.live_root, s)
+        try:
+            if os.path.exists(out) and inspect_mp4(out)["complete"]:
+                log(f"{rel_out} already composed")
+            elif busy:
+                log(f"{s} is still being composed live; it goes with the next archive run")
+                continue
+            elif accel:
+                compose_set(s, out, accel)
+            else:
+                continue
+            mapping += [(rel_out, s.clips[c].rel) for c in s.cameras]
+        except (RuntimeError, OSError) as e:
+            log(str(e))
 
     with open(args.map, "w") as f:
         for out, src in mapping:
@@ -794,6 +826,21 @@ def cmd_compose_list(args):
             f.write(rel + "\n")
     log(f"{len(pending)} composite(s) ready to upload, {len(finished) - len(pending)} already uploaded")
     return 0
+
+
+def live_busy(live_root, clipset):
+    """True while bmwlive.py holds the lock of this recording."""
+    if not live_root:
+        return False
+    lock = os.path.join(live_root, f"{clipset.stamp}_{clipset.event_type}", "lock")
+    if not os.path.exists(lock):
+        return False
+    try:
+        with open(lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+    except OSError:
+        return True
 
 
 def read_uploaded(path):
@@ -1004,6 +1051,8 @@ def main(argv=None):
     p.add_argument("--accel", choices=("auto", "rkmpp", "rkmpp-enc", "software"))
     p.add_argument("--max-seconds", type=float)
     p.add_argument("--uploaded", help="list of composites already uploaded (relative to --out-root)")
+    p.add_argument("--live-root", default="/backingfiles/bmw_live",
+                   help="bmwlive.py spool directory; recordings it's working on are waited for")
     p.set_defaults(func=cmd_compose_list)
 
     p = sub.add_parser("weblist", help="JSON list of recordings for the web viewer")

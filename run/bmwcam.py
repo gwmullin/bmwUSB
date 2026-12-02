@@ -246,6 +246,9 @@ def _parse_trak(buf, start, end):
             box_end = min(off + size, e)
             if typ in (b"mdia", b"minf", b"stbl"):
                 walk(body, box_end)
+            elif typ == b"tkhd":
+                off_id = 20 if buf[body] == 1 else 12
+                info["track_id"] = struct.unpack(">I", buf[body + off_id:body + off_id + 4])[0]
             elif typ == b"mdhd":
                 ver = buf[body]
                 if ver == 1:
@@ -281,6 +284,51 @@ def _parse_trak(buf, start, end):
     return info
 
 
+def _parse_moof(buf, trex):
+    """Return {track_id: [sample_count, total_duration]} for one moof box body.
+
+    Durations come from trun per-sample durations, else tfhd's default, else
+    the moov's trex default."""
+    out = {}
+    for typ, off, size, hlen, _ in iter_boxes(lambda o, n: buf[o:o + n], 0, len(buf)):
+        if typ != b"traf":
+            continue
+        track_id, default_dur = None, None
+        samples = dur = 0
+        for t2, o2, s2, h2, _ in iter_boxes(lambda o, n: buf[o:o + n], off + hlen, off + size):
+            b = o2 + h2
+            fl = int.from_bytes(buf[b + 1:b + 4], "big")
+            if t2 == b"tfhd":
+                track_id = struct.unpack(">I", buf[b + 4:b + 8])[0]
+                p = b + 8
+                if fl & 0x01:
+                    p += 8      # base-data-offset
+                if fl & 0x02:
+                    p += 4      # sample-description-index
+                if fl & 0x08:
+                    default_dur = struct.unpack(">I", buf[p:p + 4])[0]
+            elif t2 == b"trun":
+                count = struct.unpack(">I", buf[b + 4:b + 8])[0]
+                p = b + 8
+                if fl & 0x01:
+                    p += 4      # data-offset
+                if fl & 0x04:
+                    p += 4      # first-sample-flags
+                per = 4 * bin(fl & 0xF00).count("1")
+                if fl & 0x100:
+                    for i in range(count):
+                        dur += struct.unpack(">I", buf[p + i * per:p + i * per + 4])[0]
+                else:
+                    d = default_dur if default_dur is not None else trex.get(track_id, 0)
+                    dur += count * d
+                samples += count
+        if track_id is not None:
+            acc = out.setdefault(track_id, [0, 0])
+            acc[0] += samples
+            acc[1] += dur
+    return out
+
+
 def inspect_mp4(path, max_moov=64 * 1024 * 1024):
     """Describe the top-level structure of a (possibly incomplete) MP4."""
     st = os.stat(path)
@@ -288,7 +336,7 @@ def inspect_mp4(path, max_moov=64 * 1024 * 1024):
     result = {"size": size, "boxes": [], "brand": None, "moov": False,
               "moov_before_mdat": None, "fragmented": False, "moof_count": 0,
               "mdat_open": False, "truncated": False, "complete": False,
-              "tail_zero": False, "tracks": []}
+              "tail_zero": False, "tracks": [], "mfra": False}
     if size == 0:
         return result
     with open(path, "rb") as f:
@@ -298,6 +346,8 @@ def inspect_mp4(path, max_moov=64 * 1024 * 1024):
 
         seen_mdat = False
         boxes = result["boxes"]
+        trex = {}           # track_id -> default sample duration (fragmented files)
+        frag = {}           # track_id -> [samples, duration] summed over moofs
         for typ, off, bsize, hlen, flags in iter_boxes(read_at, 0, size):
             name = _fourcc(typ)
             rec = {"type": name, "offset": off, "size": bsize}
@@ -320,6 +370,16 @@ def inspect_mp4(path, max_moov=64 * 1024 * 1024):
             elif typ == b"moof":
                 result["moof_count"] += 1
                 result["fragmented"] = True
+                if "truncated" not in flags and bsize <= 1024 * 1024:
+                    try:
+                        for tid, (n, d) in _parse_moof(read_at(off + hlen, bsize - hlen), trex).items():
+                            acc = frag.setdefault(tid, [0, 0])
+                            acc[0] += n
+                            acc[1] += d
+                    except struct.error:
+                        pass
+            elif typ == b"mfra":
+                result["mfra"] = True
             elif typ == b"moov":
                 result["moov"] = True
                 result["moov_before_mdat"] = not seen_mdat
@@ -328,6 +388,11 @@ def inspect_mp4(path, max_moov=64 * 1024 * 1024):
                     for t2, o2, s2, h2, _ in iter_boxes(lambda o, n: buf[o:o + n], hlen, bsize):
                         if t2 == b"mvex":
                             result["fragmented"] = True
+                            for t3, o3, s3, h3, _ in iter_boxes(lambda o, n: buf[o:o + n], o2 + h2, o2 + s2):
+                                if t3 == b"trex":
+                                    b3 = o3 + h3
+                                    tid, _desc, ddur = struct.unpack(">III", buf[b3 + 4:b3 + 16])
+                                    trex[tid] = ddur
                         elif t2 == b"mvhd":
                             b = o2 + h2
                             if buf[b] == 1:
@@ -339,6 +404,19 @@ def inspect_mp4(path, max_moov=64 * 1024 * 1024):
                             result["tracks"].append(_parse_trak(buf, o2 + h2, o2 + s2))
         tail = read_at(max(0, size - 4096), 4096)
         result["tail_zero"] = bool(tail) and not tail.strip(b"\0")
+    # Fragmented MP4 (the BMW Drive Recorder writes these): the moov carries
+    # no samples, so the real length is the sum of the fragments.
+    for tr in result["tracks"]:
+        n_d = frag.get(tr.get("track_id"))
+        if n_d and tr.get("timescale") and not tr.get("samples"):
+            tr["samples"] = n_d[0]
+            tr["duration_s"] = round(n_d[1] / tr["timescale"], 3)
+            if tr.get("handler") == "vide" and tr["duration_s"]:
+                tr["fps"] = round(n_d[0] / tr["duration_s"], 3)
+    if not result.get("duration_s"):
+        durs = [tr["duration_s"] for tr in result["tracks"] if tr.get("duration_s")]
+        if durs:
+            result["duration_s"] = max(durs)
     result["complete"] = result["moov"] and not result["truncated"] and not result["mdat_open"]
     return result
 

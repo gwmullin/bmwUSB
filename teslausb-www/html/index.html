@@ -2029,6 +2029,9 @@ class VideoSegment {
     /* optional file name -> path relative to TeslaCam/, used when a
        segment's files aren't all in group/sequence/ (BMW clips) */
     this.paths = undefined;
+    /* optional file name -> seconds that camera started after the first one
+       (BMW clips, from the file names) */
+    this.offsets = undefined;
     this.onDurationChange = this.onDurationChange.bind(this);
     this.onScanError = this.onScanError.bind(this);
     this.onTimeUpdate = this.onTimeUpdate.bind(this);
@@ -2090,6 +2093,21 @@ class VideoSegment {
     }
   }
 
+  /* seconds into the reference video 'ref' at which 'vid' should start */
+  startDelay(vid, ref) {
+    if (this.offsets != undefined) {
+      /* BMW: cameras start within a second or two of each other, and the
+         file names say when; durations of fragmented MP4s can be unknown */
+      var o = this.offsets[videoFileName(vid)];
+      var r = this.offsets[videoFileName(ref)];
+      return (o != undefined && r != undefined) ? Math.max(0, o - r) : 0;
+    }
+    /* Tesla: the cameras' clips end together, so a shorter one starts later.
+       If either length is unknown, start it straight away rather than never. */
+    var d = ref.duration - vid.duration;
+    return isFinite(d) ? Math.max(0, d) : 0;
+  }
+
   onDblClickVideo(event) {
     log(event);
     event.target.requestFullscreen();
@@ -2097,6 +2115,20 @@ class VideoSegment {
 
   onDurationChange(event) {
     var elem = event.target;
+    if (this.activevideoelems.includes(elem)) {
+      /* A browser can report a new duration more than once per video, e.g.
+         a first estimate and then the real length of a fragmented MP4 (BMW
+         clips). Count each video once, or playback starts before all of
+         them are loaded and the missing ones never start. */
+      if (!this.readytoplay) {
+        for (var v of this.activevideoelems) {
+          if (v.duration > this.longestvideoelem.duration) {
+            this.longestvideoelem = v;
+          }
+        }
+      }
+      return;
+    }
     this.activevideoelems = this.activevideoelems.concat(elem);
     log(this.activevideoelems.length + "/" + this.numangles + " duration: " + elem.duration);
     if (this.longestvideoelem == undefined || elem.duration > this.longestvideoelem.duration) {
@@ -2104,6 +2136,18 @@ class VideoSegment {
     }
     if (this.activevideoelems.length == this.numangles) {
       log("all videos loaded. Longest: " + this.longestvideoelem.id + ": " + this.longestvideoelem.duration);
+      if (this.offsets != undefined) {
+        /* BMW: the reference is the camera that started first */
+        var first = this.longestvideoelem;
+        for (var v of this.activevideoelems) {
+          var ov = this.offsets[videoFileName(v)];
+          var of = this.offsets[videoFileName(first)];
+          if (ov != undefined && (of == undefined || ov < of)) {
+            first = v;
+          }
+        }
+        this.longestvideoelem = first;
+      }
       this.readytoplay = true;
       /* Browsers only let a video with sound start from a user gesture, and
          only the longest video is started by the play button; the others
@@ -2162,7 +2206,7 @@ class VideoSegment {
 
     if (currentsequence.isPlaying()) {
       for (var vid of this.activevideoelems) {
-        if (vid != elem && vid.paused && !vid.ended && elem.currentTime > (elem.duration - vid.duration)) {
+        if (vid != elem && vid.paused && !vid.ended && elem.currentTime >= this.startDelay(vid, elem)) {
           log("starting vid");
           playVideo(vid);
         }
@@ -2286,7 +2330,7 @@ class VideoSegment {
       var longest = this.longestvideoelem;
       for (var vid of this.activevideoelems) {
         if (vid != longest && vid.paused && !vid.ended &&
-            longest.currentTime >= (longest.duration - vid.duration) - 0.25) {
+            longest.currentTime >= this.startDelay(vid, longest) - 0.25) {
           playVideo(vid);
         }
       }
@@ -2743,6 +2787,13 @@ var canvaselems = [
   document.getElementById('backviewfreeze')
 ];
 
+/* file name of a video element's source, without the cache-busting query */
+function videoFileName(vid) {
+  var src = vid.getAttribute('src') || "";
+  src = src.split('?')[0];
+  return decodeURIComponent(src.substring(src.lastIndexOf('/') + 1));
+}
+
 function clearPlaybackError() {
   document.getElementById('playbackerror').textContent = "";
 }
@@ -3013,6 +3064,11 @@ function addBMWRecordings() {
       segment.durationms = Math.round(rec.duration * 1000);
     }
     var rels = rec.cameras.map(function(cam) { return rec.files[cam]; });
+    segment.offsets = {};
+    for (var cam of rec.cameras) {
+      var f = rec.files[cam];
+      segment.offsets[f.substring(f.lastIndexOf('/') + 1)] = rec.offsets[cam] || 0;
+    }
     if (rels.length == 0 && rec.composite) {
       /* raw clips are gone, only the composite is left */
       rels = [rec.composite];

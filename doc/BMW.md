@@ -21,7 +21,13 @@ The car writes one file per camera per recording:
   theft attempts and accidents; the exact type strings for those aren't
   confirmed yet, so any type is accepted and passed through. Run the probe
   (below) or `bmwcam.py scan` on real footage to see them.
-* Matching is case-insensitive. Files can be anywhere on the drive.
+* Matching is case-insensitive. Files can be anywhere on the drive; the car
+  puts each recording in `DriveRecorder/<date>_<time>_<type>_USB/`.
+* Format (from the probe, Dec 2026): fragmented MP4, H.264 1024x576 at
+  about 30 fps, video only (no audio), roughly 5 Mbit/s per camera. Each file
+  is `ftyp`, `moov` (no samples), then one `moof`+`mdat` fragment per second
+  or so, and an `mfra` box once the recording is finished. The car updates
+  the directory entry's size about every 30 s while recording.
 
 Files of the same type whose timestamps are within 2 seconds of each other
 (`BMW_GROUP_TOLERANCE`) form one *clip set*.
@@ -126,11 +132,10 @@ the Tesla ones. Recordings are listed by day, one entry per recording, with
 the event type shown when it isn't `Manual`. Selecting one plays all of its
 cameras together: Front in the front tile, Rear in the rear tile, Left and
 Right in the side tiles. The timeline uses the recording's real length.
-Only one camera plays sound (the longest, which the play button starts);
-the others are muted. Browsers such as Safari refuse to start a video with
-sound unless it's started directly by a click, and the other cameras start
-from the player rather than the click. If a camera still can't start, the
-reason is shown under the clip's time.
+Cameras are lined up by the start times in their file names (a camera that
+started a second late starts a second in), not by their lengths: browsers
+can report the length of a fragmented MP4 as unknown. If a camera can't
+start, the reason is shown under the clip's time.
 
 If the board has the recording's composite, a **Combined video** link opens
 it, marked "(uploaded)" or "(not uploaded yet)". Recordings whose raw clips

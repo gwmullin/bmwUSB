@@ -253,7 +253,10 @@ def mp4_summary(path):
     except (OSError, ValueError, IndexError, Exception) as e:  # never let a parse error stop the probe
         return {"error": str(e)}
     out = {k: r[k] for k in ("moov", "moov_before_mdat", "fragmented", "moof_count", "mdat_open",
-                             "truncated", "complete", "tail_zero")}
+                             "truncated", "complete", "tail_zero", "mfra")}
+    # A fragmented MP4 is playable after every fragment, so "complete" says
+    # nothing about whether the car has finished it; the closing mfra does.
+    out["finished"] = r["complete"] and (r["mfra"] or not r["fragmented"])
     out["layout"] = [b["type"] + ("*" if b.get("flags") else "") for b in r["boxes"]]
     if r.get("boxes_omitted"):
         out["layout"].append(f"...+{r['boxes_omitted']}")
@@ -289,8 +292,17 @@ class Probe:
             fcntl.flock(self.lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             sys.exit(f"another bmw_probe is already running (lock {args.base}/probe.lock)")
+        # The board has no RTC: after a power cut the clock restarts from the
+        # last saved time, so the same stamp can come up again. Never reuse a
+        # session directory, or runs from different boots get mixed up.
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.session = args.session or os.path.join(args.base, "sessions", stamp)
+        self.session = args.session
+        if not self.session:
+            base = os.path.join(args.base, "sessions", stamp)
+            self.session, n = base, 1
+            while os.path.exists(self.session):
+                n += 1
+                self.session = f"{base}-{n}"
         os.makedirs(self.session, exist_ok=True)
         LOG_FILE = os.path.join(self.session, "probe.log")
         if args.dir:
@@ -374,7 +386,8 @@ class Probe:
                         rec["head_changed"] = head != prev["head"]
                 self.events.write(rec)
                 changes += 1
-                complete = rec.get("mp4", {}).get("complete", True)
+                mp4 = rec.get("mp4", {})
+                complete = mp4.get("finished", mp4.get("complete", True))
                 self.state[rel] = {"size": size, "mtime": mtime, "head": head, "stable": 0}
                 if (self.partial_budget and "mp4" in rec and rel not in self.saved
                         and size and not complete):
@@ -484,7 +497,7 @@ def analyze(session):
         if e.get("head_changed"):
             f["head_changes"] += 1
         mp4 = e.get("mp4") or {}
-        if mp4.get("complete") and f["complete_at"] is None:
+        if mp4.get("finished", mp4.get("complete")) and f["complete_at"] is None:
             f["complete_at"] = round(e["m"] - f["first_m"], 2)
 
     per_file = []
@@ -500,7 +513,7 @@ def analyze(session):
             "growth_bytes_per_s": round(rate) if rate else None, "write_span_s": round(span, 1),
             "complete_at_s": f["complete_at"], "head_rewrites": f["head_changes"],
             "first_layout": mf.get("layout"), "final_layout": ml.get("layout"),
-            "first_complete": mf.get("complete"), "first_tail_zero": mf.get("tail_zero"),
+            "first_complete": mf.get("finished", mf.get("complete")), "first_tail_zero": mf.get("tail_zero"),
             "first_mdat_open": mf.get("mdat_open"),
             "final_moov_before_mdat": ml.get("moov_before_mdat"), "fragmented": ml.get("fragmented"),
             "video": ml.get("video"), "removed": "removed" in f, "renamed_to": f.get("renamed_to"),

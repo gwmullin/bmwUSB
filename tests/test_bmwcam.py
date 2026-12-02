@@ -232,6 +232,31 @@ class WebListTest(unittest.TestCase):
             self.assertEqual(buf.getvalue().strip(), '{"recordings": []}')
 
 
+@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg")
+class FragmentedTest(unittest.TestCase):
+    """The BMW Drive Recorder writes fragmented MP4: ftyp, moov (no samples),
+    moof/mdat pairs, mfra at the end."""
+
+    def test_duration_and_finished(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.mp4")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=6",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
+                            "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                            "-frag_duration", "1000000", p], check=True)
+            r = bmwcam.inspect_mp4(p)
+            self.assertTrue(r["fragmented"])
+            self.assertTrue(r["mfra"])
+            self.assertEqual(r["duration_s"], 6.0)
+            self.assertEqual(r["tracks"][0]["fps"], 30.0)
+            # a file the car is still writing: no mfra yet, duration so far
+            with open(p, "r+b") as f:
+                f.truncate(os.path.getsize(p) // 2)
+            r = bmwcam.inspect_mp4(p)
+            self.assertFalse(r["mfra"])
+            self.assertTrue(0 < r["duration_s"] < 6.0)
+
+
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg")
 class ComposeListTest(unittest.TestCase):
     def test_compose_list(self):

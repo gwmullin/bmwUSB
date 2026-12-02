@@ -53,8 +53,28 @@ log_progress "Removing unwanted packages..."
 apt-get remove -y --force-yes --purge triggerhappy logrotate dphys-swapfile
 apt-get -y --force-yes autoremove --purge
 # Replace log management with busybox (use logread if needed)
-log_progress "Installing ntp and busybox-syslogd..."
-apt-get -y --force-yes install ntp busybox-syslogd; dpkg --purge rsyslog
+# Newer Debian releases (Trixie and later) no longer ship the "ntp" package;
+# ntpsec replaces it. Use classic ntp only where it is still a real package.
+function has_install_candidate () {
+  apt-cache policy "$1" 2> /dev/null | grep -q 'Candidate: [^(]'
+}
+if has_install_candidate ntp
+then
+  NTP_PACKAGE=ntp
+else
+  NTP_PACKAGE=ntpsec
+fi
+log_progress "Installing $NTP_PACKAGE..."
+apt-get -y --force-yes install "$NTP_PACKAGE" || log_progress "failed to install $NTP_PACKAGE"
+# Only drop rsyslog once its busybox replacement is actually installed,
+# otherwise the system would be left without any syslog daemon.
+log_progress "Installing busybox-syslogd..."
+if apt-get -y --force-yes install busybox-syslogd
+then
+  dpkg --purge rsyslog
+else
+  log_progress "failed to install busybox-syslogd, keeping rsyslog"
+fi
 
 log_progress "Configuring system..."
 
@@ -179,15 +199,19 @@ then
   echo "tmpfs /var/spool tmpfs nodev,nosuid 0 0" >> /etc/fstab
 fi
 
-if ! grep -w -q "/var/lib/ntp" /etc/fstab
-then
-  if [ ! -d /var/lib/ntp ]
+# ntp keeps its drift file in /var/lib/ntp, ntpsec in /var/lib/ntpsec
+for ntpdir in /var/lib/ntp /var/lib/ntpsec
+do
+  if ! grep -w -q "$ntpdir" /etc/fstab
   then
-    rm -rf /var/lib/ntp
-    mkdir -p /var/lib/ntp
+    if [ ! -d "$ntpdir" ]
+    then
+      rm -rf "$ntpdir"
+      mkdir -p "$ntpdir"
+    fi
+    echo "tmpfs $ntpdir tmpfs nodev,nosuid 0 0" >> /etc/fstab
   fi
-  echo "tmpfs /var/lib/ntp tmpfs nodev,nosuid 0 0" >> /etc/fstab
-fi
+done
 
 # work around 'mount' warning that's printed when /etc/fstab is
 # newer than /run/systemd/systemd-units-load

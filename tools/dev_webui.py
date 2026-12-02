@@ -408,6 +408,11 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             if not root:
                 self.send_text("Invalid path", status=400)
                 return
+            if len(args) > 2:
+                # The real ls.sh joins extra arguments into one path, which
+                # then doesn't exist; fail the same way.
+                self.send_text("Invalid path", status=400)
+                return
             rel = args[1] if len(args) > 1 and args[1] else "."
             target = safe_resolve(root, "." if rel == "." else rel)
             if not target or not target.is_dir():
@@ -434,11 +439,14 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             if not root or len(args) < 2:
                 self.send_text("FAILED", status=400)
                 return
-            target = safe_resolve(root, args[1])
-            if not target:
+            # Like the real mkdir.sh, every argument after the root is a
+            # directory to create.
+            targets = [safe_resolve(root, rel) for rel in args[1:]]
+            if not all(targets) or root in targets:
                 self.send_text("FAILED", status=400)
                 return
-            target.mkdir(parents=True, exist_ok=True)
+            for target in targets:
+                target.mkdir(parents=True, exist_ok=True)
             self.send_text("OK\n")
             return
 
@@ -451,6 +459,10 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             dest = safe_resolve(root, args[-1])
             if not dest:
                 self.send_text("FAILED", status=400)
+                return
+            if len(args) > 3 and not dest.is_dir():
+                # mv with several sources needs a directory target.
+                self.send_text("FAILED\n")
                 return
             for src_rel in args[1:-1]:
                 src = safe_resolve(root, src_rel)
@@ -583,6 +595,10 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             self.send_text("FAILED", status=400)
             return
         length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            # Matches upload.sh, which rejects empty bodies.
+            self.send_text("FAILED", status=413)
+            return
         dest.parent.mkdir(parents=True, exist_ok=True)
         with open(dest, "wb") as f:
             remaining = length

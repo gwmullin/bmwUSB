@@ -5,7 +5,11 @@ export function cacheBust(url) {
   return `${url}${sep}_=${Date.now()}`;
 }
 
-export async function fetchText(url, { signal, bust = true } = {}) {
+// `cache: 'no-store'` already bypasses the browser cache. Cache-busting is
+// opt-in because the CGI scripts treat every `&`-separated query item as a
+// positional argument (a path to list, move, delete, ...), so an appended
+// `_=<timestamp>` would be taken as one more file name.
+export async function fetchText(url, { signal, bust = false } = {}) {
   const res = await fetch(bust ? cacheBust(url) : url, {
     cache: 'no-store',
     signal,

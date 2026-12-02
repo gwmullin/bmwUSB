@@ -1,7 +1,4 @@
 #!/bin/bash
-# shellcheck disable=SC2016
-# SC2016 shellcheck wants double quotes for the free/used space calculation
-# below, but that requires additional ugly escaping
 
 json_escape() {
   local s="${1:-}"
@@ -17,6 +14,15 @@ then
   drives_active=yes
 else
   drives_active=no
+fi
+
+total_space=0
+free_space=0
+if fsinfo=$(stat --file-system --format='%b %f %S' /backingfiles/. 2>/dev/null)
+then
+  read -r fs_blocks fs_free_blocks fs_block_size <<< "$fsinfo"
+  total_space=$((fs_blocks * fs_block_size))
+  free_space=$((fs_free_blocks * fs_block_size))
 fi
 
 readarray -t snapshots < <(find /backingfiles/snapshots/ -name snap.bin 2> /dev/null | sort)
@@ -107,7 +113,8 @@ Content-type: application/json
    "num_snapshots": "$numsnapshots",
    "snapshot_oldest": "$oldestsnapshot",
    "snapshot_newest": "$newestsnapshot",
-   $(eval "$(stat --file-system --format='echo -e \"total_space\": \"$((%b*%S))\",\\\n\ \ \ \"free_space\": \"$((%f*%S))\",' /backingfiles/. 2>/dev/null || echo 'echo -e \"total_space\": \"0\",\\\n\ \ \ \"free_space\": \"0\",')")
+   "total_space": "$total_space",
+   "free_space": "$free_space",
    "uptime": "$ut",
    "drives_active": "$drives_active",
    "archiving_active": "$archiving_active",

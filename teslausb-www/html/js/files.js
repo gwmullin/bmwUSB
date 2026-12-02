@@ -43,6 +43,9 @@ export class FilesController {
     this.lockSoundBtn = q('#filesLockSoundBtn');
     this.deleteBtn = q('#filesDeleteBtn');
     this.refreshBtn = q('#filesRefreshBtn');
+    this.errorBanner = q('#filesErrorBanner');
+    this.errorMsgEl = q('#filesErrorMsg');
+    this.errorDismissBtn = q('#filesErrorDismiss');
 
     this.audioDialog = document.getElementById('audioPlayerDialog');
     this.audioTitleEl = document.getElementById('audioDialogTitle');
@@ -61,6 +64,7 @@ export class FilesController {
       this.curDriveIdx = Number(this.driveSelect.value) || 0;
       this.currentPath = '.';
       this.selectedPaths.clear();
+      this.clearError();
       this.refresh();
     });
 
@@ -75,6 +79,7 @@ export class FilesController {
     });
 
     this.refreshBtn.addEventListener('click', () => this.refresh());
+    this.errorDismissBtn.addEventListener('click', () => this.clearError());
     this.uploadBtn.addEventListener('click', () => this.pickFiles());
     this.newFolderBtn.addEventListener('click', () => this.handleNewFolder());
     this.downloadBtn.addEventListener('click', () => this.downloadSelected());
@@ -146,6 +151,33 @@ export class FilesController {
 
   get currentDrive() {
     return this.drives[this.curDriveIdx] || null;
+  }
+
+  showError(message) {
+    this.errorMsgEl.textContent = message;
+    this.errorBanner.hidden = false;
+  }
+
+  clearError() {
+    this.errorBanner.hidden = true;
+    this.errorMsgEl.textContent = '';
+  }
+
+  /**
+   * Run a file-operation CGI script. They answer HTTP 200 with "OK" on
+   * success and "FAILED" otherwise (or a 4xx for rejected paths), so the
+   * body has to be checked, not just the status. Returns true on success.
+   */
+  async runFileAction(url, failureMessage) {
+    this.clearError();
+    let ok = false;
+    try {
+      ok = (await fetchText(url)).trim() === 'OK';
+    } catch {
+      ok = false;
+    }
+    if (!ok) this.showError(failureMessage);
+    return ok;
   }
 
   async refresh() {
@@ -464,7 +496,8 @@ export class FilesController {
     const drive = this.currentDrive;
     if (!drive || sources.length === 0) return;
     const args = [drive.path, ...sources, destDir].map(encodeURIComponent).join('&');
-    await fetchText(`cgi-bin/mv.sh?${args}`);
+    const label = sources.length === 1 ? `"${sources[0]}"` : `${sources.length} items`;
+    await this.runFileAction(`cgi-bin/mv.sh?${args}`, `Could not move ${label}.`);
     await this.refresh();
   }
 
@@ -480,7 +513,10 @@ export class FilesController {
     if (!name || !name.trim()) return;
     const clean = name.trim().replaceAll('/', '_');
     const rel = this.currentPath === '.' ? clean : `${this.currentPath}/${clean}`;
-    await fetchText(`cgi-bin/mkdir.sh?${encodeURIComponent(drive.path)}&${encodeURIComponent(rel)}`);
+    await this.runFileAction(
+      `cgi-bin/mkdir.sh?${encodeURIComponent(drive.path)}&${encodeURIComponent(rel)}`,
+      `Could not create folder "${clean}". It may already exist.`
+    );
     await this.refresh();
   }
 
@@ -499,8 +535,9 @@ export class FilesController {
       this.currentPath === '.'
         ? this.currentDrive.path
         : `${this.currentDrive.path}/${this.currentPath}`;
-    await fetchText(
-      `cgi-bin/mv.sh?${encodeURIComponent(dirArg)}&${encodeURIComponent(entry.name)}&${encodeURIComponent(newName.trim())}`
+    await this.runFileAction(
+      `cgi-bin/mv.sh?${encodeURIComponent(dirArg)}&${encodeURIComponent(entry.name)}&${encodeURIComponent(newName.trim())}`,
+      `Could not rename "${entry.name}".`
     );
     await this.refresh();
   }
@@ -510,8 +547,9 @@ export class FilesController {
     if (sel.length !== 1 || !this.currentDrive) return;
     const entry = sel[0];
     if (!this.isPotentialLockChime(entry)) return;
-    await fetchText(
-      `cgi-bin/cp.sh?${encodeURIComponent(this.currentDrive.path)}&${encodeURIComponent(entry.fullpath)}&LockChime.wav`
+    await this.runFileAction(
+      `cgi-bin/cp.sh?${encodeURIComponent(this.currentDrive.path)}&${encodeURIComponent(entry.fullpath)}&LockChime.wav`,
+      `Could not set "${entry.name}" as the lock sound.`
     );
     await this.refresh();
   }
@@ -530,7 +568,10 @@ export class FilesController {
     if (!ok) return;
 
     const list = sel.map((e) => encodeURIComponent(e.fullpath)).join('&');
-    await fetchText(`cgi-bin/rm.sh?${encodeURIComponent(this.currentDrive.path)}&${list}`);
+    await this.runFileAction(
+      `cgi-bin/rm.sh?${encodeURIComponent(this.currentDrive.path)}&${list}`,
+      `Could not delete ${label}.`
+    );
     await this.refresh();
   }
 
@@ -584,6 +625,7 @@ export class FilesController {
 
     this.cancelUpload = false;
     this.uploading = true;
+    this.clearError();
 
     const itemsToUpload = [];
     const queue = [];
@@ -625,6 +667,7 @@ export class FilesController {
 
     const totalBytes = itemsToUpload.reduce((sum, i) => sum + i.file.size, 0);
     let uploadedBefore = 0;
+    const failed = [];
 
     this.uploadBarEl.max = Math.max(1, totalBytes);
     this.uploadBarEl.value = 0;
@@ -638,11 +681,12 @@ export class FilesController {
       this.uploadTitleEl.textContent = `Uploading ${idx + 1} of ${itemsToUpload.length}`;
       this.uploadFileEl.textContent = relPath;
 
-      await this.uploadSingleFile(destDir, relPath, file, (loaded) => {
+      const ok = await this.uploadSingleFile(destDir, relPath, file, (loaded) => {
         const cur = uploadedBefore + loaded;
         this.uploadBarEl.value = cur;
         this.uploadBytesEl.textContent = `${formatBytes(cur)} / ${formatBytes(totalBytes)}`;
       });
+      if (!ok && !this.cancelUpload) failed.push(relPath);
 
       uploadedBefore += file.size;
     }
@@ -650,6 +694,13 @@ export class FilesController {
     this.uploading = false;
     this.activeUploadXhr = null;
     if (this.uploadDialog.open) this.uploadDialog.close();
+    if (failed.length > 0) {
+      const names = failed.slice(0, 3).map((n) => `"${n}"`).join(', ');
+      const more = failed.length > 3 ? ` and ${failed.length - 3} more` : '';
+      this.showError(
+        `${failed.length} of ${itemsToUpload.length} file(s) failed to upload: ${names}${more}.`
+      );
+    }
     await this.refresh();
   }
 
@@ -672,6 +723,7 @@ export class FilesController {
     });
   }
 
+  /** Resolves true if the server accepted the file, false otherwise. */
   uploadSingleFile(destDir, relPath, file, onProgress) {
     return new Promise((resolve) => {
       const xhr = new XMLHttpRequest();
@@ -684,8 +736,8 @@ export class FilesController {
       xhr.upload.addEventListener('progress', (e) => {
         if (e.lengthComputable) onProgress(e.loaded);
       });
-      xhr.addEventListener('loadend', () => resolve());
-      xhr.addEventListener('abort', () => resolve());
+      // loadend also fires after error/abort/timeout, with status 0.
+      xhr.addEventListener('loadend', () => resolve(xhr.status >= 200 && xhr.status < 300));
       xhr.send(file);
     });
   }

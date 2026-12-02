@@ -1,23 +1,39 @@
 #!/bin/bash
 
-declare -a urlargs
-IFS='&' read -r -a urlargs <<<"$QUERY_STRING" 
+# shellcheck source=.path_helper
+source "$(dirname "$0")/.path_helper"
 
-declare -i len=${#urlargs[@]}
-for ((i=0; i<${len}; i++ ))
-do
-  val="${urlargs[i]//+/ }"
-  urlargs[i]="$(echo -e "${val//%/\\x}")"
+decode_query_args
+root_dir="$(resolve_allowed_root "${urlargs[0]:-}" rw)" || {
+  send_bad_request "FAILED"
+  exit 0
+}
+
+cd -- "$root_dir" || {
+  send_bad_request "FAILED"
+  exit 0
+}
+
+declare -a safe_args=()
+for arg in "${urlargs[@]:1}"; do
+  safe="$(resolve_child_path "$root_dir" "$arg")" || {
+    send_bad_request "FAILED"
+    exit 0
+  }
+  safe_args+=("$safe")
 done
 
-cd "$DOCUMENT_ROOT/${urlargs[0]}"
+if (( ${#safe_args[@]} < 2 )); then
+  send_bad_request "FAILED"
+  exit 0
+fi
 
 cat << EOF
 HTTP/1.0 200 OK
 Content-type: text/plain
 
 EOF
-if cp "${urlargs[@]:1}"  &> /dev/null
+if cp -- "${safe_args[@]}" &> /dev/null
 then
   echo OK
 else

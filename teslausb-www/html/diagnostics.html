@@ -1,30 +1,88 @@
-<html><head><title>TeslaUSB</title></head>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Dashcam USB Diagnostics</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 1rem;
+      display: grid;
+      gap: 0.75rem;
+      min-block-size: 100dvh;
+      grid-template-rows: auto 1fr;
+      box-sizing: border-box;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.75rem;
+    }
+    .status {
+      font-size: 0.9rem;
+      opacity: 0.8;
+    }
+    pre {
+      margin: 0;
+      padding: 0.875rem;
+      border-radius: 0.5rem;
+      border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+      overflow: auto;
+      font-size: 0.85rem;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    a.btn, button {
+      padding: 0.5rem 0.875rem;
+      border-radius: 0.4rem;
+      border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+      background: transparent;
+      color: inherit;
+      text-decoration: none;
+      font: inherit;
+      cursor: pointer;
+    }
+  </style>
+</head>
 <body>
-<iframe id="cgiframe" type="text/plain" src="cgi-bin/diagnose.sh" style="width:0;height:0;border:0"></iframe>
+  <div class="toolbar">
+    <a class="btn" href="/">Back to Dashcam USB</a>
+    <button type="button" id="refreshBtn">Run Diagnostics</button>
+    <a class="btn" id="dl" href="diagnostics.txt" download="diagnostics.txt">Download diagnostics.txt</a>
+    <span class="status" id="statusText">Gathering diagnostics...</span>
+  </div>
+  <pre id="diagOutput">Loading...</pre>
+  <script>
+    const statusEl = document.getElementById('statusText');
+    const outputEl = document.getElementById('diagOutput');
+    const refreshBtn = document.getElementById('refreshBtn');
 
-<div id="wait">Please wait, gathering diagnostics...</div>
+    async function runDiagnostics() {
+      refreshBtn.disabled = true;
+      statusEl.textContent = 'Running diagnostics...';
+      try {
+        await fetch('cgi-bin/diagnose.sh?' + Date.now());
+        const res = await fetch('diagnostics.txt?' + Date.now());
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        outputEl.textContent = await res.text();
+        statusEl.textContent = 'Diagnostics ready';
+      } catch (err) {
+        statusEl.textContent = 'Error: ' + err.message;
+      } finally {
+        refreshBtn.disabled = false;
+      }
+    }
 
-<div id="afterload" style="display:block; visibility:hidden;">
-<iframe id="diagnosticsframe" type="text/plain" width="900" height="500" border="1"></iframe>
-<p>
-<a id="dl" href="diagnostics.txt" download="diagnostics.txt">Download diagnostics</a>
-<p>
-</div>
-
-<script>
-var myIframe = document.getElementById('cgiframe');
-myIframe.onload = function () {
-    console.log('onload called');
-
-    var df=document.getElementById('diagnosticsframe');
-    df.src='diagnostics.txt';
-
-    var waitdiv=document.getElementById('wait');
-    waitdiv.style.visibility='hidden'
-
-    var aldiv=document.getElementById('afterload');
-    aldiv.style.visibility='visible'
-}
-</script>
+    refreshBtn.addEventListener('click', runDiagnostics);
+    runDiagnostics();
+  </script>
 </body>
 </html>

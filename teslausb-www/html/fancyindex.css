@@ -1,37 +1,48 @@
-body, html {
-  margin: 0;
-  padding: 0;
-  background: #fff;
-  font-size: small;
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
-table, tr, td, th, #list {
-  border: none;
-  background: transparent;
+body, html {
+  margin: 0;
+  padding: 0.5rem;
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+
+h1 {
+  font-size: 1.15rem;
+  font-weight: 600;
+  margin: 0 0 0.75rem;
+}
+
+table, #list {
+  width: 100%;
+  border-collapse: collapse;
 }
 
 th {
-  background: #eee;
-  padding: 6px 4px;
-  border-bottom: 2px solid #ddd;
-  font-weight: bold;
+  text-align: left;
+  padding: 0.5rem 0.625rem;
+  border-bottom: 2px solid color-mix(in srgb, currentColor 20%, transparent);
+  font-weight: 600;
 }
 
 td {
-  padding: 6px 4px;
-  font-weight: normal;
+  padding: 0.45rem 0.625rem;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 10%, transparent);
 }
 
-tr th:nth-child(3) {
-  display: none;
-}
-
+tr th:nth-child(3),
 tr td:nth-child(3) {
   display: none;
 }
 
-h1 {
-  background: #fff;
-  font-size: 1.5em;
-  padding: 4px;
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
 }

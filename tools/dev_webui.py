@@ -1,0 +1,636 @@
+#!/usr/bin/env python3
+"""Local development and preview server for the Dashcam USB Web UI.
+
+Serves teslausb-www/html/ over HTTP with mock CGI endpoints, synthetic BMW and
+legacy dashcam MP4 footage, HTTP Range support (for video seeking & log
+tailing), and optional Boombox/BLE flags.
+
+Usage:
+    python3 tools/dev_webui.py --port 8765
+    python3 tools/dev_webui.py --port 8765 --boombox --ble
+"""
+
+import argparse
+import functools
+import http.server
+import io
+import json
+import mimetypes
+import os
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+HTML_DIR = REPO_ROOT / "teslausb-www" / "html"
+RUN_DIR = REPO_ROOT / "run"
+
+if str(RUN_DIR) not in sys.path:
+    sys.path.insert(0, str(RUN_DIR))
+
+import bmwcam  # noqa: E402
+
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("image/svg+xml", ".svg")
+
+
+def generate_mp4(dest: Path, duration_s: int, label: str, color: str, with_audio: bool = False):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        return
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", f"color=c={color}:s=640x360:r=15:d={duration_s}",
+    ]
+    if with_audio:
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={duration_s}"]
+    cmd += [
+        "-vf", f"drawbox=x=12:y=12:w=180:h=36:color=black@0.6:t=fill",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    ]
+    if with_audio:
+        cmd += ["-c:a", "aac", "-b:a", "64k", "-shortest"]
+    else:
+        cmd += ["-an"]
+    cmd.append(str(dest))
+    subprocess.run(cmd, check=True)
+
+
+def generate_wav(dest: Path, duration_s: int = 2):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        return
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"sine=frequency=523.25:duration={duration_s}",
+            str(dest),
+        ],
+        check=True,
+    )
+
+
+def seed_mock_workspace(base: Path, boombox: bool):
+    cam_root = base / "TeslaCam"
+    composed_root = base / "bmw_composed"
+    composed_dir = composed_root / "BMWComposed"
+
+    # 1. BMW 4-camera Manual recording with 1s start skew + matching composite
+    manual_dir = cam_root / "BMWClips" / "Manual" / "2026-10-07"
+    generate_mp4(manual_dir / "2026-10-07_08-27-18_Manual_Camera_Front.mp4", 15, "Front", "0x1d4ed8", with_audio=True)
+    generate_mp4(manual_dir / "2026-10-07_08-27-18_Manual_Camera_Left.mp4", 15, "Left", "0x0f766e")
+    generate_mp4(manual_dir / "2026-10-07_08-27-19_Manual_Camera_Rear.mp4", 14, "Rear", "0x7c3aed")
+    generate_mp4(manual_dir / "2026-10-07_08-27-19_Manual_Camera_Right.mp4", 14, "Right", "0xb45309")
+
+    generate_mp4(
+        composed_dir / "Manual" / "2026-10-07" / "2026-10-07_08-27-18_Manual_Composite.mp4",
+        15,
+        "Composite",
+        "0x334155",
+        with_audio=True,
+    )
+
+    # 2. BMW 2-camera Accident recording (no composite)
+    acc_dir = cam_root / "BMWClips" / "Accident" / "2026-10-08"
+    generate_mp4(acc_dir / "2026-10-08_17-12-05_Accident_Camera_Front.mp4", 10, "Front", "0x991b1b")
+    generate_mp4(acc_dir / "2026-10-08_17-12-05_Accident_Camera_Rear.mp4", 10, "Rear", "0x9a3412")
+
+    # 3. Orphan BMWComposed Parking recording (raw clips already pruned)
+    generate_mp4(
+        composed_dir / "Parking" / "2026-10-06" / "2026-10-06_18-45-00_Parking_Composite.mp4",
+        12,
+        "Parking",
+        "0x3f6212",
+    )
+
+    # 4. Legacy SavedClips sequence + event.json
+    saved_dir = cam_root / "SavedClips" / "2026-10-05_14-20-00"
+    generate_mp4(saved_dir / "2026-10-05_14-20-00-front.mp4", 8, "Front", "0x1e3a8a")
+    generate_mp4(saved_dir / "2026-10-05_14-20-00-back.mp4", 8, "Rear", "0x312e81")
+    generate_mp4(saved_dir / "2026-10-05_14-20-00-left_repeater.mp4", 8, "Left", "0x134e4a")
+    generate_mp4(saved_dir / "2026-10-05_14-20-00-right_repeater.mp4", 8, "Right", "0x701a75")
+    (saved_dir / "event.json").write_text(
+        json.dumps(
+            {
+                "timestamp": "2026-10-05T14:20:04",
+                "city": "San Francisco, CA",
+                "est_lat": 37.7749,
+                "est_lon": -122.4194,
+                "reason": "user_interaction_dashcam_icon_tapped",
+            },
+            indent=2,
+        )
+    )
+
+    # 5. Drive files (Music + optional Boombox)
+    music_dir = base / "fs" / "Music"
+    generate_wav(music_dir / "Drive Intro.wav", 2)
+    generate_wav(music_dir / "RoadTrip" / "Highway Groove.wav", 2)
+    if boombox:
+        bb_dir = base / "fs" / "Boombox"
+        generate_wav(bb_dir / "Chime1.wav", 1)
+        generate_wav(bb_dir / "LockChime.wav", 1)
+
+    # 6. Logs and diagnostics
+    (base / "archiveloop.log").write_text(
+        "Tue Dec  1 20:00:01 PST 2026: Starting archiveloop\n"
+        "Tue Dec  1 20:00:05 PST 2026: Found 2 BMW clip sets and 1 SavedClips event\n"
+        "Tue Dec  1 20:00:12 PST 2026: Composed 2026-10-07_08-27-18_Manual_Composite.mp4 (2.3x realtime)\n"
+        "Tue Dec  1 20:00:18 PST 2026: Archive cycle complete; reconnecting USB gadget\n"
+    )
+    (base / "teslausb-headless-setup.log").write_text(
+        "setup-teslausb: configured Radxa Zero 3W (RK3566)\n"
+        "configure-web.sh: nginx and fcgiwrap ready\n"
+        "Setup completed successfully\n"
+    )
+    (base / "diagnostics.txt").write_text(
+        "Board: Radxa Zero 3W\n"
+        "Kernel: 5.10.160-rockchip\n"
+        "Storage: /backingfiles XFS reflink=1 (42 GB free / 118 GB total)\n"
+        "USB Gadget: active (cam_disk.bin, music_disk.bin)\n"
+    )
+
+
+class MockState:
+    def __init__(self, base: Path, boombox: bool, ble: bool):
+        self.base = base
+        self.boombox = boombox
+        self.ble = ble
+        self.drives_active = True
+        self.start_time = time.time() - 4520
+
+
+def safe_resolve(root: Path, rel: str) -> Path | None:
+    if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+        return None
+    target = (root / rel).resolve()
+    root_res = root.resolve()
+    if target != root_res and root_res not in target.parents:
+        return None
+    return target
+
+
+class DevHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def __init__(self, *args, state: MockState, **kwargs):
+        self.state = state
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, format, *args):
+        sys.stderr.write(f"[dev_webui] {self.address_string()} - {format % args}\n")
+
+    def send_json(self, obj, status=200):
+        data = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_text(self, text: str, status=200, content_type="text/plain; charset=utf-8"):
+        data = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def serve_file_with_range(self, file_path: Path):
+        if not file_path.is_file():
+            self.send_error(404)
+            return
+        size = file_path.stat().st_size
+        ctype, _ = mimetypes.guess_type(str(file_path))
+        if not ctype:
+            ctype = "application/octet-stream"
+
+        range_hdr = self.headers.get("Range")
+        if range_hdr and range_hdr.startswith("bytes="):
+            spec = range_hdr[6:].split(",")[0].strip()
+            start_s, _, end_s = spec.partition("-")
+            try:
+                if start_s == "":
+                    suffix = int(end_s)
+                    start = max(0, size - suffix)
+                    end = size - 1
+                else:
+                    start = int(start_s)
+                    end = int(end_s) if end_s else size - 1
+                end = min(end, size - 1)
+                if start >= size or start < 0 or end < start:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                length = end - start + 1
+                self.send_response(206)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Content-Length", str(length))
+                self.end_headers()
+                with open(file_path, "rb") as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                return
+            except ValueError:
+                pass
+
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        with open(file_path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile)
+
+    def serve_directory_index(self, dir_path: Path, req_path: str):
+        items = sorted(dir_path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        rows = []
+        if req_path.strip("/") not in ("TeslaCam", "BMWComposed"):
+            rows.append('<tr><td><a href="../">Parent directory/</a></td><td>-</td></tr>')
+        for item in items:
+            suffix = "/" if item.is_dir() else ""
+            sz = "-" if item.is_dir() else f"{item.stat().st_size} B"
+            href = urllib.parse.quote(item.name) + suffix
+            rows.append(f'<tr><td><a href="{href}">{item.name}{suffix}</a></td><td>{sz}</td></tr>')
+        html = (
+            f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            f"<link rel='stylesheet' href='/fancyindex.css'>"
+            f"<title>Index of {req_path}</title></head><body>"
+            f"<h1>Index of {req_path}</h1><table id='list'><thead><tr><th>Name</th><th>Size</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table></body></html>"
+        )
+        self.send_text(html, content_type="text/html; charset=utf-8")
+
+    def query_args(self, raw_query: str):
+        if not raw_query:
+            return []
+        return [urllib.parse.unquote_plus(part) for part in raw_query.split("&")]
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+
+        if path == "/" or path == "/index.html":
+            self.serve_file_with_range(HTML_DIR / "index.html")
+            return
+
+        if path == "/cgi-bin/config.sh":
+            self.send_json(
+                {
+                    "has_cam": "yes",
+                    "has_music": "yes",
+                    "has_lightshow": "no",
+                    "has_boombox": "yes" if self.state.boombox else "no",
+                    "uses_ble": "yes" if self.state.ble else "no",
+                    "has_bmw_compose": "yes",
+                }
+            )
+            return
+
+        if path == "/cgi-bin/status.sh":
+            self.send_json(
+                {
+                    "device_model": "Radxa Zero 3W",
+                    "hostname": "dashcam-usb",
+                    "cpu_temp": "44200",
+                    "fan_speed": "N/A",
+                    "external_5v": "N/A",
+                    "throttled": "0x0",
+                    "rtc_batt_v": "N/A",
+                    "num_snapshots": "3",
+                    "snapshot_oldest": str(int(time.time()) - 86400),
+                    "snapshot_newest": str(int(time.time()) - 600),
+                    "total_space": str(128 * 1024 * 1024 * 1024),
+                    "free_space": str(82 * 1024 * 1024 * 1024),
+                    "uptime": f"{time.time() - self.state.start_time:.2f}",
+                    "drives_active": "yes" if self.state.drives_active else "no",
+                    "archiving_active": "no",
+                    "bmw_probe_active": "no",
+                    "wifi_ssid": "GarageWiFi",
+                    "wifi_freq": "5180000000",
+                    "wifi_strength": "58/70",
+                    "wifi_ip": "192.168.1.142",
+                    "ether_ip": "",
+                    "ether_speed": "",
+                }
+            )
+            return
+
+        if path == "/cgi-bin/bmwclips.sh":
+            cam_root = self.state.base / "TeslaCam"
+            composed_root = self.state.base / "bmw_composed"
+            buf = io.StringIO()
+            old_stdout = sys.stdout
+            sys.stdout = buf
+            try:
+                ns = argparse.Namespace(
+                    root=str(cam_root),
+                    composed_root=str(composed_root),
+                    cache="",
+                    compact=True,
+                )
+                bmwcam.cmd_weblist(ns)
+            finally:
+                sys.stdout = old_stdout
+            self.send_text(buf.getvalue(), content_type="application/json")
+            return
+
+        if path == "/cgi-bin/videolist.sh":
+            cam_root = self.state.base / "TeslaCam"
+            lines = []
+            for p in sorted(cam_root.rglob("*")):
+                if p.is_file():
+                    lines.append(str(p.relative_to(cam_root)))
+            comp_root = self.state.base / "bmw_composed" / "BMWComposed"
+            if comp_root.is_dir():
+                for p in sorted(comp_root.rglob("*.mp4")):
+                    lines.append("BMWComposed/" + str(p.relative_to(comp_root)))
+            self.send_text("\n".join(lines) + ("\n" if lines else ""))
+            return
+
+        if path == "/cgi-bin/toggledrives.sh":
+            self.state.drives_active = not self.state.drives_active
+            self.send_json({})
+            return
+
+        if path == "/cgi-bin/trigger_sync.sh":
+            self.send_text("<html><body><p>Sync triggered</p></body></html>", content_type="text/html")
+            return
+
+        if path == "/cgi-bin/diagnose.sh":
+            self.send_text("<html><body><p>Diagnostics refreshed</p></body></html>", content_type="text/html")
+            return
+
+        if path == "/cgi-bin/reboot.sh":
+            self.send_text("<html><body><p>Rebooting device</p></body></html>", content_type="text/html")
+            return
+
+        if path == "/cgi-bin/randomdata.sh":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(4 * 1024 * 1024))
+            self.end_headers()
+            block = b"0123456789abcdef" * 4096
+            try:
+                for _ in range(64):
+                    self.wfile.write(block)
+            except BrokenPipeError:
+                pass
+            return
+
+        if path == "/cgi-bin/ls.sh":
+            args = self.query_args(parsed.query)
+            if not args:
+                self.send_text("Invalid path", status=400)
+                return
+            root = safe_resolve(self.state.base, args[0])
+            if not root:
+                self.send_text("Invalid path", status=400)
+                return
+            rel = args[1] if len(args) > 1 and args[1] else "."
+            target = safe_resolve(root, "." if rel == "." else rel)
+            if not target or not target.is_dir():
+                self.send_text("Invalid path", status=400)
+                return
+            lines = []
+            for child in sorted(target.iterdir()):
+                r = str(child.relative_to(root))
+                if child.is_dir():
+                    lines.append(f"d:{r}")
+                    for sub in sorted(child.iterdir()):
+                        if sub.is_dir():
+                            lines.append(f"D:{sub.relative_to(root)}")
+                else:
+                    lines.append(f"f:{r}:{child.stat().st_size}")
+            usage = shutil.disk_usage(self.state.base)
+            lines.append(f"s:{usage.free}:{usage.total}")
+            self.send_text("\n".join(lines) + "\n")
+            return
+
+        if path == "/cgi-bin/mkdir.sh":
+            args = self.query_args(parsed.query)
+            root = safe_resolve(self.state.base, args[0]) if args else None
+            if not root or len(args) < 2:
+                self.send_text("FAILED", status=400)
+                return
+            target = safe_resolve(root, args[1])
+            if not target:
+                self.send_text("FAILED", status=400)
+                return
+            target.mkdir(parents=True, exist_ok=True)
+            self.send_text("OK\n")
+            return
+
+        if path == "/cgi-bin/mv.sh":
+            args = self.query_args(parsed.query)
+            root = safe_resolve(self.state.base, args[0]) if len(args) >= 3 else None
+            if not root:
+                self.send_text("FAILED", status=400)
+                return
+            dest = safe_resolve(root, args[-1])
+            if not dest:
+                self.send_text("FAILED", status=400)
+                return
+            for src_rel in args[1:-1]:
+                src = safe_resolve(root, src_rel)
+                if not src or not src.exists():
+                    self.send_text("FAILED\n")
+                    return
+                target = dest / src.name if dest.is_dir() else dest
+                shutil.move(str(src), str(target))
+            self.send_text("OK\n")
+            return
+
+        if path == "/cgi-bin/cp.sh":
+            args = self.query_args(parsed.query)
+            root = safe_resolve(self.state.base, args[0]) if len(args) == 3 else None
+            if not root:
+                self.send_text("FAILED", status=400)
+                return
+            src = safe_resolve(root, args[1])
+            dst = safe_resolve(root, args[2])
+            if not src or not dst or not src.is_file():
+                self.send_text("FAILED\n")
+                return
+            shutil.copy2(str(src), str(dst))
+            self.send_text("OK\n")
+            return
+
+        if path == "/cgi-bin/rm.sh":
+            args = self.query_args(parsed.query)
+            root = safe_resolve(self.state.base, args[0]) if len(args) >= 2 else None
+            if not root:
+                self.send_text("FAILED", status=400)
+                return
+            for rel in args[1:]:
+                target = safe_resolve(root, rel)
+                if not target or target == root:
+                    self.send_text("FAILED", status=400)
+                    return
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.exists():
+                    target.unlink()
+            self.send_text("OK\n")
+            return
+
+        if path == "/cgi-bin/download.sh":
+            args = self.query_args(parsed.query)
+            root = safe_resolve(self.state.base, args[0]) if len(args) == 2 else None
+            target = safe_resolve(root, args[1]) if root else None
+            if not target or not target.is_file():
+                self.send_text("Bad request", status=400)
+                return
+            self.serve_file_with_range(target)
+            return
+
+        if path == "/cgi-bin/downloadzip.sh":
+            args = self.query_args(parsed.query)
+            root = safe_resolve(self.state.base, args[0]) if len(args) >= 2 else None
+            if not root:
+                self.send_text("Bad request", status=400)
+                return
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                for rel in args[1:]:
+                    target = safe_resolve(root, rel)
+                    if not target or not target.exists():
+                        continue
+                    if target.is_file():
+                        zf.write(target, arcname=target.name)
+                    else:
+                        for sub in target.rglob("*"):
+                            if sub.is_file():
+                                zf.write(sub, arcname=str(sub.relative_to(target.parent)))
+            payload = buf.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        # Mock logs and dynamic media mounts
+        if path in ("/archiveloop.log", "/teslausb-headless-setup.log", "/diagnostics.txt"):
+            self.serve_file_with_range(self.state.base / path.lstrip("/"))
+            return
+
+        if path.startswith("/BMWComposed/"):
+            rel = urllib.parse.unquote(path[len("/BMWComposed/"):])
+            target = (self.state.base / "bmw_composed" / "BMWComposed" / rel).resolve()
+            if target.is_dir():
+                self.serve_directory_index(target, path)
+            else:
+                self.serve_file_with_range(target)
+            return
+
+        if path.startswith("/TeslaCam/"):
+            rel = urllib.parse.unquote(path[len("/TeslaCam/"):])
+            target = (self.state.base / "TeslaCam" / rel).resolve()
+            if target.is_dir():
+                self.serve_directory_index(target, path)
+            else:
+                self.serve_file_with_range(target)
+            return
+
+        if path.startswith("/fs/"):
+            rel = urllib.parse.unquote(path.lstrip("/"))
+            target = safe_resolve(self.state.base, rel)
+            if target:
+                self.serve_file_with_range(target)
+            else:
+                self.send_error(404)
+            return
+
+        static_rel = urllib.parse.unquote(path.lstrip("/"))
+        static_file = safe_resolve(HTML_DIR, static_rel)
+        if static_file and static_file.is_file():
+            self.serve_file_with_range(static_file)
+            return
+
+        self.send_error(404)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path != "/cgi-bin/upload.sh":
+            self.send_error(404)
+            return
+        args = self.query_args(parsed.query)
+        root = safe_resolve(self.state.base, args[0]) if len(args) == 2 else None
+        dest = safe_resolve(root, args[1]) if root else None
+        if not dest:
+            self.send_text("FAILED", status=400)
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "wb") as f:
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                f.write(chunk)
+                remaining -= len(chunk)
+        self.send_text("OK\n")
+
+
+class ReusableThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--dir", help="Persistent mock workspace directory (default: temp dir)")
+    ap.add_argument("--boombox", action="store_true", help="Enable Boombox drive + LockChime option")
+    ap.add_argument("--ble", action="store_true", help="Enable BLE key pairing action")
+    args = ap.parse_args()
+
+    cleanup_dir = None
+    if args.dir:
+        base = Path(args.dir)
+        base.mkdir(parents=True, exist_ok=True)
+    else:
+        cleanup_dir = tempfile.TemporaryDirectory(prefix="dashcam_webui_dev_")
+        base = Path(cleanup_dir.name)
+
+    seed_mock_workspace(base, boombox=args.boombox)
+    state = MockState(base, boombox=args.boombox, ble=args.ble)
+    handler = functools.partial(DevHandler, state=state)
+    server = ReusableThreadingServer((args.host, args.port), handler)
+    print(f"Dashcam USB dev server listening on http://{args.host}:{args.port}/ (workspace: {base})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        if cleanup_dir:
+            cleanup_dir.cleanup()
+
+
+if __name__ == "__main__":
+    main()

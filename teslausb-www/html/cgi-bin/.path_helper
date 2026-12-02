@@ -1,0 +1,85 @@
+# shellcheck shell=bash
+# Shared URL query decoding and path-containment helpers for CGI scripts.
+
+declare -a urlargs=()
+
+decode_query_args() {
+  local raw_args=()
+  IFS='&' read -r -a raw_args <<< "${QUERY_STRING:-}"
+  urlargs=()
+  local val
+  for val in "${raw_args[@]}"; do
+    val="${val//+/ }"
+    val="${val//\\/\\\\}"
+    printf -v val '%b' "${val//%/\\x}"
+    urlargs+=("$val")
+  done
+}
+
+has_dotdot_segment() {
+  local p="$1"
+  local seg
+  local IFS='/'
+  for seg in $p; do
+    if [[ "$seg" == ".." ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Validate and resolve an allowed drive root relative to DOCUMENT_ROOT.
+# Usage: resolve_allowed_root <relative_root> <mode: ro|rw>
+resolve_allowed_root() {
+  local rel="${1:-}"
+  local mode="${2:-rw}"
+  local docroot="${DOCUMENT_ROOT:-/var/www/html}"
+  docroot="${docroot%/}"
+
+  if [[ -z "$rel" || "$rel" == /* ]] || has_dotdot_segment "$rel"; then
+    return 1
+  fi
+
+  if [[ "$mode" == "ro" ]]; then
+    case "$rel" in
+      fs/Music|fs/Music/*|fs/LightShow|fs/LightShow/*|fs/Boombox|fs/Boombox/*|TeslaCam|TeslaCam/*|BMWComposed|BMWComposed/*)
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  else
+    case "$rel" in
+      fs/Music|fs/Music/*|fs/LightShow|fs/LightShow/*|fs/Boombox|fs/Boombox/*)
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  fi
+
+  printf '%s/%s\n' "$docroot" "$rel"
+}
+
+# Validate a child path inside a validated root directory (without resolving symlinks).
+resolve_child_path() {
+  local _base_dir="$1"
+  local rel="${2:-.}"
+  if [[ -z "$rel" ]]; then
+    rel="."
+  fi
+  if [[ "$rel" == /* ]] || has_dotdot_segment "$rel"; then
+    return 1
+  fi
+  printf '%s\n' "$rel"
+}
+
+send_bad_request() {
+  local body="${1:-FAILED}"
+  cat << EOF
+HTTP/1.0 400 Bad Request
+Content-type: text/plain
+
+$body
+EOF
+}

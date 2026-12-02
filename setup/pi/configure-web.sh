@@ -23,6 +23,7 @@ umount /var/www/html/fs/Music &> /dev/null || true
 umount /var/www/html/fs/LightShow &> /dev/null || true
 umount /var/www/html/fs/Boombox &> /dev/null || true
 find /var/www/html -mount \( -type f -o -type l \) -print0 | xargs -0 rm
+rm -rf /var/www/html/new
 cp -r "$SOURCE_DIR/teslausb-www/html" /var/www/
 ln -sf /teslausb/teslausb-headless-setup.log /var/www/html/
 ln -sf /mutable/archiveloop.log /var/www/html/
@@ -42,16 +43,8 @@ else
 fi
 
 # install the fuse layer needed to work around an incompatibility
-# between Chrome and Tesla's recordings
+# between Chrome and older dashcam recordings
 g++ -o /root/cttseraser -D_FILE_OFFSET_BITS=64 "$SOURCE_DIR/teslausb-www/cttseraser.cpp" -lstdc++ -lfuse
-
-# install new UI (compiled js/css files)
-curlwrapper -L -o /tmp/webui.tgz https://github.com/marcone/teslausb-webui/releases/latest/download/teslausb-ui.tgz
-tar -C /var/www/html -xf /tmp/webui.tgz
-if [ -d /var/www/html/new ] && ! [ -e /var/www/html/new/favicon.ico ]
-then
-  ln -s /var/www/html/favicon.ico /var/www/html/new/favicon.ico
-fi
 
 
 cat > /sbin/mount.ctts << EOF

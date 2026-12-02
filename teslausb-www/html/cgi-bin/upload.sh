@@ -1,43 +1,52 @@
 #!/bin/bash
 
-declare -a urlargs
-IFS='&' read -r -a urlargs <<<"$QUERY_STRING" 
+# shellcheck source=.path_helper
+source "$(dirname "$0")/.path_helper"
 
-declare -i len=${#urlargs[@]}
-for ((i=0; i<${len}; i++ ))
-do
-  val="${urlargs[i]//+/ }"
-  urlargs[i]="$(echo -e "${val//%/\\x}")"
-done
+decode_query_args
+root_dir="$(resolve_allowed_root "${urlargs[0]:-}" rw)" || {
+  send_bad_request "FAILED"
+  exit 0
+}
 
-cd "$DOCUMENT_ROOT/${urlargs[0]}"
+cd -- "$root_dir" || {
+  send_bad_request "FAILED"
+  exit 0
+}
 
-destpath="${urlargs[1]}"
-echo $destpath >> /tmp/upload.txt
-destdir=${destpath%/*}
+destpath="$(resolve_child_path "$root_dir" "${urlargs[1]:-}")" || {
+  send_bad_request "FAILED"
+  exit 0
+}
+if [[ -z "$destpath" || "$destpath" == "." ]]; then
+  send_bad_request "FAILED"
+  exit 0
+fi
+
+destdir="${destpath%/*}"
 if [ "$destdir" = "$destpath" ]
 then
   destdir=.
 fi
 
-if [ "$REQUEST_METHOD" = "POST" ]
+if [ "${REQUEST_METHOD:-}" = "POST" ]
 then
-  if [ "$CONTENT_LENGTH" -gt 0 ]
+  if [ "${CONTENT_LENGTH:-0}" -gt 0 ]
   then
-    if mkdir -p "$destdir" && cat > "$destpath"
+    if mkdir -p -- "$destdir" && cat > "$destpath"
     then
-			cat <<- EOF
-			HTTP/1.0 200 OK
-			Content-type: text/plain
+      cat << EOF
+HTTP/1.0 200 OK
+Content-type: text/plain
 
-			EOF
+EOF
       exit 0
     fi
   fi
 fi
 
 cat << EOF
-HTTP/1.0 413 OK
+HTTP/1.0 413 Payload Too Large
 Content-type: text/plain
 
 EOF

@@ -10,7 +10,7 @@ function exists(){
 }
 
 function configured(){
-  if sudo grep -q "^export $1=" /root/teslausb_setup_variables.conf
+  if sudo -n grep -q "^export $1=" /root/teslausb_setup_variables.conf 2>/dev/null
   then
     echo -n yes
   else
@@ -27,6 +27,7 @@ Content-type: application/json
    "has_music" : "$(exists /backingfiles/music_disk.bin)",
    "has_lightshow" : "$(exists /backingfiles/lightshow_disk.bin)",
    "has_boombox" : "$(exists /backingfiles/boombox_disk.bin)",
-   "uses_ble" : "$(configured TESLA_BLE_VIN)"
+   "uses_ble" : "$(configured TESLA_BLE_VIN)",
+   "has_bmw_compose" : "$(configured BMW_COMPOSE)"
 }
 EOF

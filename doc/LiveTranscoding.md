@@ -98,6 +98,7 @@ In `teslausb_setup_variables.conf`:
 | `BMW_LIVE_STALL_SECONDS` | `90` | A camera file that hasn't grown for this long counts as finished. Keep it well above the car's ~30 s directory updates. |
 | `BMW_LIVE_MAX_TEMP` | `80` | Pause live encoding above this CPU temperature (°C) |
 | `BMW_LIVE_WAIT` | `300` | How long the archive step waits for a recording still being composed live |
+| `BMW_LIVE_PROGRESS_SECONDS` | `60` | How often `bmw.log` gets a line with each recording's spooling and encoding progress |
 
 The composite settings (`BMW_COMPOSE_LAYOUT`, `BMW_COMPOSE_TILE`,
 `BMW_COMPOSE_BITRATE`, ...) apply to live composites too.
@@ -105,8 +106,13 @@ The composite settings (`BMW_COMPOSE_LAYOUT`, `BMW_COMPOSE_TILE`,
 ## Watching it
 
 ```bash
-grep bmwlive /mutable/archiveloop.log | tail
+grep bmwlive: /mutable/bmw.log | tail -n 50
 ```
+
+`/mutable/bmw.log` (the **BMW Log** tab in the web UI) has every bmwlive line:
+what it saw, its progress, the ffmpeg commands, and its results. When the
+archive step composes a recording itself, that log says why there was no
+live composite. `archiveloop.log` has only the main bmwlive lines.
 
 ```bash
 sudo /root/bin/bmwlive.py status

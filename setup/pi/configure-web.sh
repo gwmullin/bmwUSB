@@ -27,6 +27,7 @@ rm -rf /var/www/html/new
 cp -r "$SOURCE_DIR/teslausb-www/html" /var/www/
 ln -sf /teslausb/teslausb-headless-setup.log /var/www/html/
 ln -sf /mutable/archiveloop.log /var/www/html/
+ln -sf /mutable/bmw.log /var/www/html/
 ln -sf /tmp/diagnostics.txt /var/www/html/
 mkdir -p /var/www/html/TeslaCam
 cp -rf "$SOURCE_DIR/teslausb-www/teslausb.nginx" /etc/nginx/sites-available

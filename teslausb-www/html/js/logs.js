@@ -3,13 +3,14 @@ import { createLogTailer, fetchText } from './api.js';
 export class LogsController {
   constructor(root) {
     this.root = root;
-    this.activeTab = 'archive'; // 'archive' | 'setup' | 'diagnostics' | 'raw'
+    this.activeTab = 'archive'; // 'archive' | 'bmw' | 'setup' | 'diagnostics' | 'raw'
     this.viewActive = false;
     this.autoScroll = true;
     this.filterText = '';
 
     this.rawLogs = {
       archive: '',
+      bmw: '',
       setup: '',
       diagnostics: '',
     };
@@ -35,42 +36,42 @@ export class LogsController {
   }
 
   setupTailers() {
-    this.tailers = {
-      archive: createLogTailer({
+    // Text logs tailed while their tab is showing.
+    const sources = {
+      archive: {
         url: 'archiveloop.log',
-        shouldPoll: () => this.viewActive && this.activeTab === 'archive',
-        onReset: (text) => {
-          this.rawLogs.archive = text;
-          if (this.activeTab === 'archive') this.renderCurrentLog(true);
-        },
-        onAppend: (delta) => {
-          this.rawLogs.archive += delta;
-          if (this.activeTab === 'archive') this.appendLogDelta(delta);
-        },
-        onError: () => {
-          if (!this.rawLogs.archive && this.activeTab === 'archive') {
-            this.preEl.textContent = 'archiveloop.log is not available yet.';
-          }
-        },
-      }),
-      setup: createLogTailer({
+        missing: 'archiveloop.log is not available yet.',
+      },
+      bmw: {
+        url: 'bmw.log',
+        missing:
+          'bmw.log is not available yet. It is written by BMW composing, live composing and uploads.',
+      },
+      setup: {
         url: 'teslausb-headless-setup.log',
-        shouldPoll: () => this.viewActive && this.activeTab === 'setup',
+        missing: 'teslausb-headless-setup.log is not available yet.',
+      },
+    };
+    this.tailers = {};
+    for (const [tab, { url, missing }] of Object.entries(sources)) {
+      this.tailers[tab] = createLogTailer({
+        url,
+        shouldPoll: () => this.viewActive && this.activeTab === tab,
         onReset: (text) => {
-          this.rawLogs.setup = text;
-          if (this.activeTab === 'setup') this.renderCurrentLog(true);
+          this.rawLogs[tab] = text;
+          if (this.activeTab === tab) this.renderCurrentLog(true);
         },
         onAppend: (delta) => {
-          this.rawLogs.setup += delta;
-          if (this.activeTab === 'setup') this.appendLogDelta(delta);
+          this.rawLogs[tab] += delta;
+          if (this.activeTab === tab) this.appendLogDelta(delta);
         },
         onError: () => {
-          if (!this.rawLogs.setup && this.activeTab === 'setup') {
-            this.preEl.textContent = 'teslausb-headless-setup.log is not available yet.';
+          if (!this.rawLogs[tab] && this.activeTab === tab) {
+            this.preEl.textContent = missing;
           }
         },
-      }),
-    };
+      });
+    }
   }
 
   bindEvents() {
@@ -119,6 +120,7 @@ export class LogsController {
     this.downloadBtn.addEventListener('click', () => {
       const filenames = {
         archive: 'archiveloop.log',
+        bmw: 'bmw.log',
         setup: 'setup.log',
         diagnostics: 'diagnostics.txt',
       };
@@ -138,19 +140,20 @@ export class LogsController {
       this.rawOpenExternal.href = src;
     });
 
-    this.tailers.archive.start();
-    this.tailers.setup.start();
+    for (const tailer of Object.values(this.tailers)) tailer.start();
   }
 
   setHasCam(hasCam) {
-    const rawBtn = this.root.querySelector('.logs-seg-btn[data-log-tab="raw"]');
-    if (rawBtn) rawBtn.hidden = !hasCam;
+    for (const tab of ['raw', 'bmw']) {
+      const btn = this.root.querySelector(`.logs-seg-btn[data-log-tab="${tab}"]`);
+      if (btn) btn.hidden = !hasCam;
+    }
   }
 
   setActive(active) {
     this.viewActive = active;
     if (active) {
-      if (this.activeTab === 'archive' || this.activeTab === 'setup') {
+      if (this.tailers[this.activeTab]) {
         this.tailers[this.activeTab].refresh();
       } else if (this.activeTab === 'diagnostics' && !this.rawLogs.diagnostics) {
         this.loadExistingDiagnostics();

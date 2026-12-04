@@ -24,6 +24,13 @@ fi
 
 readonly composed_root=/backingfiles/bmw_composed
 
+# Detailed BMW log (/mutable/bmw.log); a no-op if the helper is missing.
+# shellcheck source=bmwlog.sh
+if ! source "${BMWLOG_SH:-/root/bin/bmwlog.sh}" 2> /dev/null
+then
+  function bmwlog { :; }
+fi
+
 # Print the oldest BMW composite (relative to $composed_root), preferring ones
 # that have already been uploaded. Composites are named <date>_<time>_..., so
 # sorting by file name sorts by age.
@@ -47,11 +54,16 @@ function delete_oldest_composite {
   then
     return 1
   fi
+  local size
+  size=$(stat --format=%s "$composed_root/$victim" 2> /dev/null || echo 0)
   if grep -qxF "$victim" "$composed_root/.uploaded" 2> /dev/null
   then
     log "low space, deleting uploaded BMW composite $victim"
+    bmwlog freespace "low space, deleting uploaded BMW composite $victim ($((size / 1000000)) MB)"
   else
     log "Warning: low space, deleting BMW composite $victim, which hasn't been uploaded"
+    bmwlog freespace "WARNING: low space, deleting BMW composite $victim ($((size / 1000000)) MB)," \
+      "which hasn't been uploaded"
   fi
   rm -f "$composed_root/$victim"
   find "$composed_root/BMWComposed" -mindepth 1 -type d -empty -delete 2> /dev/null || true
@@ -89,11 +101,14 @@ function manage_free_space {
         log "Warning: low space for new snapshots, but only one snapshot exists."
       fi
       log "Please use a larger storage medium or reduce CAM_SIZE"
+      bmwlog freespace "WARNING: low space and nothing left to delete ($((freespace / 1000000)) MB free)"
       exit 1
     fi
 
     oldest=$(find /backingfiles/snapshots -maxdepth 1 -name 'snap-*' | sort | head -1)
     log "low space, deleting $oldest"
+    bmwlog freespace "low space ($((freespace / 1000000)) MB free, want $((reserve / 1000000)) MB)," \
+      "deleting snapshot $oldest; clips only in it are gone from the device"
     /root/bin/release_snapshot.sh "$oldest"
     rm -rf "$oldest"
   done

@@ -326,6 +326,13 @@ The live composer's settings (`BMW_LIVE*`) are in
 | `BMW_FFMPEG`, `BMW_FFPROBE` | `ffmpeg`, `ffprobe` | Binaries to use. |
 | `BMW_FFMPEG_LOGLEVEL` | `error` | ffmpeg `-loglevel`. |
 
+### Logging
+
+| Variable | Default | Effect |
+|---|---|---|
+| `BMW_LOG_FILE` | `/mutable/bmw.log` | Where the detailed BMW and upload log goes (see [The BMW log](#the-bmw-log)). |
+| `BMW_LOG_MAX_BYTES` | `2000000` | Once the log is bigger than this, only its newest half is kept. |
+
 ### Probe (`bmw_probe.py`)
 
 | Variable | Default | Effect |
@@ -339,6 +346,26 @@ Probe sessions are never deleted automatically. They live on
 `/backingfiles`, which is shared with snapshots, so clean them up
 (`rm -rf /backingfiles/bmwprobe/sessions/<id>`) once you've copied them off.
 
+## The BMW log
+
+`/mutable/bmw.log` (the **BMW Log** tab under Logs in the web UI, and a
+section of the diagnostics output) has more detail than `archiveloop.log`
+about every step that touches BMW footage and uploads. Each line is
+`<date>: <source>: <message>`, where source is:
+
+| Source | What it logs |
+|---|---|
+| `archiveloop` | Archive run start and end with the main settings and total time, archive list counts, how long compose-list took, what was held back or pruned (`BMW_ARCHIVE_RAW=false`), upload start, end and failure, which composites were uploaded, and how many raw clips were marked archived. |
+| `snapshot` | BMW clips on the car's drive at each snapshot, and how many are new. |
+| `bmwcam` | compose-list's settings and candidates. For each clip set, whether a live composite was used, waited for or missing. When it's missing it gives the reason, e.g. `no live composite (bmwlive.py isn't running (no hardware encoder, or it stopped)); composing it at archive time`. It also logs each camera's input, the ffmpeg command and its result, the encode speed, and a summary of what is uploaded raw or held back and why. |
+| `bmwlive` | Recordings seen and cameras joining, progress spooling every `BMW_LIVE_PROGRESS_SECONDS`, the encoder's inputs and command, encode progress, results, and recordings it skips or leaves to the archive step. |
+| `upload` | For each upload (clips, BMW composites, trigger files): the number of files and their size, then the time taken, how many were uploaded, the average speed, and anything left on the device. For rsync-based modules it also shows rsync's transfer stats and each file sent (`>f+++++++++ <path>`). rsync errors appear here too. |
+| `freespace`, `cleanup` | Composites and snapshots deleted to make room (with a warning if a composite wasn't uploaded yet), and recordings deleted from the car's drive after archiving. |
+
+```bash
+grep -E 'no live composite|upload:.*(done|FAILED)' /mutable/bmw.log | tail
+```
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -348,4 +375,6 @@ Probe sessions are never deleted automatically. They live on
 | "holding it back" / "Holding back N BMW file(s)" | The file wasn't a finished MP4 in the snapshot. Normal while the car is recording; it's picked up on a later run. `bmwcam.py inspect -v <file>` shows whether `moov` is missing. |
 | "failed N time(s) before" | That set has hit `BMW_COMPOSE_MAX_FAILURES`. Fix the cause, then delete its entry from `/mutable/bmw_state.json` to retry. |
 | "ffmpeg timed out" | The encoder hung or is far slower than expected. Run `bmwcam.py doctor`; raise `BMW_COMPOSE_TIMEOUT` if encoding is just slow. |
-| Composites pile up in `/backingfiles/bmw_composed` | They are deleted only after a successful upload. Check the archive module's errors in `archiveloop.log`. |
+| Composites pile up in `/backingfiles/bmw_composed` | They are deleted only after a successful upload. Check the archive module's errors in `archiveloop.log`, and the `upload:` lines in `bmw.log`. |
+| Recordings are composed at archive time although bmwlive is enabled | The `no live composite (<reason>)` lines in `bmw.log` say why, and the `bmwlive:` lines before them show what bmwlive did with that recording. |
+| Uploads are slow | The `upload: ... done after Ns: ..., ~X MB/s` lines in `bmw.log` show the time and speed of each upload. |

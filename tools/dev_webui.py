@@ -147,6 +147,47 @@ def seed_mock_workspace(base: Path, boombox: bool):
         "Tue Dec  1 20:00:12 PST 2026: Composed 2026-10-07_08-27-18_Manual_Composite.mp4 (2.3x realtime)\n"
         "Tue Dec  1 20:00:18 PST 2026: Archive cycle complete; reconnecting USB gadget\n"
     )
+    t = "Tue Dec  1 {} PST 2026: "
+    (base / "bmw.log").write_text("".join(t.format(ts) + msg + "\n" for ts, msg in [
+        ("19:41:02", "bmwlive: started (interval 2.0s, hardware (rkmpp), stall 30s)"),
+        ("19:41:09", "bmwlive: 2026-12-01_19-41-08_Manual: new recording (Front+Rear+Left+Right, in progress)"),
+        ("19:42:09", "bmwlive: 2026-12-01_19-41-08_Manual: spooled in the last 60s: Front 60s/42.1MB (+42.1MB), "
+                     "Left 60s/41.8MB (+41.8MB), Rear 60s/40.9MB (+40.9MB), Right 60s/41.2MB (+41.2MB)"),
+        ("19:42:09", "bmwlive: 2026-12-01_19-41-08_Manual: encoding Front+Rear+Left+Right live (hardware (rkmpp))"),
+        ("19:43:11", "bmwlive: 2026-12-01_19-41-08_Manual: ffmpeg exited 0 after 62s"),
+        ("19:43:11", "bmwlive: 2026-12-01_19-41-08_Manual: composed 60.0s of video live -> "
+                     "BMWComposed/Manual/2026-12-01/2026-12-01_19-41-08_Manual_Composite.mp4 (38.4 MB, encode ran 62s)"),
+        ("20:00:01", "archiveloop: Archive is reachable."),
+        ("20:00:02", "archiveloop: ==== archive run starting (rsync, BMW_COMPOSE=true, BMW_ARCHIVE_RAW=false, BMW_LIVE=true)"),
+        ("20:00:03", "snapshot: snapshot /backingfiles/snapshots/snap-000042/mnt: 12 BMW clip(s) on the car's drive, "
+                     "8 new since the last snapshot"),
+        ("20:00:05", "bmwcam: compose-list: encoder hardware (rkmpp), raw clips held for composites "
+                     "(BMW_ARCHIVE_RAW=false), time budget 1800s, max failures 3, live wait 300s"),
+        ("20:00:05", "bmwcam: 8 BMW candidate file(s) in the archive list: Manual 8"),
+        ("20:00:05", "bmwcam: ClipSet(2026-12-01_19-41-08 Manual Front+Rear+Left+Right): using the existing composite "
+                     "(38.4 MB, written 2026-12-01 19:43:11)"),
+        ("20:00:05", "bmwcam: ClipSet(2026-10-07_08-27-18 Manual Front+Rear+Left+Right): no live composite "
+                     "(bmwlive.py didn't see it being recorded (board off, or recorded before bmwlive.py "
+                     "started)); composing it at archive time"),
+        ("20:00:17", "bmwcam: composed ClipSet(2026-10-07_08-27-18 Manual Front+Rear+Left+Right): "
+                     "30.0s of video in 12.9s (2.3x realtime), 19.6 MB"),
+        ("20:00:17", "bmwcam: compose-list finished in 12s: 8 raw file(s) covered by a composite, 0 held back, "
+                     "0 raw BMW file(s) left in the upload list, 2 composite(s) to upload (58.0 MB)"),
+        ("20:00:17", "archiveloop: compose-list took 12.4s: 8 raw file(s) mapped to composites, "
+                     "2 composite(s) to upload, 0 file(s) held back"),
+        ("20:00:18", "upload: rsync: uploading clips: 1 file(s), 31.2 MB from /backingfiles/snapshots/snap-000042/mnt"),
+        ("20:00:24", "upload: rsync: clips done after 6.1s: 1 of 1 file(s) uploaded, ~5.11 MB/s"),
+        ("20:00:24", "upload:   >f+++++++++ SavedClips/2026-12-01_19-50-12/front.mp4"),
+        ("20:00:24", "upload: rsync: uploading BMW composites: 2 file(s), 58.0 MB from /mutable/bmw_archive_stage"),
+        ("20:00:35", "upload: rsync: BMW composites done after 11.3s: 2 of 2 file(s) uploaded, ~5.13 MB/s"),
+        ("20:00:35", "upload:   rsync: sent 58.01M bytes  received 112 bytes  5.13M bytes/sec"),
+        ("20:00:35", "upload:   >f+++++++++ BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4"),
+        ("20:00:35", "upload:   >f+++++++++ BMWComposed/Manual/2026-12-01/2026-12-01_19-41-08_Manual_Composite.mp4"),
+        ("20:00:36", "archiveloop: upload finished after 17.6s"),
+        ("20:00:36", "archiveloop: marked 8 raw BMW file(s) archived (their composite is uploaded); "
+                     "0 wait for their composite's upload"),
+        ("20:00:37", "archiveloop: ==== archive run finished after 35.2s"),
+    ]))
     (base / "teslausb-headless-setup.log").write_text(
         "setup-teslausb: configured Radxa Zero 3W (RK3566)\n"
         "configure-web.sh: nginx and fcgiwrap ready\n"
@@ -544,7 +585,7 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # Mock logs and dynamic media mounts
-        if path in ("/archiveloop.log", "/teslausb-headless-setup.log", "/diagnostics.txt"):
+        if path in ("/archiveloop.log", "/bmw.log", "/teslausb-headless-setup.log", "/diagnostics.txt"):
             self.serve_file_with_range(self.state.base / path.lstrip("/"))
             return
 

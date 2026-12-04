@@ -67,11 +67,20 @@ PLAIN_LOG = False      # --plain: archiveloop adds its own timestamps
 
 
 def log(*parts):
+    """stdout (archiveloop adds it to archiveloop.log) and BMW_LOG_FILE."""
+    text = " ".join(str(p) for p in parts)
     if PLAIN_LOG:
-        print("bmwlive:", *parts, flush=True)
-        return
-    stamp = datetime.datetime.now().strftime("%a %b %d %H:%M:%S %Z %Y").replace("  ", " ")
-    print(f"{stamp}: bmwlive:", *parts, flush=True)
+        print("bmwlive:", text, flush=True)
+    else:
+        print(f"{bmwcam.log_stamp()}: bmwlive: {text}", flush=True)
+    bmwcam.append_log_file(f"{bmwcam.log_stamp()}: bmwlive: {text}")
+
+
+def detail(*parts):
+    """BMW_LOG_FILE only (stdout when it isn't set)."""
+    line = f"{bmwcam.log_stamp()}: bmwlive: " + " ".join(str(p) for p in parts)
+    if not bmwcam.append_log_file(line):
+        print(line, flush=True)
 
 
 def env_float(name, default):
@@ -163,6 +172,9 @@ class Recording:
         self.polls = 0
         self.failed_starts = 0
         self.camera_added = time.monotonic()
+        self.created = time.monotonic()
+        self.last_progress = time.monotonic()
+        self.spooled = {}       # camera -> bytes spooled since the last progress line
         for name in os.listdir(self.dir):
             if name.endswith(".mp4") and not name.endswith(".partial.mp4"):
                 c = bmwcam.parse_clip(name)
@@ -227,6 +239,8 @@ class Recording:
                 self.last_growth[cam] = now
                 self.camera_added = now
                 changed = True
+                if self.polls > 1:
+                    detail(f"{self.key}: camera {cam} joined ({os.path.basename(clip.path)})")
             self.src[cam] = clip.path
             if self.is_done(cam):
                 continue
@@ -237,10 +251,33 @@ class Recording:
                 continue
             if added:
                 self.last_growth[cam] = now
+                self.spooled[cam] = self.spooled.get(cam, 0) + added
             if finished:
                 self.mark_done(cam, "finished")
         self.check_stalled(stall_s, present=set(clipset.cameras))
+        self.report_progress()
         return changed
+
+    def report_progress(self, force=False):
+        """A progress line every BMW_LIVE_PROGRESS_SECONDS (default 60)."""
+        every = env_float("BMW_LIVE_PROGRESS_SECONDS", 60)
+        now = time.monotonic()
+        if not force and (every <= 0 or now - self.last_progress < every):
+            return
+        elapsed = now - self.last_progress
+        self.last_progress = now
+        parts = []
+        for cam in sorted(self.clips):
+            try:
+                r = bmwcam.inspect_mp4(self.spool(cam))
+                dur = r.get("duration_s") or 0
+                size = r["size"]
+            except OSError:
+                dur, size = 0, 0
+            state = " done" if self.is_done(cam) else ""
+            parts.append(f"{cam} {dur:.0f}s/{size / 1e6:.1f}MB (+{self.spooled.get(cam, 0) / 1e6:.1f}MB){state}")
+        self.spooled = {}
+        detail(f"{self.key}: spooled in the last {elapsed:.0f}s: {', '.join(parts) or 'nothing yet'}")
 
     def check_stalled(self, stall_s, present=()):
         now = time.monotonic()
@@ -288,6 +325,9 @@ class Encoder:
         if os.path.exists(self.out):
             os.unlink(self.out)
         cmd = bmwcam.build_command(live_cs, infos, self.out, accel, live=True)
+        for cam in cs.cameras:
+            detail(f"{rec.key}: {cam} input {bmwcam.describe_info(infos[cam])}, starts +{cs.offset(cam):.0f}s")
+        detail(f"{rec.key}: ffmpeg command: {bmwcam.shlex.join(cmd)}")
         self.cameras = cs.cameras
         self.logf = open(os.path.join(rec.dir, "ffmpeg.log"), "w")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.logf, stderr=self.logf)
@@ -399,6 +439,8 @@ class Live:
         self.failed = self.read_failed()
         self.stopping = False
         self.handled = 0
+        self.skipped = set()        # keys whose skip reason was logged
+        self.last_encode_report = time.monotonic()
         try:
             self.accel = bmwcam.choose_accel(args.accel)
         except RuntimeError as e:
@@ -451,10 +493,18 @@ class Live:
                 rec = self.recs.get(key)
                 if rec is None:
                     if key in self.failed or os.path.exists(self.composite_path(s)):
+                        if key not in self.skipped:
+                            self.skipped.add(key)
+                            detail(f"{key}: skipped, " + ("its live compose failed earlier (the archive step composes it)"
+                                                          if key in self.failed else "already composed"))
                         continue
                     unfinished = any(not ends_with_mfra(s.clips[c].path) for c in s.cameras)
                     if not (unfinished or not self.first_poll):
-                        continue    # finished before we started: compose-list's job
+                        # finished before we started: compose-list's job
+                        if key not in self.skipped:
+                            self.skipped.add(key)
+                            detail(f"{key}: finished before bmwlive.py started; left to the archive step")
+                        continue
                     rec = Recording(self.root, key)
                     self.recs[key] = rec
                     self.handled += 1
@@ -477,6 +527,16 @@ class Live:
         if enc is not None:
             rc = enc.poll()
             if rc is None:
+                every = env_float("BMW_LIVE_PROGRESS_SECONDS", 60)
+                if every > 0 and time.monotonic() - self.last_encode_report >= every:
+                    self.last_encode_report = time.monotonic()
+                    try:
+                        size = os.path.getsize(enc.out)
+                    except OSError:
+                        size = 0
+                    detail(f"{enc.rec.key}: encoding for {time.monotonic() - enc.started:.0f}s, "
+                           f"composite so far {size / 1e6:.1f} MB"
+                           + (", paused (board too hot)" if enc.hot else ""))
                 return
             self.encoder = None
             enc.cleanup()
@@ -484,6 +544,8 @@ class Live:
         for key in sorted(self.recs):
             rec = self.recs[key]
             if rec.ready_to_encode():
+                rec.report_progress(force=True)
+                self.last_encode_report = time.monotonic()
                 try:
                     self.encoder = Encoder(rec, self.accel)
                 except (OSError, RuntimeError, ValueError) as e:
@@ -492,6 +554,7 @@ class Live:
 
     def finish(self, enc, rc):
         rec = enc.rec
+        detail(f"{rec.key}: ffmpeg exited {rc} after {time.monotonic() - enc.started:.0f}s")
         if not rec.all_done():
             # ffmpeg stopped before the recording ended: a camera's data is bad
             # or ffmpeg crashed. Retry once from the spools, then give up.
@@ -520,6 +583,8 @@ class Live:
         took = time.monotonic() - enc.started
         log(f"{rec.key}: composed {got:.1f}s of video live -> {os.path.relpath(final, self.composed_root)} "
             f"({os.path.getsize(final) / 1e6:.1f} MB, encode ran {took:.0f}s)")
+        detail(f"{rec.key}: recording tracked for {time.monotonic() - rec.created:.0f}s, "
+               f"expected {expected:.1f}s of video; the archive step will upload the composite as is")
         rec.close(remove=True)
         self.recs.pop(rec.key, None)
 
@@ -530,6 +595,10 @@ class Live:
         signal.signal(signal.SIGTERM, lambda *_: setattr(self, "stopping", True))
         signal.signal(signal.SIGINT, lambda *_: setattr(self, "stopping", True))
         log(f"started (interval {self.args.interval}s, {self.accel}, stall {self.stall_s:.0f}s)")
+        detail(f"spool {self.root}, composites to {self.composed_root}, max temp "
+               f"{env_float('BMW_LIVE_MAX_TEMP', 80):.0f}C, progress every "
+               f"{env_float('BMW_LIVE_PROGRESS_SECONDS', 60):.0f}s, {len(self.failed)} recording(s) "
+               "previously failed and left to the archive step")
         started = time.monotonic()
         try:
             while not self.stopping:
@@ -554,6 +623,7 @@ class Live:
             for rec in self.recs.values():
                 rec.close(remove=False)
             self.source.cleanup()
+            log(f"stopped ({len(self.recs)} recording(s) left in the spool for next time)")
         return 0
 
 

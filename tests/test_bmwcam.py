@@ -315,6 +315,11 @@ def read_lines(path):
         return f.read().splitlines()
 
 
+def read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg")
 class ComposeListTest(unittest.TestCase):
     DAY = "BMWClips/Manual/2026-10-07"
@@ -548,6 +553,109 @@ class ComposeListTest(unittest.TestCase):
         self.run_list([front], "--composites-only", "--no-compose")
         self.assertEqual(read_lines(self.defer), [])
         self.assertEqual(read_lines(self.map), [])
+
+    def test_log_explains_archive_time_compose(self):
+        log = os.path.join(self.tmp.name, "bmw.log")
+        os.environ["BMW_LOG_FILE"] = log
+        live_root = os.path.join(self.tmp.name, "live")
+        os.makedirs(live_root)
+        with open(os.path.join(live_root, ".failed"), "w") as f:
+            f.write("2026-10-07_08-27-18_Manual\n")
+        self.run_list([self.add("Front"), self.add("Rear")], "--composites-only", "--live-root", live_root)
+        text = read_text(log)
+        self.assertIn("no live composite (the live compose failed; see the bmwlive lines above); "
+                      "composing it at archive time", text)
+        self.assertIn("ffmpeg command: ", text)            # detail lines only go to bmw.log
+        self.assertIn("compose-list finished in ", text)
+        self.assertIn("  to upload: " + self.COMPOSITE, text)
+
+    def test_live_state_reasons(self):
+        cs = bmwcam.ClipSet("Manual")
+        cs.clips["Front"] = bmwcam.parse_clip(os.path.join(self.root, self.DAY,
+                                                           "2026-10-07_08-27-18_Manual_Camera_Front.mp4"))
+        os.environ["BMW_LIVE"] = "false"
+        self.assertIn("BMW_LIVE=false", bmwcam.live_state(self.tmp.name, cs))
+        del os.environ["BMW_LIVE"]
+        self.assertIn("hasn't run", bmwcam.live_state(os.path.join(self.tmp.name, "nope"), cs))
+        os.makedirs(os.path.join(self.tmp.name, "2026-10-07_08-27-18_Manual"))
+        self.assertIn(bmwcam.live_state(self.tmp.name, cs),
+                      ("bmwlive.py has started it but not finished", "bmwlive.py stopped while composing it"))
+
+
+class LogTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = os.path.join(self.tmp.name, "bmw.log")
+        self.saved = {k: os.environ.pop(k) for k in ("BMW_LOG_FILE", "BMW_LOG_MAX_BYTES") if k in os.environ}
+
+    def tearDown(self):
+        for k in ("BMW_LOG_FILE", "BMW_LOG_MAX_BYTES"):
+            os.environ.pop(k, None)
+        os.environ.update(self.saved)
+        self.tmp.cleanup()
+
+    def capture(self, fn, *parts):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            fn(*parts)
+        return err.getvalue()
+
+    def test_log_and_detail(self):
+        os.environ["BMW_LOG_FILE"] = self.log
+        self.assertIn("bmwcam: hello 1", self.capture(bmwcam.log, "hello", 1))
+        self.assertEqual(self.capture(bmwcam.detail, "only in the file"), "")
+        lines = read_lines(self.log)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].endswith(": bmwcam: hello 1"))
+        self.assertTrue(lines[1].endswith(": bmwcam: only in the file"))
+
+    def test_detail_without_log_file_goes_to_stderr(self):
+        self.assertIn("bmwcam: shown anyway", self.capture(bmwcam.detail, "shown anyway"))
+        os.environ["BMW_LOG_FILE"] = os.path.join(self.tmp.name, "missing-dir", "bmw.log")
+        self.assertIn("bmwcam: unwritable", self.capture(bmwcam.detail, "unwritable"))
+
+    def test_rotate_keeps_newest_whole_lines(self):
+        os.environ["BMW_LOG_FILE"] = self.log
+        os.environ["BMW_LOG_MAX_BYTES"] = "1000"
+        for i in range(100):
+            bmwcam.append_log_file(f"line {i:03d} " + "x" * 20)
+        self.assertLessEqual(os.path.getsize(self.log), 1000)
+        lines = read_lines(self.log)
+        self.assertEqual(lines[-1], "line 099 " + "x" * 20)
+        self.assertTrue(all(l.startswith("line ") and len(l) == 29 for l in lines), lines[:2])
+
+    def test_bmwlog_sh_upload_timing(self):
+        root = os.path.join(self.tmp.name, "root")
+        os.makedirs(os.path.join(root, "BMWComposed"))
+        for n in ("a.mp4", "b.mp4"):
+            with open(os.path.join(root, "BMWComposed", n), "wb") as f:
+                f.write(b"x" * 5000)
+        lst = os.path.join(self.tmp.name, "bmw_composed_files")
+        with open(lst, "w") as f:
+            f.write("BMWComposed/a.mp4\nBMWComposed/b.mp4\n")
+        out = os.path.join(self.tmp.name, "rsync.out")
+        with open(out, "w") as f:
+            f.write("Number of regular files transferred: 1\nrsync error: timeout (code 30)\nnoise\n")
+        # a.mp4 uploads (the archive modules delete what they upload), b.mp4 doesn't
+        script = 'source "$1"; upload_begin "$2" "$3"; rm "$2/BMWComposed/a.mp4"; upload_end 30 "$4"'
+        sh = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "run", "bmwlog.sh")
+        subprocess.run(["bash", "-eu", "-c", script, "x", sh, root, lst, out],
+                       env=dict(os.environ, BMW_LOG_FILE=self.log, ARCHIVE_SYSTEM="rsync"), check=True)
+        text = read_text(self.log)
+        self.assertIn("rsync: uploading BMW composites: 2 file(s), 10.0 KB from " + root, text)
+        self.assertRegex(text, r"rsync: BMW composites FAILED \(exit code 30\) after [0-9.]+s: "
+                               r"1 of 2 file\(s\) uploaded, ~\S+ MB/s \(1 still on the device\)")
+        self.assertIn("upload:   rsync: rsync error: timeout (code 30)", text)
+        self.assertNotIn("noise", text)
+        self.assertIn("upload:   not uploaded: BMWComposed/b.mp4", text)
+        self.assertNotIn("not uploaded: BMWComposed/a.mp4", text)
+        # bmwlog_rotate keeps the newest half, starting at a whole line
+        subprocess.run(["bash", "-eu", "-c", 'source "$1"; BMW_LOG_MAX_BYTES=300; bmwlog_rotate', "x", sh],
+                       env=dict(os.environ, BMW_LOG_FILE=self.log), check=True)
+        self.assertLessEqual(os.path.getsize(self.log), 150)
+        self.assertTrue(read_text(self.log).endswith("not uploaded: BMWComposed/b.mp4\n"))
 
 
 if __name__ == "__main__":

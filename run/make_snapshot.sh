@@ -22,6 +22,13 @@ then
   fi
 fi
 
+# Detailed BMW log (/mutable/bmw.log); a no-op if the helper is missing.
+# shellcheck source=bmwlog.sh
+if ! source "${BMWLOG_SH:-/root/bin/bmwlog.sh}" 2> /dev/null
+then
+  function bmwlog { :; }
+fi
+
 function linksnapshotfiletorecents {
   local file=$1
   local curmnt=$2
@@ -105,11 +112,17 @@ function make_links_for_snapshot {
   # are linked into BMWClips/<type>/<date>/ wherever the car put them.
   local bmw=/mutable/TeslaCam/BMWClips
   local name
+  local -i bmw_total=0 bmw_new=0
   while IFS= read -r -d '' f
   do
     name=${f##*/}
     if [[ "$name" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{2}-[0-9]{2}-[0-9]{2}_(.+)_[Cc][Aa][Mm][Ee][Rr][Aa]_ ]]
     then
+      bmw_total=$((bmw_total + 1))
+      if [ ! -L "$bmw/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}/$name" ]
+      then
+        bmw_new=$((bmw_new + 1))
+      fi
       mkdir -p "$bmw/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"
       ln -sf "${f/"$curmnt"/$finalmnt}" "$bmw/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"
     fi
@@ -117,6 +130,7 @@ function make_links_for_snapshot {
              -iregex '.*/[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[^/]+_Camera_(Front|Rear|Left|Right)\.mp4' \
              -print0)
   log "made all links for $curmnt"
+  bmwlog snapshot "snapshot $finalmnt: $bmw_total BMW clip(s) on the car's drive, $bmw_new new since the last snapshot"
   $restore_nullglob
 }
 

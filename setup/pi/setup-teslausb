@@ -217,6 +217,7 @@ function get_common_scripts () {
   setup_progress "Downloading common runtime scripts."
   copy_script run/remountfs_rw /root/bin
   copy_script run/make_snapshot.sh /root/bin
+  copy_script run/bmwlog.sh /root/bin
   copy_script run/release_snapshot.sh /root/bin
   copy_script run/manage_free_space.sh /root/bin
   copy_script run/force_sync.sh /root/bin
@@ -824,6 +825,14 @@ function diagnose {
       cat /mutable/archiveloop.log
     else
       echo "no archiveloop log found"
+    fi
+
+    echo -e "====== BMW log ======"
+    if [ -e /mutable/bmw.log ]
+    then
+      tail -n 2000 /mutable/bmw.log
+    else
+      echo "no BMW log found"
     fi
 
     echo -e "====== system log ======"

@@ -71,9 +71,90 @@ def env(name, default=None):
     return default if value in (None, "") else value
 
 
+# Logging. log() lines go to stderr (archiveloop appends them to
+# archiveloop.log) and to BMW_LOG_FILE (/mutable/bmw.log on the device, the
+# "BMW Log" in the web UI). detail() lines only go to BMW_LOG_FILE, or to
+# stderr when it isn't set (on the command line), so archiveloop.log stays
+# readable.
+
+def log_stamp():
+    """Like date(1)'s default output, as archiveloop's log lines use."""
+    return time.strftime("%a %b %e %H:%M:%S %Z %Y")
+
+
+def rotate_log(path, max_bytes=None):
+    """Keep the newest half of path once it's bigger than BMW_LOG_MAX_BYTES."""
+    if max_bytes is None:
+        try:
+            max_bytes = int(env("BMW_LOG_MAX_BYTES", "2000000"))
+        except ValueError:
+            max_bytes = 2000000
+    try:
+        if os.path.getsize(path) <= max_bytes:
+            return
+        with open(path, "rb") as f:
+            f.seek(-(max_bytes // 2), os.SEEK_END)
+            tail = f.read()
+        tail = tail[tail.find(b"\n") + 1:]       # drop the partial first line
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "wb") as f:
+            f.write(tail)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def append_log_file(line):
+    """Append one line to BMW_LOG_FILE, if set. Never raises."""
+    path = env("BMW_LOG_FILE")
+    if not path:
+        return False
+    try:
+        with open(path, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        return False
+    rotate_log(path)
+    return True
+
+
+def _join(parts):
+    return " ".join(str(p) for p in parts)
+
+
 def log(*parts):
-    stamp = datetime.datetime.now().strftime("%a %b %d %H:%M:%S %Z %Y").replace("  ", " ")
-    print(f"{stamp}: bmwcam:", *parts, file=sys.stderr, flush=True)
+    line = f"{log_stamp()}: bmwcam: {_join(parts)}"
+    print(line, file=sys.stderr, flush=True)
+    append_log_file(line)
+
+
+def detail(*parts):
+    line = f"{log_stamp()}: bmwcam: {_join(parts)}"
+    if not append_log_file(line):
+        print(line, file=sys.stderr, flush=True)
+
+
+def mb(nbytes):
+    return f"{(nbytes or 0) / 1e6:.1f} MB"
+
+
+def file_mb(path):
+    try:
+        return mb(os.path.getsize(path))
+    except OSError:
+        return "missing"
+
+
+def describe_info(info):
+    """One-line summary of an ffprobe() result for the log."""
+    if not info.get("width"):
+        return "unreadable"
+    fps = info.get("fps")
+    dur = info.get("duration")
+    return (f"{info['width']}x{info['height']} {info.get('codec') or '?'}"
+            + (f" {fps:g}fps" if fps else "")
+            + (f" {dur:.1f}s" if dur else "")
+            + (" +audio" if info.get("has_audio") else ""))
 
 
 # ---------------------------------------------------------------------------
@@ -684,6 +765,9 @@ def compose_set(clipset, out_path, accel=None, dry_run=False):
     """Compose one ClipSet into out_path.  Returns a stats dict."""
     accel = choose_accel(accel)
     infos = {c: ffprobe(clipset.clips[c].path) for c in clipset.cameras}
+    for c in clipset.cameras:
+        detail(f"  {clipset.stamp} {c}: {describe_info(infos[c])}, starts +{clipset.offset(c):.0f}s, "
+               f"{file_mb(clipset.clips[c].path)} ({clipset.clips[c].rel or clipset.clips[c].path})")
     bad = [c for c, i in infos.items() if not i["width"]]
     if bad:
         raise RuntimeError(f"unreadable input(s) for {clipset}: {', '.join(bad)} "
@@ -698,17 +782,21 @@ def compose_set(clipset, out_path, accel=None, dry_run=False):
         return stats
     timeout = compose_timeout(clipset, infos)
     log(f"composing {clipset} -> {out_path} ({accel}, timeout {timeout:.0f}s)")
+    detail(f"  ffmpeg command: {shlex.join(cmd)}")
     t0 = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
         # subprocess.run has already killed ffmpeg
         _unlink(tmp)
+        err = (e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or ""))
+        detail(f"  ffmpeg output before the timeout: {err.strip()[-1000:] or '(none)'}")
         raise RuntimeError(f"ffmpeg timed out after {timeout:.0f}s for {clipset} "
                            "(hung hardware encoder?)")
     elapsed = time.monotonic() - t0
     if proc.returncode != 0:
         _unlink(tmp)
+        detail(f"  ffmpeg exited {proc.returncode} after {elapsed:.1f}s")
         raise RuntimeError(f"ffmpeg failed ({proc.returncode}) for {clipset}: {proc.stderr.strip()[-2000:]}")
     os.replace(tmp, out_path)
     out_info = ffprobe(out_path)
@@ -718,6 +806,9 @@ def compose_set(clipset, out_path, accel=None, dry_run=False):
                  out_size=os.path.getsize(out_path), output=out_info)
     log(f"composed {clipset}: {duration:.1f}s of video in {elapsed:.1f}s "
         f"({stats['speed']}x realtime), {stats['out_size'] / 1e6:.1f} MB")
+    detail(f"  output {describe_info(out_info)} -> {out_path}")
+    if proc.stderr.strip():
+        detail(f"  ffmpeg warnings: {proc.stderr.strip()[-1000:]}")
     return stats
 
 
@@ -908,6 +999,12 @@ def cmd_compose_list(args):
             accel = None
     composing = accel is not None
     composites_only = args.composites_only
+    detail(f"compose-list: encoder {accel or 'none'}"
+           + (" (composing disabled: BMW_COMPOSE=false or ARCHIVE_SYSTEM=none)" if args.no_compose else "")
+           + f", raw clips {'held for composites (BMW_ARCHIVE_RAW=false)' if composites_only else 'uploaded too'}"
+           + f", time budget {f'{budget:.0f}s' if budget else 'none'}"
+           + f", max failures {_env_number('BMW_COMPOSE_MAX_FAILURES', 3, int)}"
+           + f", live wait {_env_number('BMW_LIVE_WAIT', 300):.0f}s")
     if composites_only and not composing:
         log("BMW_ARCHIVE_RAW=false, but no composites can be built now; raw clips of sets "
             "without a composite are uploaded instead")
@@ -920,6 +1017,11 @@ def cmd_compose_list(args):
             if c:
                 c.path = os.path.join(args.root, rel)
                 candidates[rel] = c
+    by_type = {}
+    for c in candidates.values():
+        by_type[c.event_type] = by_type.get(c.event_type, 0) + 1
+    detail(f"{len(candidates)} BMW candidate file(s) in the archive list"
+           + (": " + ", ".join(f"{t} {n}" for t, n in sorted(by_type.items())) if by_type else ""))
 
     # 1. Hold back clips the car may still be writing. A file that stays
     #    unfinished at the same size across runs was cut off (power loss)
@@ -974,6 +1076,14 @@ def cmd_compose_list(args):
             if clip_complete(c.path):
                 pool.append(c)
     sets = group_clips(pool, _env_number("BMW_GROUP_TOLERANCE", 2))
+    for s in sets:
+        new = [c for c in s.clips.values() if c.rel in candidates]
+        if not new:
+            continue
+        extra = len(s.clips) - len(new)
+        detail(f"{s}: {len(new)} new file(s)"
+               + (f", {extra} from earlier runs" if extra else "")
+               + (", waiting for an unfinished camera" if any(c.rel in waiting for c in new) else ""))
 
     defer = set(waiting)
     to_compose = []
@@ -995,7 +1105,9 @@ def cmd_compose_list(args):
                 to_compose.append(s)
                 continue
             if composing:
-                defer.update(r for r in members if r in candidates)
+                held = sorted(r for r in members if r in candidates)
+                defer.update(held)
+                detail(f"{s}: holding back {len(held)} file(s) with it until the unfinished camera is done")
             continue
         if any(r in usable for r in members):
             to_compose.append(s)
@@ -1035,28 +1147,44 @@ def cmd_compose_list(args):
             # bmwlive.py is composing this one (usually only its last
             # seconds are left): wait for it rather than encode it twice
             log(f"{s} is being composed live, waiting up to {live_wait:.0f}s")
-            deadline = time.monotonic() + live_wait
+            wait_start = time.monotonic()
+            deadline = wait_start + live_wait
             while busy and not os.path.exists(out) and time.monotonic() < deadline:
                 if budget and time.monotonic() - t_start > budget:
                     break
                 time.sleep(5)
                 busy = live_busy(args.live_root, s)
+            waited = time.monotonic() - wait_start
+            if os.path.exists(out):
+                log(f"{s}: live composite arrived after waiting {waited:.0f}s")
+            else:
+                log(f"{s}: bmwlive.py {'is still busy' if busy else 'stopped without a composite'} "
+                    f"after waiting {waited:.0f}s")
         nfail = failures.get(rel_out, 0)
         try:
             if os.path.exists(out) and clip_complete(out):
                 log(f"{rel_out} already composed")
+                detail(f"{s}: using the existing composite ({file_mb(out)}, written "
+                       f"{datetime.datetime.fromtimestamp(os.path.getmtime(out)):%Y-%m-%d %H:%M:%S})")
             elif busy:
                 log(f"{s} is still being composed live; it goes with the next archive run")
                 hold(s, "is still being composed live")
                 continue
             elif not composing:
+                detail(f"{s}: no composite and composing isn't possible this run; "
+                       + ("raw clips are uploaded" if not composites_only else "raw clips go up instead"))
                 continue
             elif max_fail > 0 and nfail >= max_fail:
                 log(f"skipping {s}: failed {nfail} time(s) before"
                     + ("; uploading its raw clips instead" if composites_only else ""))
                 continue
             else:
+                log(f"{s}: no live composite ({live_state(args.live_root, s)}); "
+                    f"composing it at archive time"
+                    + (f" (attempt {nfail + 1}" + (f" of {max_fail})" if max_fail > 0 else ")") if nfail else ""))
                 compose_set(s, out, accel)
+                if budget:
+                    detail(f"compose time budget: {max(0, budget - (time.monotonic() - t_start)):.0f}s left")
             mapping += [(rel_out, c.rel) for c in s.clips.values() if c.rel in usable]
             failures.pop(rel_out, None)
         except Exception as e:  # one bad set must not stop the others
@@ -1096,7 +1224,66 @@ def cmd_compose_list(args):
     except OSError as e:
         log(f"couldn't save state to {args.state}: {e}")
     log(f"{len(pending)} composite(s) ready to upload, {len(finished) - len(pending)} already uploaded")
+    pending_bytes = 0
+    for rel in pending:
+        try:
+            pending_bytes += os.path.getsize(os.path.join(args.out_root, rel))
+        except OSError:
+            pass
+        detail(f"  to upload: {rel} ({file_mb(os.path.join(args.out_root, rel))})")
+    covered = {src for _, src in mapping}
+    raw_up = sorted(r for r in candidates if r not in covered and r not in defer)
+    detail(f"compose-list finished in {time.monotonic() - t_start:.0f}s: "
+           f"{len(covered)} raw file(s) covered by a composite, {len(defer)} held back, "
+           f"{len(raw_up)} raw BMW file(s) left in the upload list"
+           + (" (BMW_ARCHIVE_RAW=true)" if not composites_only else "")
+           + f", {len(pending)} composite(s) to upload ({mb(pending_bytes)})")
+    if composites_only:
+        for r in raw_up:
+            reason = ("cut off and unreadable" if r in abandoned
+                      else "its set couldn't be composed")
+            detail(f"  raw upload: {r} ({reason})")
+    for r in sorted(defer):
+        detail(f"  held back: {r}")
     return 0
+
+
+def bmwlive_running():
+    """True if a 'bmwlive.py run' process exists (without touching its lock,
+    which would make a starting bmwlive.py think another one is running)."""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        if any(a.endswith(b"bmwlive.py") for a in argv) and b"run" in argv:
+            return True
+    return False
+
+
+def live_state(live_root, clipset):
+    """Why there's no live composite for clipset, for the log."""
+    if env("BMW_LIVE", "true") != "true":
+        return "live composing is off (BMW_LIVE=false)"
+    if not live_root or not os.path.isdir(live_root):
+        return "bmwlive.py hasn't run on this board"
+    key = f"{clipset.stamp}_{clipset.event_type}"
+    try:
+        with open(os.path.join(live_root, ".failed")) as f:
+            if key in {line.strip() for line in f}:
+                return "the live compose failed; see the bmwlive lines above"
+    except OSError:
+        pass
+    running = bmwlive_running()
+    if os.path.isdir(os.path.join(live_root, key)):
+        return ("bmwlive.py has started it but not finished" if running
+                else "bmwlive.py stopped while composing it")
+    if not running:
+        return "bmwlive.py isn't running (no hardware encoder, or it stopped)"
+    return "bmwlive.py didn't see it being recorded (board off, or recorded before bmwlive.py started)"
 
 
 def live_busy(live_root, clipset):

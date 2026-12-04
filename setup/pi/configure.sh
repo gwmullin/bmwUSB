@@ -373,6 +373,7 @@ function install_archive_scripts () {
   copy_script run/bmwcam.py "$install_path"
   copy_script run/bmw_probe.py "$install_path"
   copy_script run/bmwlive.py "$install_path"
+  copy_script run/bmwlog.sh "$install_path"
   log_progress "Installing archive module scripts"
   copy_script "$archive_module"/verify-and-configure-archive.sh /tmp
   copy_script "$archive_module"/archive-clips.sh "$install_path"

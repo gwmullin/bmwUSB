@@ -50,6 +50,25 @@ export MUSIC_MOUNT=/mnt/music
 # read the setup variables and define other environment variables and functions
 source /root/bin/envsetup.sh
 
+# Detailed BMW and upload log, /mutable/bmw.log (BMW_LOG_FILE, exported for
+# bmwcam.py, bmwlive.py and the archive modules); "BMW Log" in the web UI.
+# shellcheck source=bmwlog.sh
+if ! source /root/bin/bmwlog.sh
+then
+  function bmwlog { :; }
+  function bmwlog_lines { :; }
+  function bmwlog_rotate { :; }
+  function human_bytes { echo "$1 B"; }
+  function now_seconds { date +%s; }
+  function seconds_since { echo "$(( $(date +%s) - ${1%.*} ))"; }
+fi
+
+# log to archiveloop.log and the BMW log
+function logboth () {
+  log "$@"
+  bmwlog archiveloop "$@"
+}
+
 # led triggers may have been built as modules, so try
 # to load them
 if ! grep -q timer "$STATUSLED/trigger"
@@ -129,12 +148,12 @@ function wait_for_archive_to_be_reachable () {
   do
     if archive_is_reachable
     then
-      log "Archive is reachable."
+      logboth "Archive is reachable."
       break
     fi
     if [ -e /tmp/archive_is_reachable ]
     then
-      log "Simulating archive is reachable"
+      logboth "Simulating archive is reachable"
       rm /tmp/archive_is_reachable
       break
     fi
@@ -385,6 +404,8 @@ function clean_cam_mount {
     fi
  
     local freespace
+    local -i deleted=0 deleted_bmw=0
+    local first_bmw="" last_bmw=""
     while read -r line
     do
       freespace=$(eval "$(stat --file-system --format="echo \$((%f*%S))" "${CAM_MOUNT}/.")")
@@ -393,7 +414,19 @@ function clean_cam_mount {
         break;
       fi
       rm "${CAM_MOUNT}/$line"
+      deleted=$((deleted + 1))
+      if [[ "$line" == *_[Cc]amera_* ]]
+      then
+        deleted_bmw=$((deleted_bmw + 1))
+        first_bmw=${first_bmw:-${line##*/}}
+        last_bmw=${line##*/}
+      fi
     done < /tmp/rmcandidatesbytime.txt
+    if [ "$deleted" -gt 0 ]
+    then
+      bmwlog cleanup "freed space on the car's drive: deleted $deleted recording file(s)," \
+        "$deleted_bmw of them BMW clips${first_bmw:+ ($first_bmw .. $last_bmw)}"
+    fi
   fi
 
   # delete directories that are now empty
@@ -512,6 +545,10 @@ function archive_teslacam_clips () {
   # apply custom removals/additions
   filterfile "${sentrylist}"
 
+  bmwlog archiveloop "archive list: $(wc -l < "$sentrylist") new file(s)" \
+    "($(grep -c '^BMWClips/' "$sentrylist" || true) BMW), $(wc -l < "$sentrylist_archived") archived earlier," \
+    "$(wc -l < "$ignorelist") short recording(s) skipped"
+
   # BMW clips: hold back files the car may still be writing (so a truncated
   # copy isn't uploaded and marked archived), and build multi-camera H.265
   # composites of the clip sets being archived.
@@ -545,28 +582,40 @@ function archive_teslacam_clips () {
       # uploading them because a composite wasn't ready this run
       compose_opts+=("--composites-only")
     fi
-    if ! /root/bin/bmwcam.py compose-list --root "$overlaymerged" --list "$sentrylist" \
+    local -r compose_start=$(now_seconds)
+    bmwlog archiveloop "running bmwcam.py compose-list ${compose_opts[*]:-}"
+    local compose_rc=0
+    /root/bin/bmwcam.py compose-list --root "$overlaymerged" --list "$sentrylist" \
          --out-root "$composed_root" --out-list "$composed_list" --map "$composed_map" \
          --uploaded "$composed_uploaded" --defer "$bmw_defer_list" --state /mutable/bmw_state.json \
-         ${compose_opts[@]+"${compose_opts[@]}"} >> "$LOG_FILE" 2>&1
+         ${compose_opts[@]+"${compose_opts[@]}"} >> "$LOG_FILE" 2>&1 || compose_rc=$?
+    if [ "$compose_rc" != "0" ]
     then
-      log "BMW compose step failed"
+      logboth "BMW compose step failed (exit code $compose_rc)"
     fi
+    bmwlog archiveloop "compose-list took $(seconds_since "$compose_start")s:" \
+      "$(wc -l < "$composed_map") raw file(s) mapped to composites," \
+      "$(wc -l < "$composed_list") composite(s) to upload, $(wc -l < "$bmw_defer_list") file(s) held back"
     if [ -s "$bmw_defer_list" ]
     then
-      log "Holding back $(wc -l < "$bmw_defer_list") BMW file(s) until they are finished"
+      logboth "Holding back $(wc -l < "$bmw_defer_list") BMW file(s) until they are finished or composed"
       prunefile "${sentrylist}" "$bmw_defer_list"
     fi
     if [ "${ARCHIVE_SYSTEM:-none}" = "none" ]
     then
       # nothing to upload to; the composites are just kept on the device
+      bmwlog archiveloop "ARCHIVE_SYSTEM=none: keeping $(wc -l < "$composed_list") composite(s) on the device only"
       true > "$composed_list"
     fi
     if [ "${BMW_ARCHIVE_RAW:-true}" != "true" ]
     then
       # upload only the composites for sets that composed successfully
       cut -f2 "$composed_map" > /tmp/bmw_composed_sources
+      local -r before_prune=$(wc -l < "$sentrylist")
       prunefile "${sentrylist}" /tmp/bmw_composed_sources
+      bmwlog archiveloop "BMW_ARCHIVE_RAW=false: not uploading $((before_prune - $(wc -l < "$sentrylist")))" \
+        "raw file(s) covered by composites; $(grep -c '^BMWClips/' "$sentrylist" || true) raw BMW file(s)" \
+        "still in the upload list (see compose-list's 'raw upload' lines for why)"
     fi
   fi
 
@@ -582,7 +631,7 @@ function archive_teslacam_clips () {
 
   local -r event_count=$((saved_event_count + sentry_event_count))
 
-  log "There are $event_count event folder(s) with $sentry_count file(s) and $trackmode_count track mode file(s) to move." \
+  logboth "There are $event_count event folder(s) with $sentry_count file(s) and $trackmode_count track mode file(s) to move." \
       " $composed_count BMW composite(s) to upload. $ignore_count short recording(s) will be skipped."
 
   local archive_success=true
@@ -657,18 +706,27 @@ function archive_teslacam_clips () {
         then
           echo "$rel" >> "$composed_staged"
         else
-          log "couldn't stage $rel for upload"
+          logboth "couldn't stage $rel for upload"
         fi
       done < "$composed_list"
       composed_args=("$upload_root" "$composed_list")
+      bmwlog archiveloop "staged $(wc -l < "$composed_staged") of $composed_count composite(s) for upload"
     fi
+    local -r upload_start=$(now_seconds)
+    bmwlog archiveloop "starting upload with ${ARCHIVE_SYSTEM:-none}'s archive-clips.sh"
     if /root/bin/archive-clips.sh "$overlaymerged" "${sentrylist}" ${composed_args[@]+"${composed_args[@]}"} \
          "${triggerdir}" "${triggerlist}"
     then
       message="Archiving completed successfully. "
+      bmwlog archiveloop "upload finished after $(seconds_since "$upload_start")s"
     else
       message="Error during archiving. "
       archive_success=false
+      bmwlog archiveloop "upload FAILED after $(seconds_since "$upload_start")s"
+      if [ -s /tmp/archive-error.log ]
+      then
+        bmwlog_lines archiveloop "  error: " /tmp/archive-error.log 60
+      fi
     fi
 
     local -i sentry_archived=0
@@ -698,6 +756,9 @@ function archive_teslacam_clips () {
       then
         echo "$rel" >> "$composed_uploaded"
         composed_archived=$((composed_archived + 1))
+        bmwlog archiveloop "  composite uploaded: $rel"
+      else
+        bmwlog archiveloop "  composite NOT uploaded (retried next run): $rel"
       fi
     done < "$composed_staged"
     rm -rf "$upload_root"
@@ -706,13 +767,19 @@ function archive_teslacam_clips () {
     # composite has been uploaded.
     if [ "${BMW_ARCHIVE_RAW:-true}" != "true" ] && [ -s "$composed_uploaded" ]
     then
+      local -i raw_marked=0 raw_waiting=0
       while IFS=$'\t' read -r composite source
       do
         if grep -qxF "$composite" "$composed_uploaded"
         then
           echo "$source" >> "${sentrylist_archived}"
+          raw_marked=$((raw_marked + 1))
+        else
+          raw_waiting=$((raw_waiting + 1))
         fi
       done < "$composed_map"
+      bmwlog archiveloop "marked $raw_marked raw BMW file(s) archived (their composite is uploaded);" \
+        "$raw_waiting wait for their composite's upload"
     fi
 
     # copy the list of archived files back to /mutable if it has changed
@@ -744,6 +811,7 @@ function archive_teslacam_clips () {
     local -r end_ts=$(date --utc --date "now" +%s)
     local -r delta=$((end_ts - start_ts))
     message+=" in $(convert_seconds_to_nice_time $delta)"
+    bmwlog archiveloop "$message"
     /root/bin/send-push-message "$NOTIFICATION_TITLE:" "${message}" finish
 
     if [ -e /tmp/archive-error.log ]
@@ -762,10 +830,10 @@ function archive_teslacam_clips () {
     then
       clean_cam_mount freespace
     else
-      log "Skipping cleaning step after archive error"
+      logboth "Skipping cleaning step after archive error"
     fi
   else
-    log "Archive not reachable, assuming user drove away, skipping cleaning step"
+    logboth "Archive not reachable, assuming user drove away, skipping cleaning step"
   fi
 }
 
@@ -788,10 +856,13 @@ function has_cam_disk () {
 
 function archive_clips () {
   log "Archiving..."
+  local -r archive_start=$(now_seconds)
+  bmwlog archiveloop "==== archive run starting (${ARCHIVE_SYSTEM:-none}, BMW_COMPOSE=${BMW_COMPOSE:-true}," \
+    "BMW_ARCHIVE_RAW=${BMW_ARCHIVE_RAW:-true}, BMW_LIVE=${BMW_LIVE:-true})"
 
   if ! /root/bin/connect-archive.sh
   then
-    log "Couldn't connect archive, skipping archive step."
+    logboth "Couldn't connect archive, skipping archive step."
     return
   fi
 
@@ -802,8 +873,9 @@ function archive_clips () {
   then
     log "Finished archiving."
   else
-    log "Archiving failed."
+    logboth "Archiving failed."
   fi
+  bmwlog archiveloop "==== archive run finished after $(seconds_since "$archive_start")s"
 
   if timeout 5 [ -d "${MUSIC_ARCHIVE_MOUNT:-}" -a -d "$MUSIC_MOUNT" ]
   then
@@ -905,6 +977,7 @@ function logrotator {
     then
       kill -USR1 "$(cat /var/run/nginx.pid)"
     fi
+    bmwlog_rotate
     sleep 1800
   done
 }
@@ -994,11 +1067,13 @@ function bmwlive {
     do
       log "$line"
     done
-    if [ "${PIPESTATUS[0]}" = "3" ]
+    local rc=${PIPESTATUS[0]}
+    if [ "$rc" = "3" ]
     then
-      log "bmwlive not available, not restarting it"
+      logboth "bmwlive not available, not restarting it; recordings are composed at archive time instead"
       return
     fi
+    logboth "bmwlive exited with code $rc, restarting it in 30s"
     sleep 30
   done
 }

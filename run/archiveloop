@@ -992,6 +992,35 @@ function snapshotloop {
   done
 }
 
+# SNAPSHOT_MODE=archive keeps snapshots only for the length of an archive
+# run, instead of hourly ones kept until space runs low. Every snapshot
+# shares blocks with cam_disk.bin, so while one exists the car's writes are
+# copy-on-write and land scattered, fragmenting the image (which slows down
+# bmwlive's 5-second snapshots). With live composing the hourly history isn't
+# needed: bmwlive spools its own copy of each recording, and whatever it
+# misses is composed from the snapshot taken at archive time.
+# Not for Tesla cars: RecentClips is overwritten hourly and only the hourly
+# snapshots keep it.
+function snapshots_for_archive_only {
+  [ "${SNAPSHOT_MODE:-hourly}" = "archive" ]
+}
+
+function release_all_snapshots {
+  if ! stat /backingfiles/snapshots/snap-* > /dev/null 2>&1
+  then
+    return 0
+  fi
+  log "releasing snapshots (SNAPSHOT_MODE=archive)"
+  # same lock as make_snapshot.sh and manage_free_space.sh
+  # shellcheck disable=SC2016
+  flock /backingfiles/snapshots bash -c '
+    for snap in /backingfiles/snapshots/snap-*
+    do
+      [ -d "$snap" ] && /root/bin/release_snapshot.sh "$snap"
+    done
+    true' || log "failed to release snapshots"
+}
+
 function freespacemanager {
   echo -n freespacemanager > /proc/self/comm
   # 10G
@@ -1097,7 +1126,14 @@ set_sys_param /sys/devices/system/cpu/cpufreq/policy0/scaling_governor CPU_GOVER
 
 if has_cam_disk
 then
-  snapshotloop &
+  if snapshots_for_archive_only
+  then
+    # leftovers from a power cut mid-archive, or from SNAPSHOT_MODE=hourly;
+    # released before the car gets the drive and starts writing to it
+    release_all_snapshots
+  else
+    snapshotloop &
+  fi
   freespacemanager &
   # BMW composites are kept on the device; show them next to the clips
   # (Recordings tab, Samba share)
@@ -1150,7 +1186,7 @@ clean_cam_mount boot
 # recording; the snapshot below works on a copy and doesn't need them.
 connect_usb_drives_to_host
 
-if has_cam_disk
+if has_cam_disk && ! snapshots_for_archive_only
 then
   # fsck the copy: the car may already have started writing to the drive
   /root/bin/make_snapshot.sh
@@ -1164,7 +1200,17 @@ then
 
   /root/bin/awake_start || true
 
+  if has_cam_disk && snapshots_for_archive_only
+  then
+    /root/bin/make_snapshot.sh
+  fi
+
   archive_clips
+
+  if snapshots_for_archive_only
+  then
+    release_all_snapshots
+  fi
 
   /root/bin/awake_stop || true
 
@@ -1196,6 +1242,11 @@ do
   fi
 
   archive_clips
+
+  if snapshots_for_archive_only
+  then
+    release_all_snapshots
+  fi
 
   /root/bin/awake_stop || true
 

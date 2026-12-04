@@ -72,6 +72,14 @@ export SHARE_PASSWORD='password'
 # car only keeps 10 minutes of history. Please follow your local regulations
 # when uncommenting and/or adjusting this setting.
 # export SNAPSHOT_INTERVAL=480 # this number is in seconds
+#
+# BMW only: with SNAPSHOT_MODE=archive no hourly snapshots are kept. A
+# snapshot is taken just before each archive run and released after it, so
+# the car's writes don't fragment the drive image (see doc/BMW.md). Live
+# composing (BMW_LIVE) keeps its own copy of each recording, so nothing is
+# lost. Don't use this with a Tesla: RecentClips is only kept by the hourly
+# snapshots.
+#export SNAPSHOT_MODE=archive
 
 # Uncomment this to archive RecentClips in addition to SavedClips, SentryClips
 # and track mode clips.

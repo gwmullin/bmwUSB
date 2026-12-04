@@ -119,7 +119,7 @@ runs, reads the config through `envsetup.sh`, and starts background helpers:
 
 | Helper (process name) | What it does |
 |---|---|
-| `snapshotloop` | Every `SNAPSHOT_INTERVAL` seconds (default 3480), calls `waitforidle` to wait for a gap in the car's writes, then `make_snapshot.sh`. |
+| `snapshotloop` | Every `SNAPSHOT_INTERVAL` seconds (default 3480), calls `waitforidle` to wait for a gap in the car's writes, then `make_snapshot.sh`. Not started with `SNAPSHOT_MODE=archive`: snapshots are then taken just before each archive run and released after it (and leftovers at startup). |
 | `freespacemanager` | Every 30 s, checks free space on `/backingfiles`. Below 10 GB + 3 % of the disk, runs `manage_free_space.sh`, which deletes the oldest snapshots, then BMW composites (uploaded ones first). |
 | `logrotator` | Rotates the nginx logs every 30 minutes. |
 | `wifichecker` | Watches `dmesg` for a Broadcom Wi-Fi firmware failure and reloads the driver. |
@@ -332,7 +332,7 @@ The most important variables:
 | Source | `REPO`, `REPO_NAME` (`bmwUSB` for this fork), `BRANCH` |
 | Network | `SSID`, `WIFIPASS`, `TESLAUSB_HOSTNAME`, `AP_SSID`, `AP_PASS` |
 | Storage | `CAM_SIZE`, `MUSIC_SIZE`, `LIGHTSHOW_SIZE`, `BOOMBOX_SIZE`, `DATA_DRIVE`, `USE_EXFAT` |
-| Archive | `ARCHIVE_SYSTEM`, `ARCHIVE_SERVER`, `SHARE_NAME`, `SHARE_USER`, `SHARE_PASSWORD`, `RSYNC_*`, `RCLONE_*`, `ARCHIVE_DELAY`, `SNAPSHOT_INTERVAL` |
+| Archive | `ARCHIVE_SYSTEM`, `ARCHIVE_SERVER`, `SHARE_NAME`, `SHARE_USER`, `SHARE_PASSWORD`, `RSYNC_*`, `RCLONE_*`, `ARCHIVE_DELAY`, `SNAPSHOT_INTERVAL`, `SNAPSHOT_MODE` |
 | What to archive | `ARCHIVE_SAVEDCLIPS`, `ARCHIVE_SENTRYCLIPS`, `ARCHIVE_RECENTCLIPS`, `ARCHIVE_TRACKMODECLIPS`, `ARCHIVE_BMWCLIPS` |
 | BMW | `BMW_COMPOSE`, `BMW_ARCHIVE_RAW`, `BMW_COMPOSE_*`, `BMW_PROBE*` (see [BMW.md](BMW.md)) |
 | Web/remote access | `WEB_USERNAME`, `WEB_PASSWORD` (the web UI is always installed), `SAMBA_ENABLED`, `SSH_ROOT_PUBLIC_KEY`, `SSH_DISABLE_PASSWORD_AUTHENTICATION` |

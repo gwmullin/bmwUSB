@@ -65,6 +65,7 @@ SLOW_REPORT_SECONDS = 300       # at most one "snapshot is slow" line per this m
 EXIT_UNAVAILABLE = 3    # archiveloop doesn't restart bmwlive after this
 KEY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_.+$")
 COPY_CHUNK = 4 * 1024 * 1024
+FAKE_HWCLOCK_DATA = "/etc/fake-hwclock.data"
 
 
 PLAIN_LOG = False      # --plain: archiveloop adds its own timestamps
@@ -92,6 +93,44 @@ def env_float(name, default):
         return float(bmwcam.env(name, str(default)))
     except ValueError:
         return default
+
+
+def sync_clock(start, tolerance=None, data_file=None, run=subprocess.run):
+    """Reset the clock to the time the car just named a new recording after.
+
+    The car names each recording after its own clock when it starts it, so a
+    file that has just appeared tells us the time even without a network.
+    The time (car local time, so the board's time zone) is written to
+    fake-hwclock's data file and loaded with 'fake-hwclock load force', which
+    sets the system clock and keeps that time across a reboot; without
+    fake-hwclock the clock is set with date(1).  Nothing is done when the
+    clock is within BMW_SET_CLOCK_TOLERANCE seconds (default 30) already.
+    Returns the number of seconds the clock moved (0 if it wasn't changed)."""
+    if tolerance is None:
+        tolerance = env_float("BMW_SET_CLOCK_TOLERANCE", 30)
+    data_file = data_file or FAKE_HWCLOCK_DATA
+    target = start.timestamp()          # naive datetime: the board's local time
+    off = target - time.time()
+    if abs(off) <= tolerance:
+        return 0
+    old = bmwcam.log_stamp()
+    try:
+        if shutil.which("fake-hwclock"):
+            utc = datetime.datetime.fromtimestamp(target, datetime.timezone.utc)
+            with open(data_file, "w") as f:
+                f.write(utc.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+            cmd = ["fake-hwclock", "load", "force"]
+        else:
+            cmd = ["date", "-s", f"@{int(target)}"]
+        r = run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError(f"{' '.join(cmd)} exited {r.returncode}: {(r.stdout or '').strip()}")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        log(f"couldn't set the clock to {start:%Y-%m-%d %H:%M:%S} from a new recording: {e}")
+        return 0
+    log(f"time updated from the car's new recording: clock was {old}, set to "
+        f"{start:%Y-%m-%d %H:%M:%S} ({'+' if off > 0 else '-'}{abs(off):.0f}s, via {cmd[0]})")
+    return off
 
 
 def board_temp():
@@ -452,6 +491,8 @@ class Live:
         self.last_snapshot = 0.0
         self.paused_since = None        # when snapshots were paused for lack of writes
         self.slow_reported = 0.0
+        # set the clock from new recordings' names (not for --dir testing)
+        self.set_clock = not args.dir and bmwcam.env("BMW_SET_CLOCK", "true") == "true"
         try:
             self.accel = bmwcam.choose_accel(args.accel)
         except RuntimeError as e:
@@ -525,6 +566,7 @@ class Live:
         try:
             sets = bmwcam.group_clips(bmwcam.find_clips([mnt]))
             seen = set()
+            started_now = []    # start times of recordings the car began since the last poll
             for s in sets:
                 key = f"{s.stamp}_{s.event_type}"
                 rec = self.recs.get(key)
@@ -542,6 +584,8 @@ class Live:
                             self.skipped.add(key)
                             detail(f"{key}: finished before bmwlive.py started; left to the archive step")
                         continue
+                    if unfinished and not self.first_poll:
+                        started_now.append(min(c.start for c in s.clips.values()))
                     rec = Recording(self.root, key)
                     self.recs[key] = rec
                     self.handled += 1
@@ -555,6 +599,8 @@ class Live:
             for key, rec in list(self.recs.items()):
                 if key not in seen:
                     rec.check_stalled(self.stall_s)
+            if started_now and self.set_clock:
+                sync_clock(max(started_now))
         finally:
             self.source.release()
         self.first_poll = False

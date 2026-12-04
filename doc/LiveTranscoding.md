@@ -104,6 +104,20 @@ In `teslausb_setup_variables.conf`:
 | `BMW_LIVE_MAX_TEMP` | `80` | Pause live encoding above this CPU temperature (°C) |
 | `BMW_LIVE_WAIT` | `300` | How long the archive step waits for a recording still being composed live |
 | `BMW_LIVE_PROGRESS_SECONDS` | `60` | How often `bmw.log` gets a line with each recording's spooling and encoding progress |
+| `BMW_SET_CLOCK` | `true` | Set the board's clock from each new recording's file name (see below) |
+| `BMW_SET_CLOCK_TOLERANCE` | `30` | Leave the clock alone when it is already within this many seconds of the car's |
+
+### Clock from the car
+
+The car names each recording after its own clock when it starts it. When
+bmwlive sees a recording appear that the car has just started (not one that
+was already there when bmwlive started), it resets the board's clock to the
+time in the file name: it writes that time to `/etc/fake-hwclock.data` and
+runs `fake-hwclock load force`, so the time also survives a reboot (`date -s`
+is used if fake-hwclock isn't installed). The file name is in the car's local
+time, so set `TIME_ZONE` to match. Each reset is noted in `bmw.log` and
+`archiveloop.log` as "time updated from the car's new recording", with the
+old time and how far the clock moved.
 
 The composite settings (`BMW_COMPOSE_LAYOUT`, `BMW_COMPOSE_TILE`,
 `BMW_COMPOSE_BITRATE`, ...) apply to live composites too.

@@ -5,6 +5,7 @@ The end-to-end test drives tools/bmw_fake_recorder.py in its car-like mode
 and needs ffmpeg with libx264/libx265; it's skipped otherwise."""
 
 import argparse
+import datetime
 import os
 import shutil
 import struct
@@ -182,6 +183,55 @@ class SnapshotSkipTest(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg with libx264/libx265")
+class ClockTest(unittest.TestCase):
+    """sync_clock() with fake-hwclock/date stubbed out."""
+
+    def setUp(self):
+        self.calls = []
+        self.which = shutil.which
+        self.d = tempfile.TemporaryDirectory()
+        self.data = os.path.join(self.d.name, "fake-hwclock.data")
+
+    def tearDown(self):
+        bmwlive.shutil.which = self.which
+        self.d.cleanup()
+
+    def run_stub(self, rc=0):
+        def run(cmd, **kw):
+            self.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, rc, stdout="")
+        return run
+
+    def test_resets_fake_hwclock(self):
+        bmwlive.shutil.which = lambda name: "/sbin/fake-hwclock"
+        start = datetime.datetime(2020, 5, 6, 7, 8, 9)       # far in the past
+        off = bmwlive.sync_clock(start, tolerance=30, data_file=self.data, run=self.run_stub())
+        self.assertLess(off, 0)
+        self.assertEqual(self.calls, [["fake-hwclock", "load", "force"]])
+        utc = datetime.datetime.fromtimestamp(start.timestamp(), datetime.timezone.utc)
+        self.assertEqual(open(self.data).read(), utc.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+
+    def test_date_without_fake_hwclock(self):
+        bmwlive.shutil.which = lambda name: None
+        start = datetime.datetime.now() + datetime.timedelta(hours=2)
+        off = bmwlive.sync_clock(start, tolerance=30, data_file=self.data, run=self.run_stub())
+        self.assertGreater(off, 7000)
+        self.assertEqual(self.calls, [["date", "-s", f"@{int(start.timestamp())}"]])
+        self.assertFalse(os.path.exists(self.data))
+
+    def test_leaves_a_close_clock_alone(self):
+        start = datetime.datetime.now() - datetime.timedelta(seconds=10)
+        self.assertEqual(bmwlive.sync_clock(start, tolerance=30, data_file=self.data,
+                                            run=self.run_stub()), 0)
+        self.assertEqual(self.calls, [])
+
+    def test_failure_is_logged_not_raised(self):
+        bmwlive.shutil.which = lambda name: None
+        start = datetime.datetime(2020, 5, 6, 7, 8, 9)
+        self.assertEqual(bmwlive.sync_clock(start, tolerance=30, data_file=self.data,
+                                            run=self.run_stub(rc=1)), 0)
+
+
 class EndToEndTest(unittest.TestCase):
     """A car-like recording, written in bursts, is composed while it's written."""
 

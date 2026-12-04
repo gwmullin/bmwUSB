@@ -175,7 +175,14 @@ file or use VLC if it doesn't play.
 
 The list comes from `cgi-bin/bmwclips.sh`, which runs `bmwcam.py weblist`.
 That reads each clip's length from its MP4 header and caches the result in
-`/tmp/bmwcam_durations.json`, since snapshot files never change.
+`/tmp/bmwcam_durations.json`, since snapshot files never change. The finished
+list is kept in `/tmp/bmwcam_durations.json.list` and reused until a clip
+link, composite or snapshot is added or removed, so reloading the page is
+cheap. Only one run builds the list at a time (lock
+`/tmp/bmwcam_durations.json.lock`); others wait for it, up to 2 minutes,
+rather than scanning too. Clips in snapshots are checked through the
+snapshot's `snap.bin`, not by following the link, so listing doesn't
+loop-mount every snapshot.
 
 In the **Recordings** tab, `BMWClips` holds the raw clips and `BMWComposed`
 the composites on the board (also at `/BMWComposed/`). `BMWComposed` is a

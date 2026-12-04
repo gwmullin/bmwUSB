@@ -1326,6 +1326,70 @@ def _cached_durations(cache_path):
         return {}
 
 
+SNAPSHOT_LINK_RE = re.compile(r"^(?P<dir>.*/snapshots/snap-\d+)/mnt/")
+
+
+def _clip_link_target(path):
+    """Where a BMWClips link points, or None if it isn't a symlink."""
+    try:
+        return os.readlink(path)
+    except OSError:
+        return None
+
+
+def _clip_exists(path):
+    """True if the clip a BMWClips entry stands for still exists.
+
+    Links into a snapshot are checked against the snapshot's image
+    (<snapshots>/snap-N/snap.bin) rather than by following them: following
+    one goes through the autofs mount point, which loop-mounts the snapshot.
+    """
+    target = _clip_link_target(path)
+    m = SNAPSHOT_LINK_RE.match(target) if target else None
+    if m:
+        return os.path.exists(os.path.join(m["dir"], "snap.bin"))
+    return os.path.exists(path)
+
+
+def _weblist_signature(args):
+    """A cheap fingerprint of everything the weblist output depends on.
+
+    Adding, replacing or removing a clip link or a composite changes the
+    mtime of the directory holding it; releasing a snapshot changes the
+    snapshots directory. Nothing is followed into a snapshot here.
+    """
+    parts = []
+
+    def tree(top):
+        for dirpath, dirnames, _ in os.walk(top):
+            dirnames.sort()
+            try:
+                parts.append(f"{dirpath}:{os.stat(dirpath).st_mtime_ns}")
+            except OSError:
+                pass
+
+    tree(os.path.join(args.root, "BMWClips"))
+    tree(args.composed_root)
+    for p in (os.path.join(args.composed_root, ".uploaded"), args.snapshots):
+        try:
+            st = os.stat(p)
+            parts.append(f"{p}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append(f"{p}:-")
+    return "\n".join(parts)
+
+
+def _read_listing(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("listing"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def cmd_weblist(args):
     """Print the recordings under <root>/BMWClips as JSON, for the web viewer.
 
@@ -1333,26 +1397,95 @@ def cmd_weblist(args):
     camera's start offset, the recording's duration (read from the MP4
     header, no ffprobe) and its composite if one is in --composed-root.
     Composites whose raw clips are gone are listed too, with no cameras.
+
+    The web UI runs this on every page load and refresh, so it must be
+    cheap and must not pile up: only one run builds the list at a time
+    (others wait on a lock and then use its result), and the whole result
+    is kept until a clip link, composite or snapshot is added or removed.
     Durations are cached by file identity because snapshot and composite
     files never change.
     """
+    if not args.cache:
+        listing = _weblist_build(args)
+    else:
+        listing = _weblist_cached(args)
+    json.dump(listing, sys.stdout, indent=None if args.compact else 1)
+    print()
+    return 0
+
+
+def _weblist_cached(args):
+    out_cache = args.cache + ".list"
+    lock_path = args.cache + ".lock"
+    sig = _weblist_signature(args)
+    cached = _read_listing(out_cache)
+    if cached and cached.get("signature") == sig:
+        return cached["listing"]
+
+    try:
+        lock = open(lock_path, "a")
+    except OSError:
+        return _weblist_build(args)
+    with lock:
+        deadline = time.monotonic() + args.lock_wait
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    # Another run is still busy: answer with what we have
+                    # rather than starting a second full scan.
+                    if cached:
+                        return cached["listing"]
+                    return {"recordings": []}
+                time.sleep(0.2)
+        # The run we waited for has most likely just written the result.
+        sig = _weblist_signature(args)
+        cached = _read_listing(out_cache)
+        if cached and cached.get("signature") == sig:
+            return cached["listing"]
+        listing = _weblist_build(args)
+        try:
+            tmp = out_cache + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"signature": sig, "listing": listing}, f)
+            os.replace(tmp, out_cache)
+        except OSError:
+            pass
+        return listing
+
+
+def _weblist_build(args):
     base = os.path.join(args.root, "BMWClips")
     clips = []
     if os.path.isdir(base):
-        for c in find_clips([base]):
-            if os.path.exists(c.path):          # skip links into released snapshots
-                c.rel = os.path.relpath(c.path, args.root)
-                clips.append(c)
+        # BMWClips/<type>/<date>/ are real directories holding links to the
+        # files, so there is no need to follow links while walking.
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames.sort()
+            for name in sorted(filenames):
+                c = parse_clip(os.path.join(dirpath, name))
+                if c and _clip_exists(c.path):     # skip links into released snapshots
+                    c.rel = os.path.relpath(c.path, args.root)
+                    clips.append(c)
 
     cache = _cached_durations(args.cache) if args.cache else {}
     new_cache = {}
 
     def duration(path):
-        try:
-            st = os.stat(path)
-        except OSError:
-            return None
-        key = f"{os.path.realpath(path)}:{st.st_size}:{int(st.st_mtime)}"
+        # A file in a snapshot never changes, so its link target is enough to
+        # identify it and a cached duration needs no stat (which would mount
+        # the snapshot).
+        target = _clip_link_target(path)
+        if target and SNAPSHOT_LINK_RE.match(target):
+            key = "snap:" + target
+        else:
+            try:
+                st = os.stat(path)
+            except OSError:
+                return None
+            key = f"{os.path.realpath(path)}:{st.st_size}:{int(st.st_mtime)}"
         if key in cache:
             d = cache[key]
         else:
@@ -1419,9 +1552,7 @@ def cmd_weblist(args):
         except OSError:
             pass
 
-    json.dump({"recordings": recordings}, sys.stdout, indent=None if args.compact else 1)
-    print()
-    return 0
+    return {"recordings": recordings}
 
 
 def cmd_doctor(args):
@@ -1524,7 +1655,12 @@ def main(argv=None):
     p.add_argument("--root", default="/mutable/TeslaCam", help="folder holding BMWClips/")
     p.add_argument("--composed-root", default="/backingfiles/bmw_composed")
     p.add_argument("--cache", default="/tmp/bmwcam_durations.json",
-                   help="duration cache file, or empty to disable")
+                   help="duration cache file, or empty to disable all caching and locking "
+                        "(the finished list is kept in <cache>.list, the lock is <cache>.lock)")
+    p.add_argument("--snapshots", default="/backingfiles/snapshots",
+                   help="snapshot directory; the list is rebuilt when a snapshot is added or released")
+    p.add_argument("--lock-wait", type=float, default=120,
+                   help="seconds to wait for another run building the list (default %(default)s)")
     p.add_argument("--compact", action="store_true")
     p.set_defaults(func=cmd_weblist)
 

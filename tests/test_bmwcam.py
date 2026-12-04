@@ -247,6 +247,95 @@ class WebListTest(unittest.TestCase):
                 self.assertFalse(r["composite_uploaded"])
             self.assertEqual(len(json.load(open(cache))), 3)
 
+    def _weblist(self, *argv):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(bmwcam.main(["weblist", *argv]), 0)
+        return json.loads(buf.getvalue())["recordings"]
+
+    def _snapshot_tree(self, d):
+        """TeslaCam/BMWClips links into snapshots/snap-N/mnt -> mounts/snap-N,
+        the way make_snapshot.sh and autofs lay them out."""
+        root, snaps, mounts, composed = (os.path.join(d, x) for x in ("TeslaCam", "snapshots", "mounts", "composed"))
+        day = os.path.join(root, "BMWClips/Manual/2026-10-07")
+        os.makedirs(day)
+        os.makedirs(composed)
+        names = {}
+        for n, cam in ((1, "Front"), (2, "Rear")):
+            snap = os.path.join(snaps, f"snap-00000{n}")
+            os.makedirs(os.path.join(mounts, f"snap-00000{n}"))
+            os.makedirs(snap)
+            open(os.path.join(snap, "snap.bin"), "w").close()
+            os.symlink(os.path.join(mounts, f"snap-00000{n}"), os.path.join(snap, "mnt"))
+            name = f"2026-10-07_08-27-1{n}_Manual_Camera_{cam}.mp4"
+            with open(os.path.join(mounts, f"snap-00000{n}", name), "wb") as f:
+                f.write(self.mp4(30))
+            os.symlink(os.path.join(snap, "mnt", name), os.path.join(day, name))
+            names[cam] = name
+        return root, snaps, mounts, composed, day, names
+
+    def test_weblist_snapshot_links_not_followed_once_cached(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, snaps, mounts, composed, day, names = self._snapshot_tree(d)
+            cache = os.path.join(d, "cache.json")
+            argv = ["--root", root, "--composed-root", composed, "--snapshots", snaps, "--cache", cache]
+            recs = self._weblist(*argv)
+            self.assertEqual(recs[0]["durations"], {"Front": 30.0, "Rear": 30.0})
+            # "unmount" the snapshots: a cached run must not need them
+            shutil.rmtree(mounts)
+            os.remove(cache + ".list")
+            recs = self._weblist(*argv)
+            self.assertEqual(recs[0]["durations"], {"Front": 30.0, "Rear": 30.0})
+            # a released snapshot (no snap.bin) drops its clip
+            shutil.rmtree(os.path.join(snaps, "snap-000002"))
+            recs = self._weblist(*argv)
+            self.assertEqual(recs[0]["cameras"], ["Front"])
+
+    def test_weblist_result_cached_until_something_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, snaps, mounts, composed, day, names = self._snapshot_tree(d)
+            cache = os.path.join(d, "cache.json")
+            argv = ["--root", root, "--composed-root", composed, "--snapshots", snaps, "--cache", cache]
+            first = self._weblist(*argv)
+            calls = []
+            real_build = bmwcam._weblist_build
+            bmwcam._weblist_build = lambda a: calls.append(a) or real_build(a)
+            try:
+                self.assertEqual(self._weblist(*argv), first)
+                self.assertEqual(calls, [])                 # served from <cache>.list
+                comp = os.path.join(composed, "BMWComposed/Manual/2026-10-07")
+                os.makedirs(comp)
+                open(os.path.join(comp, "2026-10-07_08-27-11_Manual_Composite.mp4"), "w").close()
+                recs = self._weblist(*argv)
+                self.assertEqual(len(calls), 1)             # a new composite rebuilds it
+                self.assertTrue(recs[0]["composite"])
+            finally:
+                bmwcam._weblist_build = real_build
+
+    def test_weblist_waits_for_a_running_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, snaps, mounts, composed, day, names = self._snapshot_tree(d)
+            cache = os.path.join(d, "cache.json")
+            argv = ["--root", root, "--composed-root", composed, "--snapshots", snaps, "--cache", cache,
+                    "--lock-wait", "0.3"]
+            first = self._weblist(*argv)
+            os.remove(os.path.join(day, names["Rear"]))    # the cached list is now stale
+            with open(cache + ".lock", "a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)           # another run is building it
+                calls = []
+                real_build = bmwcam._weblist_build
+                bmwcam._weblist_build = lambda a: calls.append(a) or real_build(a)
+                try:
+                    # no second scan: the stale list is served after the wait
+                    self.assertEqual(self._weblist(*argv), first)
+                    self.assertEqual(calls, [])
+                finally:
+                    bmwcam._weblist_build = real_build
+            self.assertEqual(self._weblist(*argv)[0]["cameras"], ["Front"])
+
     def test_compose_list_skips_uploaded(self):
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "out")

@@ -130,9 +130,12 @@ runs, reads the config through `envsetup.sh`, and starts background helpers:
 Then the main sequence:
 
 1. Run `fsck` on every drive image and delete files that fsck recovered and
-   recordings under 100 KB (`clean_cam_mount boot`).
-2. Take a snapshot without another fsck.
-3. Present the drives to the car (`enable_gadget.sh`).
+   recordings under 100 KB (`clean_cam_mount boot`). The image is trimmed
+   here only if the last trim was more than `CAM_TRIM_INTERVAL` seconds ago
+   (default a day), so the car isn't kept waiting for it on every boot.
+2. Present the drives to the car (`enable_gadget.sh`) as early as possible.
+3. Take a snapshot (of a copy, so the car keeps the drive). If the archive is
+   reachable right away, archive once before entering the loop.
 4. **Loop forever:**
    1. Slow LED blink. Wait until `archive-is-reachable.sh` succeeds.
    2. Fast blink. Set the clock with NTP (the board has no RTC).
@@ -159,9 +162,12 @@ Then the main sequence:
         "finished" notification.
       - Copy music from the music share if configured (`copy-music.sh`).
       - `disconnect-archive.sh`.
-   5. If the archive is still reachable and archiving succeeded, delete
-      the oldest archived clips from the car's drive until 20 GB is free, then
-      `fstrim` the image.
+   5. If the archive is still reachable and archiving succeeded, check the
+      car's drive's free space in the newest snapshot. Only if it's 20 GB or
+      less is the drive taken away from the car to delete the oldest clips
+      until 20 GB is free, then `fstrim` the image. Otherwise the car keeps
+      the drive throughout. (If no snapshot can be read, it cleans, but not
+      within 5 minutes of the previous cleaning.)
    6. `awake_stop`, heartbeat blink, reconnect the drives to the car.
    7. Wait until the archive is **unreachable** (you drove away), then start
       over.

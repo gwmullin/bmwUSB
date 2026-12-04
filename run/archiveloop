@@ -361,24 +361,68 @@ function intersect {
   mv /tmp/prune_tmp.$$ "$1"
 }
 
+# Free space on the car's drive in bytes, read from the newest complete
+# snapshot so the drive doesn't have to be taken away from the car. Prints
+# nothing and fails if there's no snapshot to read it from.
+function cam_free_space_from_snapshot {
+  local toc mnt
+  toc=$(find /backingfiles/snapshots -mindepth 2 -maxdepth 2 -name snap.bin.toc 2> /dev/null | sort | tail -1)
+  [ -n "$toc" ] || return 1
+  mnt="$(dirname "$toc")/mnt"
+  [ -e "$mnt" ] || return 1
+  local -a fs
+  # the snapshot is mounted on demand by autofs; don't hang if that fails
+  read -r -a fs < <(timeout 30 stat --file-system --format='%f %S' "$mnt/." 2> /dev/null) || return 1
+  [ "${#fs[@]}" = 2 ] || return 1
+  echo $(( fs[0] * fs[1] ))
+}
+
+# How often the boot-time cleanup trims the cam image (seconds). The trim
+# keeps snapshots small but can take a while on a big image, and it delays
+# handing the drive to the car, so it isn't done on every boot.
+readonly CAM_TRIM_INTERVAL=${CAM_TRIM_INTERVAL:-86400}
+readonly CAM_TRIM_STAMP=/mutable/last_cam_trim
+
+function cam_trim_is_due {
+  [ -e "$CAM_TRIM_STAMP" ] || return 0
+  local -r last=$(stat --format=%Y "$CAM_TRIM_STAMP" 2> /dev/null || echo 0)
+  (( $(date +%s) - last >= CAM_TRIM_INTERVAL )) || (( $(date +%s) < last ))
+}
+
 function clean_cam_mount {
 
   local mode="${1:-}"
+  # the cam drive has to be taken away from the car while it's cleaned, so
+  # in freespace mode only do that when the car is actually short of space
+  local -r min_free=20000000000
 
   if [ "$mode" = "freespace" ]
   then
-    if [ -e /tmp/last_clean_time ]
+    local freespace
+    if freespace=$(cam_free_space_from_snapshot)
     then
-      read -r -d . last < /tmp/last_clean_time
-      read -r -d . now < /proc/uptime
-      if (( (now - last) < 300 ))
+      if ((freespace > min_free))
       then
-        log "skipping cleaning cam mount"
+        log "cam drive has $(human_bytes "$freespace") free, leaving it connected to the car"
         return
       fi
+      log "cam drive has only $(human_bytes "$freespace") free, cleaning it"
+    else
+      # free space unknown: don't take the drive away again right after the
+      # boot-time cleanup or the previous cleaning
+      if [ -e /tmp/last_clean_time ]
+      then
+        read -r -d . last < /tmp/last_clean_time
+        read -r -d . now < /proc/uptime
+        if (( (now - last) < 300 ))
+        then
+          log "skipping cleaning cam mount (cleaned $((now - last))s ago, free space unknown)"
+          return
+        fi
+      fi
     fi
-    cat /proc/uptime > /tmp/last_clean_time
   fi
+  cat /proc/uptime > /tmp/last_clean_time
 
   log "cleaning cam mount"
   ensure_cam_file_is_mounted
@@ -409,7 +453,7 @@ function clean_cam_mount {
     while read -r line
     do
       freespace=$(eval "$(stat --file-system --format="echo \$((%f*%S))" "${CAM_MOUNT}/.")")
-      if ((freespace > 20000000000))
+      if ((freespace > min_free))
       then
         break;
       fi
@@ -434,7 +478,14 @@ function clean_cam_mount {
     "$CAM_MOUNT/TeslaCam/SentryClips" "$CAM_MOUNT/TeslaTrackMode" -mindepth 1 -type d -empty -delete || true
 
   # Trim the camera archive to reduce the number of blocks in the snapshot.
-  trim_free_space "$CAM_MOUNT"
+  # At boot only every CAM_TRIM_INTERVAL, since the car is waiting for the drive.
+  if [ "$mode" != "boot" ] || cam_trim_is_due
+  then
+    trim_free_space "$CAM_MOUNT"
+    touch "$CAM_TRIM_STAMP" || true
+  else
+    log "skipping trim at boot (last trim less than ${CAM_TRIM_INTERVAL}s ago)"
+  fi
 
   unmount_cam_file
 
@@ -1095,13 +1146,15 @@ fix_errors_in_images
 # always remove files that fsck recoverd
 clean_cam_mount boot
 
+# Give the drives to the car as soon as they're checked, so it can start
+# recording; the snapshot below works on a copy and doesn't need them.
+connect_usb_drives_to_host
+
 if has_cam_disk
 then
-  # don't need another fsck because fix_errors_in_images already did that
-  /root/bin/make_snapshot.sh nofsck
+  # fsck the copy: the car may already have started writing to the drive
+  /root/bin/make_snapshot.sh
 fi
-
-connect_usb_drives_to_host
 
 if archive_is_reachable
 then

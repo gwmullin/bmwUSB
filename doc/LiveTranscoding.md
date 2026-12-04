@@ -44,7 +44,12 @@ cam_disk.bin ──reflink every 5 s──► snapshot (read-only mount)
 1. **Polling.** Every `BMW_LIVE_INTERVAL` seconds (default 5) bmwlive takes a
    copy-on-write snapshot of `/backingfiles/cam_disk.bin` and mounts it
    read-only. The image the car writes is never mounted. It groups the BMW
-   files into recordings with the same rules as `bmwcam.py`.
+   files into recordings with the same rules as `bmwcam.py`. While the USB
+   gadget has written nothing since the last snapshot (car parked, or not
+   recording), no snapshot is taken, except one every 5 minutes as a safety
+   net. After a slow snapshot it always waits at least half the interval
+   before the next one. Pauses, resumes and snapshots slower than half the
+   interval are logged in `bmw.log`.
 2. **Spooling.** For each camera it appends the newly visible *complete*
    boxes to a spool file. A fragment's `moof` only goes in together with its
    `mdat`. The spool is always a byte-exact prefix of the car's file, so after

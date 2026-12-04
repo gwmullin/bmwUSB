@@ -4,6 +4,7 @@
 The end-to-end test drives tools/bmw_fake_recorder.py in its car-like mode
 and needs ffmpeg with libx264/libx265; it's skipped otherwise."""
 
+import argparse
 import os
 import shutil
 import struct
@@ -120,6 +121,64 @@ class TemperatureTest(unittest.TestCase):
         finally:
             bmwlive.board_temp = orig
             del os.environ["BMW_LIVE_MAX_TEMP"]
+
+
+class SnapshotSkipTest(unittest.TestCase):
+    """No snapshot while the USB gadget hasn't written anything."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        os.makedirs(os.path.join(d, "cam"))
+        os.environ["BMW_COMPOSE_ALLOW_SOFTWARE"] = "true"
+        self.gadget_io = bmwlive.bmw_probe.gadget_io
+        self.written = 0
+        bmwlive.bmw_probe.gadget_io = lambda: (self.written, 0)
+        args = argparse.Namespace(root=os.path.join(d, "live"), dir=os.path.join(d, "cam"), image=None,
+                                  composed_root=os.path.join(d, "composed"), accel="software",
+                                  interval=5.0, once=False, duration=None, plain=True)
+        self.live = bmwlive.Live(args)
+        self.live.watch_gadget = True
+        self.snapshots = 0
+        acquire = self.live.source.acquire
+
+        def counting_acquire():
+            self.snapshots += 1
+            return acquire()
+        self.live.source.acquire = counting_acquire
+
+    def tearDown(self):
+        bmwlive.bmw_probe.gadget_io = self.gadget_io
+        del os.environ["BMW_COMPOSE_ALLOW_SOFTWARE"]
+        self.live.lockf.close()
+        self.tmp.cleanup()
+
+    def test_skips_until_the_car_writes(self):
+        self.live.poll()
+        self.live.poll()
+        self.live.poll()
+        self.assertEqual(self.snapshots, 1)         # the first poll always looks
+        self.written += 4096
+        self.live.poll()
+        self.live.poll()
+        self.assertEqual(self.snapshots, 2)
+        self.live.last_snapshot -= bmwlive.IDLE_SNAPSHOT_SECONDS + 1
+        self.live.poll()
+        self.assertEqual(self.snapshots, 3)         # the safety-net snapshot
+
+    def test_unknown_counter_always_snapshots(self):
+        bmwlive.bmw_probe.gadget_io = lambda: (None, None)
+        for _ in range(3):
+            self.live.poll()
+        self.assertEqual(self.snapshots, 3)
+
+    def test_failed_snapshot_is_retried(self):
+        self.live.poll()
+        self.written += 1
+        self.live.source.acquire = lambda: (_ for _ in ()).throw(RuntimeError("mount failed"))
+        with self.assertRaises(RuntimeError):
+            self.live.poll()
+        self.assertNotEqual(self.live.gadget_written, self.written)   # next poll tries again
 
 
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg with libx264/libx265")

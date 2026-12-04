@@ -9,7 +9,9 @@ daemon builds each recording's multi-camera composite during the drive:
 
   * every --interval seconds it takes a copy-on-write snapshot of the cam
     disk image and mounts it read-only (never the live image), like
-    bmw_probe.py and make_snapshot.sh do;
+    bmw_probe.py and make_snapshot.sh do. The snapshot is skipped while the
+    USB gadget hasn't written anything since the last one (nothing can have
+    changed), apart from one every IDLE_SNAPSHOT_SECONDS as a safety net;
   * for each camera of a recording it appends the newly visible, complete
     MP4 boxes to a spool file in <root>/<stamp>_<type>/<Camera>.mp4 (a
     byte-for-byte prefix of the car's file, so it survives restarts);
@@ -58,6 +60,8 @@ import bmw_probe  # noqa: E402  (snapshot sources)
 DEFAULT_ROOT = "/backingfiles/bmw_live"
 DEFAULT_COMPOSED = "/backingfiles/bmw_composed"
 DEFAULT_IMAGE = "/backingfiles/cam_disk.bin"
+IDLE_SNAPSHOT_SECONDS = 300     # snapshot at least this often, even if the car wrote nothing
+SLOW_REPORT_SECONDS = 300       # at most one "snapshot is slow" line per this many seconds
 EXIT_UNAVAILABLE = 3    # archiveloop doesn't restart bmwlive after this
 KEY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_.+$")
 COPY_CHUNK = 4 * 1024 * 1024
@@ -441,6 +445,13 @@ class Live:
         self.handled = 0
         self.skipped = set()        # keys whose skip reason was logged
         self.last_encode_report = time.monotonic()
+        # the car can only change the drive through the USB gadget, so while
+        # its write counter stands still a new snapshot would show nothing new
+        self.watch_gadget = not args.dir
+        self.gadget_written = None      # gadget write counter at the last snapshot
+        self.last_snapshot = 0.0
+        self.paused_since = None        # when snapshots were paused for lack of writes
+        self.slow_reported = 0.0
         try:
             self.accel = bmwcam.choose_accel(args.accel)
         except RuntimeError as e:
@@ -483,8 +494,34 @@ class Live:
         return os.path.join(self.composed_root, clipset.output_relpath())
 
     # -- main loop -----------------------------------------------------------
+    def car_idle(self):
+        """True if the car certainly hasn't written to the drive since the last
+        snapshot. Returns the gadget's write counter too (None if unknown)."""
+        written = bmw_probe.gadget_io()[0] if self.watch_gadget else None
+        idle = (written is not None and written == self.gadget_written and not self.first_poll
+                and time.monotonic() - self.last_snapshot < IDLE_SNAPSHOT_SECONDS)
+        return idle, written
+
     def poll(self):
-        mnt, _ = self.source.acquire()
+        idle, written = self.car_idle()
+        if idle:
+            if self.paused_since is None:
+                self.paused_since = time.monotonic()
+                detail("the car isn't writing to the drive; snapshots paused until it does")
+            # nothing changed on the drive, so nothing grew either
+            for rec in list(self.recs.values()):
+                rec.check_stalled(self.stall_s, present=set(rec.clips))
+            return
+        if self.paused_since is not None:
+            detail(f"the car is writing again; snapshots resumed after "
+                   f"{time.monotonic() - self.paused_since:.0f}s")
+            self.paused_since = None
+        mnt, took = self.source.acquire()
+        self.last_snapshot = time.monotonic()
+        if took > self.args.interval / 2 and time.monotonic() - self.slow_reported > SLOW_REPORT_SECONDS:
+            self.slow_reported = time.monotonic()
+            detail(f"snapshot of the drive took {took:.1f}s (polling every {self.args.interval:.0f}s); "
+                   "the cam disk image may be badly fragmented")
         try:
             sets = bmwcam.group_clips(bmwcam.find_clips([mnt]))
             seen = set()
@@ -521,6 +558,7 @@ class Live:
         finally:
             self.source.release()
         self.first_poll = False
+        self.gadget_written = written
 
     def schedule(self):
         enc = self.encoder
@@ -612,7 +650,10 @@ class Live:
                     break
                 if self.args.duration and time.monotonic() - started > self.args.duration:
                     break
-                while not self.stopping and time.monotonic() - t0 < self.args.interval:
+                # wait out the interval, but rest at least half of it after a
+                # slow poll, so a slow snapshot can't run back to back
+                deadline = max(t0 + self.args.interval, time.monotonic() + self.args.interval / 2)
+                while not self.stopping and time.monotonic() < deadline:
                     time.sleep(0.2)
                     if self.encoder and self.encoder.poll() is not None:
                         break   # finish promptly

@@ -539,6 +539,12 @@ function archive_teslacam_clips () {
     else
       compose_opts=("--no-compose")
     fi
+    if [ "${BMW_ARCHIVE_RAW:-true}" != "true" ]
+    then
+      # hold back raw clips of sets that aren't composed yet, rather than
+      # uploading them because a composite wasn't ready this run
+      compose_opts+=("--composites-only")
+    fi
     if ! /root/bin/bmwcam.py compose-list --root "$overlaymerged" --list "$sentrylist" \
          --out-root "$composed_root" --out-list "$composed_list" --map "$composed_map" \
          --uploaded "$composed_uploaded" --defer "$bmw_defer_list" --state /mutable/bmw_state.json \

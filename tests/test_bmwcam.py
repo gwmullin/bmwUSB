@@ -3,6 +3,7 @@
 
 Tests marked 'ffmpeg' are skipped when ffmpeg/libx265 aren't installed."""
 
+import fcntl
 import json
 import os
 import shutil
@@ -474,6 +475,79 @@ class ComposeListTest(unittest.TestCase):
         self.assertTrue(end, r.stderr[-500:])
         silence = float(end[0].split("silence_end:")[1].split()[0])
         self.assertAlmostEqual(silence, 1.0, delta=0.15)
+
+    # --composites-only (BMW_ARCHIVE_RAW=false): raw clips are only let
+    # through when their set can't be composed at all.
+
+    def test_failed_set_is_held_until_given_up(self):
+        os.environ["BMW_COMPOSE_MAX_FAILURES"] = "2"
+        rels = sorted([self.add("Front"), self.add("Rear")])
+        bmwcam.ffmpeg_caps()
+        bmwcam.FFMPEG = "false"             # every encode fails
+        self.run_list(rels, "--composites-only")
+        self.assertEqual(read_lines(self.defer), rels)      # retried next run
+        self.assertEqual(read_lines(self.map), [])
+        self.run_list(rels, "--composites-only")
+        self.assertEqual(read_lines(self.defer), [])        # given up: upload raw
+
+    def test_failed_set_is_not_held_when_raw_clips_are_uploaded(self):
+        rels = [self.add("Front"), self.add("Rear")]
+        bmwcam.ffmpeg_caps()
+        bmwcam.FFMPEG = "false"
+        self.run_list(rels)
+        self.assertEqual(read_lines(self.defer), [])
+
+    def test_set_left_over_by_time_budget_is_held(self):
+        os.makedirs(os.path.dirname(os.path.join(self.out_root, self.COMPOSITE)))
+        make_clip(os.path.join(self.out_root, self.COMPOSITE))
+        done = self.add("Front")                            # already composed
+        later = self.add("Front", stamp="09-00-00")         # needs encoding
+        self.run_list([done, later], "--composites-only", "--max-seconds", "1e-9")
+        self.assertEqual(read_lines(self.defer), [later])
+        self.assertEqual(read_lines(self.map), [f"{self.COMPOSITE}\t{done}"])
+
+    def test_set_composed_live_is_held(self):
+        os.environ["BMW_LIVE_WAIT"] = "0"
+        live_root = os.path.join(self.tmp.name, "live")
+        os.makedirs(os.path.join(live_root, "2026-10-07_08-27-18_Manual"))
+        front = self.add("Front")
+        with open(os.path.join(live_root, "2026-10-07_08-27-18_Manual", "lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)    # as bmwlive.py holds it
+            self.run_list([front], "--composites-only", "--live-root", live_root)
+        self.assertEqual(read_lines(self.defer), [front])
+        self.assertEqual(read_lines(self.map), [])
+
+    def test_cut_off_clip_is_composed(self):
+        front = self.add("Front")
+        name = "2026-10-07_08-27-18_Manual_Camera_Rear.mp4"
+        src = os.path.join(self.store, name)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=2",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-g", "25",
+                        "-movflags", "+frag_keyframe+empty_moov+default_base_moof", src], check=True)
+        with open(src, "r+b") as f:
+            f.truncate(os.path.getsize(src) * 3 // 4)     # power cut: no mfra
+        rear = f"{self.DAY}/{name}"
+        os.symlink(src, os.path.join(self.root, rear))
+        self.run_list([front, rear], "--composites-only")
+        self.assertEqual(read_lines(self.defer), sorted([front, rear]))
+        # unchanged on the next run: composed as it is, nothing uploaded raw
+        self.run_list([front, rear], "--composites-only")
+        self.assertEqual(read_lines(self.defer), [])
+        self.assertEqual(sorted(l.split("\t")[1] for l in read_lines(self.map)), sorted([front, rear]))
+
+    def test_unreadable_cut_off_clip_is_uploaded_raw(self):
+        front = self.add("Front")
+        rear = self.add("Rear", truncate=True)              # plain MP4 without its moov
+        self.run_list([front, rear], "--composites-only")
+        self.run_list([front, rear], "--composites-only")
+        self.assertEqual(read_lines(self.defer), [])
+        self.assertEqual([l.split("\t")[1] for l in read_lines(self.map)], [front])
+
+    def test_no_encoder_lets_raw_clips_through(self):
+        front = self.add("Front")
+        self.run_list([front], "--composites-only", "--no-compose")
+        self.assertEqual(read_lines(self.defer), [])
+        self.assertEqual(read_lines(self.map), [])
 
 
 if __name__ == "__main__":

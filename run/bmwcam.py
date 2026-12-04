@@ -820,6 +820,15 @@ def clip_complete(path):
     return bool(r["complete"] and (r.get("mfra") or not r["fragmented"]))
 
 
+def clip_readable(path):
+    """True if ffprobe finds a video stream in path (for a cut-off clip:
+    enough of it is left to compose)."""
+    try:
+        return bool(ffprobe(path)["width"])
+    except Exception:
+        return False
+
+
 def load_state(path):
     state = {}
     if path:
@@ -860,6 +869,15 @@ def cmd_compose_list(args):
                    earlier run are uploaded too
       --map      : "<composite>\t<source>" for each candidate in a composite
 
+    With --composites-only (BMW_ARCHIVE_RAW=false) archiveloop uploads only
+    the raw clips that aren't in --map. So a set that isn't composed for a
+    passing reason (the time budget ran out, bmwlive.py is still on it, or
+    composing failed but will be retried) has its raw clips added to
+    --defer for the next run. Raw clips are only let through when the set
+    can't be composed at all: no encoder, composing disabled, or given up
+    after BMW_COMPOSE_MAX_FAILURES. A clip cut off by a power loss is then
+    composed with the rest of its set when ffprobe can still read it.
+
     Clip sets are completed with the other cameras' files in the same folder
     under --root, even ones archived earlier, so a run that only sees some of
     a recording's cameras doesn't produce (and upload) a partial composite.
@@ -889,6 +907,10 @@ def cmd_compose_list(args):
                 "Set BMW_COMPOSE_ALLOW_SOFTWARE=true to use libx265 (slow).")
             accel = None
     composing = accel is not None
+    composites_only = args.composites_only
+    if composites_only and not composing:
+        log("BMW_ARCHIVE_RAW=false, but no composites can be built now; raw clips of sets "
+            "without a composite are uploaded instead")
 
     candidates = {}                 # rel -> Clip
     with open(args.list) as f:
@@ -915,6 +937,11 @@ def cmd_compose_list(args):
         seen = prev.get("seen", 0) + 1 if isinstance(prev, dict) and prev.get("size") == size else 1
         incomplete[rel] = {"size": size, "seen": seen}
         if seen >= wait_runs:
+            if composites_only and composing and clip_readable(c.path):
+                # raw clips aren't uploaded: compose what was recorded
+                log(f"{rel} is still unfinished at {size} bytes after {seen} run(s); "
+                    "composing it as it is")
+                continue
             abandoned.add(rel)
             log(f"{rel} is still unfinished at {size} bytes after {seen} run(s); uploading it as is")
         else:
@@ -983,12 +1010,26 @@ def cmd_compose_list(args):
     current = {s.output_relpath() for s in sets}
     failures = {k: v for k, v in state["failures"].items() if k in current and isinstance(v, int)}
     mapping = []
+
+    def hold(clipset, why):
+        """With --composites-only, keep a set's raw clips for the next run."""
+        members = sorted(c.rel for c in clipset.clips.values() if c.rel in usable)
+        if composites_only and members:
+            log(f"{clipset} {why}; holding back its {len(members)} raw clip(s) until it's composed")
+            defer.update(members)
+
+    out_of_time = False
     for s in to_compose:
-        if budget and time.monotonic() - t_start > budget:
-            log(f"compose time budget of {budget:.0f}s used up; remaining sets wait for next archive run")
-            break
         rel_out = s.output_relpath()
         out = os.path.join(args.out_root, rel_out)
+        if budget and time.monotonic() - t_start > budget and not (
+                os.path.exists(out) and clip_complete(out)):
+            # sets that are already composed are still mapped below
+            if not out_of_time:
+                log(f"compose time budget of {budget:.0f}s used up; remaining sets wait for next archive run")
+                out_of_time = True
+            hold(s, "waits for the next archive run")
+            continue
         busy = live_busy(args.live_root, s)
         if busy and not os.path.exists(out):
             # bmwlive.py is composing this one (usually only its last
@@ -1006,11 +1047,13 @@ def cmd_compose_list(args):
                 log(f"{rel_out} already composed")
             elif busy:
                 log(f"{s} is still being composed live; it goes with the next archive run")
+                hold(s, "is still being composed live")
                 continue
             elif not composing:
                 continue
             elif max_fail > 0 and nfail >= max_fail:
-                log(f"skipping {s}: failed {nfail} time(s) before")
+                log(f"skipping {s}: failed {nfail} time(s) before"
+                    + ("; uploading its raw clips instead" if composites_only else ""))
                 continue
             else:
                 compose_set(s, out, accel)
@@ -1019,6 +1062,10 @@ def cmd_compose_list(args):
         except Exception as e:  # one bad set must not stop the others
             failures[rel_out] = nfail + 1
             log(f"{e} (failure {nfail + 1}" + (f" of {max_fail})" if max_fail > 0 else ")"))
+            if max_fail <= 0 or nfail + 1 < max_fail:
+                hold(s, "will be composed again on the next run")
+            elif composites_only:
+                log(f"giving up on composing {s}; uploading its raw clips instead")
     state["failures"] = failures
 
     with open(args.map, "w") as f:
@@ -1279,6 +1326,9 @@ def main(argv=None):
     p.add_argument("--state", help="JSON file keeping counters between runs")
     p.add_argument("--no-compose", action="store_true",
                    help="only work out which clips to hold back; build no composites")
+    p.add_argument("--composites-only", action="store_true",
+                   help="raw clips aren't uploaded (BMW_ARCHIVE_RAW=false): hold back the raw "
+                        "clips of a set that isn't composed yet instead of letting them through")
     p.add_argument("--live-root", default="/backingfiles/bmw_live",
                    help="bmwlive.py spool directory; recordings it's working on are waited for")
     p.set_defaults(func=cmd_compose_list)

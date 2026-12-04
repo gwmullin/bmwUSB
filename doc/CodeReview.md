@@ -378,7 +378,9 @@ types that are `.`/`..` or contain characters outside `[A-Za-z0-9_-]`.
   `complete` before reusing an output, so interrupted runs don't upload
   broken composites.
 * With `BMW_ARCHIVE_RAW=false`, a raw clip is only marked archived after its
-  composite is recorded in `.uploaded`, and falls back to uploading raw
-  when composing is unavailable.
+  composite is recorded in `.uploaded`. `compose-list --composites-only`
+  holds back the raw clips of sets that aren't composed yet (time budget,
+  live composing, a failure that will be retried), and falls back to
+  uploading raw only when composing is unavailable or given up.
 * `bmw_probe` tolerates truncated JSONL after power loss and survives
   parse errors.

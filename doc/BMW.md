@@ -52,7 +52,8 @@ archive time as described below.
    is present, since a snapshot taken between two fragments otherwise looks
    complete. A clip still unfinished at the same size after
    `BMW_INCOMPLETE_RUNS` archive runs was cut off (for example by a power
-   loss) and is uploaded as it is.
+   loss) and is uploaded as it is (with `BMW_ARCHIVE_RAW=false` it is
+   composed with the rest of its set instead, if ffprobe can still read it).
 4. It then re-encodes each clip set that doesn't have a composite yet (most
    will already have been composed live) into a single H.265 video in
    `/backingfiles/bmw_composed/`, uploaded to
@@ -70,10 +71,13 @@ archive time as described below.
 6. Raw clips are uploaded too unless `BMW_ARCHIVE_RAW=false`. With that
    setting a raw clip that went into a composite isn't uploaded: it is
    marked archived once its composite has been uploaded, and is then deleted
-   from the car's drive when space is needed. Raw clips of a set that
-   couldn't be composed (no hardware encoder, a broken file, or given up
-   after `BMW_COMPOSE_MAX_FAILURES`) are uploaded raw instead, so they
-   aren't lost.
+   from the car's drive when space is needed. A set that isn't composed yet
+   keeps its raw clips on the car's drive for the next run: when the
+   `BMW_COMPOSE_MAX_SECONDS` budget ran out, while `bmwlive.py` is still
+   composing it, or after a failed attempt that will be retried. Only a set
+   that can't be composed at all (no hardware encoder, `BMW_COMPOSE=false`,
+   or given up after `BMW_COMPOSE_MAX_FAILURES`) has its raw clips uploaded
+   instead, so they aren't lost; the archive log says so when it happens.
 7. When space is low after archiving, archived BMW clips on the car's drive
    are deleted oldest first, like Tesla clips.
 
@@ -298,7 +302,7 @@ The live composer's settings (`BMW_LIVE*`) are in
 |---|---|---|
 | `ARCHIVE_BMWCLIPS` | `true` | Archive raw BMW clips (`BMWClips/<type>/<date>/`). |
 | `BMW_COMPOSE` | `true` | Build composites before uploading. Skipped when `ARCHIVE_SYSTEM=none`. |
-| `BMW_ARCHIVE_RAW` | `true` | `false`: upload only composites. A raw clip is marked archived once its composite is uploaded; if composing fails (or no hardware encoder), the raw clips are uploaded instead. |
+| `BMW_ARCHIVE_RAW` | `true` | `false`: upload only composites. A raw clip is marked archived once its composite is uploaded. Raw clips of a set that isn't composed yet wait for a later run; they are uploaded raw only if the set can't be composed (no hardware encoder, `BMW_COMPOSE=false`, or given up after `BMW_COMPOSE_MAX_FAILURES`). |
 | `BMW_COMPOSE_MAX_SECONDS` | `1800` | Stop starting new composites after this many seconds per archive run (`0` = no limit). Remaining sets wait for the next run. Uploads start only after composing, so this also bounds the delay before uploading. |
 | `BMW_COMPOSE_TIMEOUT` | 10x the video length, at least 300 | Seconds before a single ffmpeg run is killed (protects against a hung hardware encoder). |
 | `BMW_COMPOSE_MAX_FAILURES` | `3` | Give up composing a clip set after this many failed runs (`0` = never give up). |

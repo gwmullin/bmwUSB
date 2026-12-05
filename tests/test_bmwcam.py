@@ -747,5 +747,73 @@ class LogTest(unittest.TestCase):
         self.assertTrue(read_text(self.log).endswith("not uploaded: BMWComposed/b.mp4\n"))
 
 
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg")
+class PruneRawTest(unittest.TestCase):
+    DAY = "Manual/2026-10-07"
+
+    def setUp(self):
+        for k in list(os.environ):
+            if k.startswith("BMW_"):
+                del os.environ[k]
+        os.environ["BMW_COMPOSE_ALLOW_SOFTWARE"] = "true"
+        os.environ["BMW_COMPOSE_TILE"] = "160x90"
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.root, self.composed, self.live = (os.path.join(d, x) for x in ("cam", "composed", "live"))
+        os.makedirs(os.path.join(self.root, self.DAY))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def raw(self, cam, stamp="08-27-18", seconds=2):
+        path = os.path.join(self.root, self.DAY, f"2026-10-07_{stamp}_Manual_Camera_{cam}.mp4")
+        make_clip(path, seconds)
+        return path
+
+    def compose(self, paths):
+        s = bmwcam.group_clips(bmwcam.find_clips(paths))[0]
+        bmwcam.compose_set(s, os.path.join(self.composed, s.output_relpath()), "software")
+
+    def prune(self, *extra):
+        return bmwcam.main(["prune-raw", "--root", self.root, "--composed-root", self.composed,
+                            "--live-root", self.live, *extra])
+
+    def test_deletes_composed_sets_only(self):
+        done = [self.raw("Front"), self.raw("Rear")]
+        self.compose(done)
+        waiting = [self.raw("Front", "09-00-00"), self.raw("Rear", "09-00-00")]
+        self.prune("--dry-run")
+        self.assertTrue(all(os.path.exists(p) for p in done + waiting))
+        self.assertEqual(self.prune(), 0)
+        self.assertFalse(any(os.path.exists(p) for p in done))
+        self.assertTrue(all(os.path.exists(p) for p in waiting))
+
+    def test_keeps_set_whose_composite_is_short(self):
+        front, rear = self.raw("Front", seconds=1), self.raw("Rear", seconds=1)
+        self.compose([front, rear])
+        self.raw("Front", seconds=5)            # the car's clip is longer than what was composed
+        self.prune()
+        self.assertTrue(os.path.exists(front) and os.path.exists(rear))
+
+    def test_keeps_set_with_camera_missing_from_composite(self):
+        front = self.raw("Front")
+        self.compose([front])
+        rear = self.raw("Rear")
+        self.prune()
+        self.assertTrue(os.path.exists(front) and os.path.exists(rear))
+
+    def test_keeps_set_bmwlive_is_working_on(self):
+        paths = [self.raw("Front"), self.raw("Rear")]
+        self.compose(paths)
+        lockdir = os.path.join(self.live, "2026-10-07_08-27-18_Manual")
+        os.makedirs(lockdir)
+        with open(os.path.join(lockdir, "lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            # live_busy opens the lock separately, so it sees it held
+            self.assertTrue(bmwcam.live_busy(self.live, bmwcam.group_clips(bmwcam.find_clips(paths))[0]))
+            self.prune()
+        self.assertTrue(all(os.path.exists(p) for p in paths))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

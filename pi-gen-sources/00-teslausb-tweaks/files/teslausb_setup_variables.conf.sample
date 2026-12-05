@@ -106,6 +106,12 @@ export SHARE_PASSWORD='password'
 # raw footage: a raw clip then counts as archived once its composite is
 # uploaded.
 #export BMW_ARCHIVE_RAW=false            # upload only composites, not raw clips
+#
+# Delete each recording's raw clips from the car's drive once its composite is
+# done (checked at every boot, while the car doesn't have the drive). The
+# composites on the device are then the only copy. Ignored while raw clips are
+# uploaded (an archive system with BMW_ARCHIVE_RAW=true).
+#export BMW_DELETE_RAW=true
 #export BMW_COMPOSE_ALLOW_SOFTWARE=true
 #export BMW_COMPOSE_LAYOUT="Front,Rear;Left,Right"   # 2x2 order, row by row
 #export BMW_COMPOSE_TILE=960x540         # per-camera tile size, or "native"

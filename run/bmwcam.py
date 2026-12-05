@@ -1248,6 +1248,101 @@ def cmd_compose_list(args):
     return 0
 
 
+def composite_cameras(path):
+    """Cameras a composite was built from, from the comment bmwcam writes
+    into it, or None if it can't be read."""
+    try:
+        out = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json",
+                              "-show_entries", "format_tags=comment", path],
+                             capture_output=True, text=True, timeout=60)
+        comment = json.loads(out.stdout or "{}").get("format", {}).get("tags", {}).get("comment", "")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    m = re.search(r"cameras=([A-Za-z,]+)", comment or "")
+    return set(m.group(1).split(",")) if m else None
+
+
+def clip_duration(path):
+    """Length of a raw clip in seconds (from its MP4 boxes, else ffprobe),
+    or None if it can't be told."""
+    try:
+        dur = inspect_mp4(path).get("duration_s")
+    except Exception:
+        dur = None
+    if not dur:
+        dur = ffprobe(path).get("duration")
+    return dur or None
+
+
+def cmd_prune_raw(args):
+    """Delete raw clips from the car's drive once their composite is done
+    (BMW_DELETE_RAW=true).
+
+    archiveloop runs this while the drive is mounted and taken away from the
+    car (the car caches the FAT, so files can't be deleted under it). A clip
+    set's raw files are deleted only when its composite in --composed-root
+    is a finished MP4 that bmwlive.py isn't working on, was built from every
+    camera of the set, and is as long as each camera's clip (within
+    --tolerance seconds). So a composite made from a camera that was cut
+    short (an I/O error while the car was recording, say) leaves that set's
+    raw clips alone.
+    """
+    tol = args.tolerance if args.tolerance is not None else _env_number("BMW_DELETE_RAW_TOLERANCE", 2)
+    clips = find_clips([args.root])
+    sets = group_clips(clips, _env_number("BMW_GROUP_TOLERANCE", 2))
+    deleted = kept = 0
+    freed = 0
+    for s in sets:
+        rel_out = s.output_relpath()
+        out = os.path.join(args.composed_root, rel_out)
+        why = None
+        if not os.path.exists(out):
+            why = "no composite"
+        elif live_busy(args.live_root, s):
+            why = "bmwlive.py is still composing it"
+        elif not clip_complete(out):
+            why = "composite isn't finished"
+        else:
+            cams = composite_cameras(out)
+            comp_dur = ffprobe(out).get("duration")
+            if cams is None or not comp_dur:
+                why = "can't read the composite's cameras or length"
+            elif not set(s.cameras) <= cams:
+                why = f"composite lacks {'+'.join(c for c in s.cameras if c not in cams)}"
+            else:
+                for cam in s.cameras:
+                    dur = clip_duration(s.clips[cam].path)
+                    if dur is None:
+                        why = f"can't tell how long the {cam} clip is"
+                        break
+                    if comp_dur + tol < dur + s.offset(cam):
+                        why = (f"composite is {comp_dur:.1f}s, shorter than the "
+                               f"{cam} clip ({dur + s.offset(cam):.1f}s)")
+                        break
+        if why:
+            kept += 1
+            if why != "no composite":
+                log(f"keeping raw clips of {s}: {why}")
+            else:
+                detail(f"keeping raw clips of {s}: {why}")
+            continue
+        for cam in s.cameras:
+            path = s.clips[cam].path
+            try:
+                size = os.path.getsize(path)
+                if not args.dry_run:
+                    os.unlink(path)
+            except OSError as e:
+                log(f"couldn't delete {path}: {e}")
+                continue
+            deleted += 1
+            freed += size
+            detail(f"{'would delete' if args.dry_run else 'deleted'} {os.path.relpath(path, args.root)}")
+    log(f"{'would delete' if args.dry_run else 'deleted'} {deleted} raw clip file(s) "
+        f"({mb(freed)}) whose composite is done; {kept} clip set(s) kept")
+    return 0
+
+
 def bmwlive_running():
     """True if a 'bmwlive.py run' process exists (without touching its lock,
     which would make a starting bmwlive.py think another one is running)."""
@@ -1650,6 +1745,15 @@ def main(argv=None):
     p.add_argument("--live-root", default="/backingfiles/bmw_live",
                    help="bmwlive.py spool directory; recordings it's working on are waited for")
     p.set_defaults(func=cmd_compose_list)
+
+    p = sub.add_parser("prune-raw", help="delete raw clips whose composite is done (BMW_DELETE_RAW)")
+    p.add_argument("--root", required=True, help="the car's drive, mounted")
+    p.add_argument("--composed-root", default="/backingfiles/bmw_composed")
+    p.add_argument("--live-root", default="/backingfiles/bmw_live")
+    p.add_argument("--tolerance", type=float,
+                   help="seconds a composite may be shorter than a clip (default BMW_DELETE_RAW_TOLERANCE or 2)")
+    p.add_argument("-n", "--dry-run", action="store_true")
+    p.set_defaults(func=cmd_prune_raw)
 
     p = sub.add_parser("weblist", help="JSON list of recordings for the web viewer")
     p.add_argument("--root", default="/mutable/TeslaCam", help="folder holding BMWClips/")

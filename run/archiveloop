@@ -389,6 +389,20 @@ function cam_trim_is_due {
   (( $(date +%s) - last >= CAM_TRIM_INTERVAL )) || (( $(date +%s) < last ))
 }
 
+# BMW_DELETE_RAW=true: delete raw BMW clips from the car's drive once their
+# composite is done, whenever the drive is cleaned (at boot, and after an
+# archive run that needs space). Not while raw clips are still uploaded
+# (an archive system with BMW_ARCHIVE_RAW=true), since they'd be gone first.
+function raw_bmw_clips_can_be_deleted {
+  [ "${BMW_DELETE_RAW:-false}" = "true" ] || return 1
+  [ -x /root/bin/bmwcam.py ] || return 1
+  if [ "${ARCHIVE_SYSTEM:-none}" != "none" ] && [ "${BMW_ARCHIVE_RAW:-true}" = "true" ]
+  then
+    log "BMW_DELETE_RAW=true is ignored while BMW_ARCHIVE_RAW=true uploads raw clips"
+    return 1
+  fi
+}
+
 function clean_cam_mount {
 
   local mode="${1:-}"
@@ -433,6 +447,12 @@ function clean_cam_mount {
 
   # Delete short recordings
   (cd "${CAM_MOUNT}"; find . -type f -name \*.mp4 -size -100000c -printf '%P\n' ) | xargs rm -rf
+
+  if raw_bmw_clips_can_be_deleted
+  then
+    /root/bin/bmwcam.py prune-raw --root "$CAM_MOUNT" >> "$LOG_FILE" 2>&1 ||
+      logboth "deleting composed raw BMW clips failed"
+  fi
 
   if [ "$mode" = "freespace" ]
   then

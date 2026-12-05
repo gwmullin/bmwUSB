@@ -130,7 +130,7 @@ runs, reads the config through `envsetup.sh`, and starts background helpers:
 Then the main sequence:
 
 1. Run `fsck` on every drive image and delete files that fsck recovered and
-   recordings under 100 KB (`clean_cam_mount boot`). The image is trimmed
+   recordings under 100 KB (`clean_cam_mount boot`). With `BMW_DELETE_RAW=true`, raw BMW clips whose composite is done are deleted here too. The image is trimmed
    here only if the last trim was more than `CAM_TRIM_INTERVAL` seconds ago
    (default a day), so the car isn't kept waiting for it on every boot.
 2. Present the drives to the car (`enable_gadget.sh`) as early as possible.
@@ -334,7 +334,7 @@ The most important variables:
 | Storage | `CAM_SIZE`, `MUSIC_SIZE`, `LIGHTSHOW_SIZE`, `BOOMBOX_SIZE`, `DATA_DRIVE`, `USE_EXFAT` |
 | Archive | `ARCHIVE_SYSTEM`, `ARCHIVE_SERVER`, `SHARE_NAME`, `SHARE_USER`, `SHARE_PASSWORD`, `RSYNC_*`, `RCLONE_*`, `ARCHIVE_DELAY`, `SNAPSHOT_INTERVAL`, `SNAPSHOT_MODE` |
 | What to archive | `ARCHIVE_SAVEDCLIPS`, `ARCHIVE_SENTRYCLIPS`, `ARCHIVE_RECENTCLIPS`, `ARCHIVE_TRACKMODECLIPS`, `ARCHIVE_BMWCLIPS` |
-| BMW | `BMW_COMPOSE`, `BMW_ARCHIVE_RAW`, `BMW_COMPOSE_*`, `BMW_PROBE*` (see [BMW.md](BMW.md)) |
+| BMW | `BMW_COMPOSE`, `BMW_ARCHIVE_RAW`, `BMW_DELETE_RAW`, `BMW_COMPOSE_*`, `BMW_PROBE*` (see [BMW.md](BMW.md)) |
 | Web/remote access | `WEB_USERNAME`, `WEB_PASSWORD` (the web UI is always installed), `SAMBA_ENABLED`, `SSH_ROOT_PUBLIC_KEY`, `SSH_DISABLE_PASSWORD_AUTHENTICATION` |
 | Notifications | `<SERVICE>_ENABLED` plus that service's keys, `NOTIFICATION_TITLE` |
 | Tuning | `CPU_GOVERNOR`, `DIRTY_BACKGROUND_BYTES`, `DIRTY_RATIO`, `TEMPERATURE_*` |

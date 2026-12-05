@@ -257,12 +257,21 @@ class EndToEndTest(unittest.TestCase):
                     daemon.kill()
             self.assertEqual(daemon.returncode, 0, out)
             self.assertLess(time.monotonic() - finished, 30, out)
-            found = [os.path.join(dp, f) for dp, _, fs in os.walk(composed) for f in fs]
+            found = [os.path.join(dp, f) for dp, _, fs in os.walk(composed) for f in fs if f.endswith(".mp4")]
             self.assertEqual(len(found), 1, out)
             r = bmwcam.inspect_mp4(found[0])
             self.assertTrue(r["complete"])
             self.assertAlmostEqual(r["duration_s"], 8.0, delta=0.5)
             self.assertEqual(os.listdir(live), [".lock"])        # spools cleaned up
+            # every camera went in whole, so BMW_DELETE_RAW deletes all the raw files
+            rel = os.path.relpath(found[0], composed)
+            self.assertEqual(sorted(bmwcam.read_sources(composed, rel)), ["Front", "Left", "Rear", "Right"])
+            raws = bmwcam.find_clips([cam])
+            self.assertEqual(len(raws), 4)
+            subprocess.run([sys.executable, "-I", os.path.join(HERE, "..", "run", "bmwcam.py"), "prune-raw",
+                            "--root", cam, "--composed-root", composed, "--live-root", live],
+                           env=env, check=True, capture_output=True)
+            self.assertEqual(bmwcam.find_clips([cam]), [])
 
 
 if __name__ == "__main__":

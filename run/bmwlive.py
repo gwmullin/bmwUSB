@@ -663,6 +663,14 @@ class Live:
             return
         final = self.composite_path(cs)
         os.makedirs(os.path.dirname(final), exist_ok=True)
+        # what went in, per camera, so BMW_DELETE_RAW only deletes a raw file
+        # the composite has all of (the spool is a byte-for-byte prefix of it)
+        try:
+            bmwcam.write_sources(self.composed_root, cs.output_relpath(),
+                                 {cam: (os.path.basename(rec.spool(cam)), os.path.getsize(rec.spool(cam)))
+                                  for cam in cs.cameras})
+        except OSError as e:
+            log(f"{rec.key}: couldn't record what went into the composite: {e}")
         os.replace(enc.out, final)
         took = time.monotonic() - enc.started
         log(f"{rec.key}: composed {got:.1f}s of video live -> {os.path.relpath(final, self.composed_root)} "

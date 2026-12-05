@@ -770,9 +770,16 @@ class PruneRawTest(unittest.TestCase):
         make_clip(path, seconds)
         return path
 
-    def compose(self, paths):
+    def compose(self, paths, record=True, used=None):
+        """Compose like bmwlive/compose-list and record the sources;
+        used: camera -> bytes that went in, if not the whole file."""
         s = bmwcam.group_clips(bmwcam.find_clips(paths))[0]
         bmwcam.compose_set(s, os.path.join(self.composed, s.output_relpath()), "software")
+        if record:
+            bmwcam.write_sources(self.composed, s.output_relpath(), {
+                c.camera: (os.path.basename(c.path), (used or {}).get(c.camera, os.path.getsize(c.path)))
+                for c in s.clips.values()})
+        return s
 
     def prune(self, *extra):
         return bmwcam.main(["prune-raw", "--root", self.root, "--composed-root", self.composed,
@@ -788,32 +795,65 @@ class PruneRawTest(unittest.TestCase):
         self.assertFalse(any(os.path.exists(p) for p in done))
         self.assertTrue(all(os.path.exists(p) for p in waiting))
 
-    def test_keeps_set_whose_composite_is_short(self):
+    def test_keeps_camera_cut_short_in_composite(self):
+        # bmwlive lost the Front camera part way (I/O error): the composite
+        # is full length, but has only part of Front
+        front, rear = self.raw("Front"), self.raw("Rear")
+        self.compose([front, rear], used={"Front": os.path.getsize(front) // 2})
+        self.prune()
+        self.assertTrue(os.path.exists(front))
+        self.assertFalse(os.path.exists(rear))
+
+    def test_keeps_file_that_grew_after_composing(self):
         front, rear = self.raw("Front", seconds=1), self.raw("Rear", seconds=1)
         self.compose([front, rear])
-        self.raw("Front", seconds=5)            # the car's clip is longer than what was composed
+        self.raw("Front", seconds=5)            # the car's file is now bigger than what went in
         self.prune()
-        self.assertTrue(os.path.exists(front) and os.path.exists(rear))
+        self.assertTrue(os.path.exists(front))
+        self.assertFalse(os.path.exists(rear))
 
-    def test_keeps_set_with_camera_missing_from_composite(self):
+    def test_keeps_camera_missing_from_composite(self):
         front = self.raw("Front")
         self.compose([front])
         rear = self.raw("Rear")
         self.prune()
-        self.assertTrue(os.path.exists(front) and os.path.exists(rear))
+        self.assertFalse(os.path.exists(front))
+        self.assertTrue(os.path.exists(rear))
+
+    def test_keeps_set_without_sources_record(self):
+        paths = [self.raw("Front"), self.raw("Rear")]
+        self.compose(paths, record=False)
+        self.prune()
+        self.assertTrue(all(os.path.exists(p) for p in paths))
 
     def test_keeps_set_bmwlive_is_working_on(self):
         paths = [self.raw("Front"), self.raw("Rear")]
-        self.compose(paths)
+        s = self.compose(paths)
         lockdir = os.path.join(self.live, "2026-10-07_08-27-18_Manual")
         os.makedirs(lockdir)
         with open(os.path.join(lockdir, "lock"), "w") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             # live_busy opens the lock separately, so it sees it held
-            self.assertTrue(bmwcam.live_busy(self.live, bmwcam.group_clips(bmwcam.find_clips(paths))[0]))
+            self.assertTrue(bmwcam.live_busy(self.live, s))
             self.prune()
         self.assertTrue(all(os.path.exists(p) for p in paths))
 
+    def test_compose_list_records_sources(self):
+        paths = [self.raw("Front"), self.raw("Rear")]
+        lst = os.path.join(self.tmp.name, "list")
+        with open(lst, "w") as f:
+            for p in paths:
+                f.write(os.path.relpath(p, self.root) + "\n")
+        t = self.tmp.name
+        bmwcam.main(["compose-list", "--root", self.root, "--list", lst, "--out-root", self.composed,
+                     "--out-list", os.path.join(t, "outlist"), "--map", os.path.join(t, "map"),
+                     "--live-root", self.live, "--accel", "software"])
+        rel = "BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4"
+        self.assertEqual(bmwcam.read_sources(self.composed, rel),
+                         {"Front": {"name": os.path.basename(paths[0]), "bytes": os.path.getsize(paths[0])},
+                          "Rear": {"name": os.path.basename(paths[1]), "bytes": os.path.getsize(paths[1])}})
+        self.prune()
+        self.assertFalse(any(os.path.exists(p) for p in paths))
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

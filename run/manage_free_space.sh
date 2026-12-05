@@ -65,8 +65,8 @@ function delete_oldest_composite {
     bmwlog freespace "WARNING: low space, deleting BMW composite $victim ($((size / 1000000)) MB)," \
       "which hasn't been uploaded"
   fi
-  rm -f "$composed_root/$victim"
-  find "$composed_root/BMWComposed" -mindepth 1 -type d -empty -delete 2> /dev/null || true
+  rm -f "$composed_root/$victim" "$composed_root/.sources/$victim.json"
+  find "$composed_root/BMWComposed" "$composed_root/.sources" -mindepth 1 -type d -empty -delete 2> /dev/null || true
 }
 
 function manage_free_space {

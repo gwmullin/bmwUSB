@@ -66,6 +66,7 @@ EXIT_UNAVAILABLE = 3    # archiveloop doesn't restart bmwlive after this
 KEY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_.+$")
 COPY_CHUNK = 4 * 1024 * 1024
 FAKE_HWCLOCK_DATA = "/etc/fake-hwclock.data"
+CLOCK_SAVE_SECONDS = 60     # save the clock this often while a recording is being handled
 
 
 PLAIN_LOG = False      # --plain: archiveloop adds its own timestamps
@@ -131,6 +132,38 @@ def sync_clock(start, tolerance=None, data_file=None, run=subprocess.run):
     log(f"time updated from the car's new recording: clock was {old}, set to "
         f"{start:%Y-%m-%d %H:%M:%S} ({'+' if off > 0 else '-'}{abs(off):.0f}s, via {cmd[0]})")
     return off
+
+
+def save_clock(data_file=None, now=None):
+    """Write the current time to fake-hwclock's data file, so a power cut
+    doesn't set the clock back to when it was last saved (the board has no
+    real-time clock and fake-hwclock otherwise only saves at shutdown).
+    Never moves the saved time backwards. Returns True if it wrote."""
+    # /etc/fake-hwclock.data is a link into /mutable on a read-only root
+    data_file = os.path.realpath(data_file or FAKE_HWCLOCK_DATA)
+    now = time.time() if now is None else now
+    try:
+        with open(data_file) as f:
+            saved = datetime.datetime.strptime(f.read().strip(), "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        if saved >= now:
+            return False
+    except (OSError, ValueError):
+        pass    # missing or unreadable: write a fresh one
+    utc = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+    tmp = f"{data_file}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w") as f:
+            f.write(utc.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+        os.replace(tmp, data_file)
+    except OSError as e:
+        detail(f"couldn't save the clock to {data_file}: {e}")
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+    return True
 
 
 def board_temp():
@@ -493,6 +526,9 @@ class Live:
         self.slow_reported = 0.0
         # set the clock from new recordings' names (not for --dir testing)
         self.set_clock = not args.dir and bmwcam.env("BMW_SET_CLOCK", "true") == "true"
+        # and keep fake-hwclock's saved time current while recordings are handled
+        self.keep_clock = self.set_clock and shutil.which("fake-hwclock") is not None
+        self.clock_saved = 0.0
         try:
             self.accel = bmwcam.choose_accel(args.accel)
         except RuntimeError as e:
@@ -700,6 +736,10 @@ class Live:
                 except (OSError, RuntimeError, subprocess.SubprocessError) as e:
                     log(f"poll failed: {e}")
                 self.schedule()
+                if self.keep_clock and not self.idle() and \
+                        time.monotonic() - self.clock_saved >= CLOCK_SAVE_SECONDS:
+                    self.clock_saved = time.monotonic()
+                    save_clock()
                 if self.args.once and self.idle() and self.handled:
                     break
                 if self.args.duration and time.monotonic() - started > self.args.duration:

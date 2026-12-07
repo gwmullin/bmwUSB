@@ -232,6 +232,51 @@ class ClockTest(unittest.TestCase):
                                             run=self.run_stub(rc=1)), 0)
 
 
+class SaveClockTest(unittest.TestCase):
+    """save_clock() keeps fake-hwclock's saved time current."""
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.real = os.path.join(self.d.name, "real.data")
+        self.data = os.path.join(self.d.name, "fake-hwclock.data")
+        os.symlink(self.real, self.data)        # like /etc -> /mutable/etc
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def write(self, stamp):
+        with open(self.real, "w") as f:
+            f.write(stamp + "\n")
+
+    def read(self):
+        return open(self.real).read()
+
+    def test_advances_saved_time_through_symlink(self):
+        self.write("2026-12-06 22:19:09")
+        now = datetime.datetime(2026, 12, 6, 22, 27, 10, tzinfo=datetime.timezone.utc).timestamp()
+        self.assertTrue(bmwlive.save_clock(self.data, now=now))
+        self.assertEqual(self.read(), "2026-12-06 22:27:10\n")
+        self.assertTrue(os.path.islink(self.data))
+        self.assertEqual(sorted(os.listdir(self.d.name)), ["fake-hwclock.data", "real.data"])
+
+    def test_never_moves_saved_time_back(self):
+        self.write("2026-12-06 22:19:09")
+        now = datetime.datetime(2026, 12, 6, 22, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+        self.assertFalse(bmwlive.save_clock(self.data, now=now))
+        self.assertEqual(self.read(), "2026-12-06 22:19:09\n")
+
+    def test_writes_when_missing_or_garbled(self):
+        now = datetime.datetime(2026, 12, 6, 22, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+        self.assertTrue(bmwlive.save_clock(self.data, now=now))
+        self.assertEqual(self.read(), "2026-12-06 22:00:00\n")
+        self.write("garbage")
+        self.assertTrue(bmwlive.save_clock(self.data, now=now))
+        self.assertEqual(self.read(), "2026-12-06 22:00:00\n")
+
+    def test_unwritable_is_logged_not_raised(self):
+        self.assertFalse(bmwlive.save_clock(os.path.join(self.d.name, "no", "such", "file")))
+
+
 class EndToEndTest(unittest.TestCase):
     """A car-like recording, written in bursts, is composed while it's written."""
 

@@ -119,6 +119,13 @@ time, so set `TIME_ZONE` to match. Each reset is noted in `bmw.log` and
 `archiveloop.log` as "time updated from the car's new recording", with the
 old time and how far the clock moved.
 
+The board has no real-time clock, and fake-hwclock otherwise only saves the
+time at a clean shutdown, so after a power cut the clock would come back at
+the last time it was set. While bmwlive is tracking or composing a recording
+it therefore also writes the current time to `/etc/fake-hwclock.data` once a
+minute (never moving the saved time backwards), so a power cut at the end of
+a drive costs at most a minute.
+
 The composite settings (`BMW_COMPOSE_LAYOUT`, `BMW_COMPOSE_TILE`,
 `BMW_COMPOSE_BITRATE`, ...) apply to live composites too.
 

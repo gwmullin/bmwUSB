@@ -1,6 +1,6 @@
 #!/bin/bash
 
-VIN=$(sudo grep "^export TESLA_BLE_VIN=" /root/teslausb_setup_variables.conf | cut -d'=' -f2- | head -n 1 | tr -cd '[:alnum:]')
+VIN=$(sudo grep "^export TESLA_BLE_VIN=" /root/dashcam-usb_setup_variables.conf | cut -d'=' -f2- | head -n 1 | tr -cd '[:alnum:]')
 
 message=$(sudo /root/bin/tesla-control -ble -vin "${VIN^^}" add-key-request /root/.ble/key_public.pem owner cloud_key 2>&1)
 result=$?

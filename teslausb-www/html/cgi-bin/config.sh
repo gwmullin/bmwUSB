@@ -10,7 +10,7 @@ function exists(){
 }
 
 function configured(){
-  if sudo -n grep -q "^export $1=" /root/teslausb_setup_variables.conf 2>/dev/null
+  if sudo -n grep -q "^export $1=" /root/dashcam-usb_setup_variables.conf 2>/dev/null
   then
     echo -n yes
   else

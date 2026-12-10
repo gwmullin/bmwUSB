@@ -18,26 +18,32 @@ then
   printf "My IP address is %s\n" "$_IP"
 fi
 
-if [ ! -L /teslausb ]
-then
-  rm -rf /teslausb
-  if [ -d /boot/firmware ] && findmnt --fstab /boot/firmware &> /dev/null
+# /dashcam-usb links to the boot partition; /teslausb is its name from before
+# the project was renamed, kept for older scripts. Setup normally creates both;
+# this covers a fresh image, whose root partition is still writable.
+for bootlink in /dashcam-usb /teslausb
+do
+  if [ ! -L "$bootlink" ]
   then
-    ln -s /boot/firmware /teslausb
-  else
-    ln -s /boot /teslausb
+    rm -rf "$bootlink" || true
+    if [ -d /boot/firmware ] && findmnt --fstab /boot/firmware &> /dev/null
+    then
+      ln -s /boot/firmware "$bootlink" || true
+    else
+      ln -s /boot "$bootlink" || true
+    fi
   fi
-fi
+done
 
-if [ -f /teslausb/run_once ]
+if [ -f /dashcam-usb/run_once ]
 then
-  cp /teslausb/run_once /tmp/
+  cp /dashcam-usb/run_once /tmp/
   chmod +x /tmp/run_once
   /tmp/run_once || echo "run_once failed"
-  mv /teslausb/run_once /teslausb/ran_once || true
+  mv /dashcam-usb/run_once /dashcam-usb/ran_once || true
 fi
 
-SETUP_LOGFILE=/teslausb/teslausb-headless-setup.log
+SETUP_LOGFILE=/dashcam-usb/dashcam-usb-headless-setup.log
 
 function write_all_leds {
   for led in /sys/class/leds/*
@@ -71,7 +77,7 @@ function get_script () {
 
   IFS=". " read -r start_time _ < /proc/uptime
 
-  while ! curl -o "$local_path/$name" https://raw.githubusercontent.com/"$REPO"/"${REPO_NAME:-teslausb}"/"$BRANCH"/"$remote_path"/"$name"
+  while ! curl -o "$local_path/$name" https://raw.githubusercontent.com/"$REPO"/"${REPO_NAME:-bmwUSB}"/"$BRANCH"/"$remote_path"/"$name"
   do
     setup_progress "get_script failed, retrying"
     sntp -S time.google.com || true
@@ -106,7 +112,7 @@ function enable_wifi () {
   setup_progress "Detecting whether to configure wifi"
   if [[ -n "$SSID" ]] && [[ -n "$WIFIPASS" ]]
   then
-    if [ ! -e /teslausb/WIFI_ENABLED ]
+    if [ ! -e /dashcam-usb/WIFI_ENABLED ]
     then
       if [ -x /root/bin/remountfs_rw ]
       then
@@ -123,18 +129,19 @@ function enable_wifi () {
         fi
       else
         setup_progress "Configuring wpa_supplicant"
-        cp /teslausb/wpa_supplicant.conf.sample /teslausb/wpa_supplicant.conf
-        sed -i -e "sTEMPSSID${SSID}g" /teslausb/wpa_supplicant.conf
-        sed -i -e "sTEMPPASS${WIFIPASS}g" /teslausb/wpa_supplicant.conf
-        cp /teslausb/wpa_supplicant.conf /etc/wpa_supplicant/wpa_supplicant.conf
+        cp /dashcam-usb/wpa_supplicant.conf.sample /dashcam-usb/wpa_supplicant.conf
+        sed -i -e "sTEMPSSID${SSID}g" /dashcam-usb/wpa_supplicant.conf
+        sed -i -e "sTEMPPASS${WIFIPASS}g" /dashcam-usb/wpa_supplicant.conf
+        cp /dashcam-usb/wpa_supplicant.conf /etc/wpa_supplicant/wpa_supplicant.conf
       fi
 
       # set the host name now if possible, so it's effective immediately after the reboot
       local old_host_name
       old_host_name=$(cat /etc/hostname)
-      if [[ -n "$TESLAUSB_HOSTNAME" ]] && [[ "$TESLAUSB_HOSTNAME" != "$old_host_name" ]]
+      # (TESLAUSB_HOSTNAME is its name from before the rename)
+      local new_host_name="${DASHCAM_USB_HOSTNAME:-${TESLAUSB_HOSTNAME:-dashcam-usb}}"
+      if [[ "$new_host_name" != "$old_host_name" ]]
       then
-        local new_host_name="$TESLAUSB_HOSTNAME"
         sed -i -e "s/$old_host_name/$new_host_name/g" /etc/hosts
         sed -i -e "s/$old_host_name/$new_host_name/g" /etc/hostname
       fi
@@ -146,7 +153,7 @@ function enable_wifi () {
       done
       systemctl enable ssh
 
-      touch /teslausb/WIFI_ENABLED
+      touch /dashcam-usb/WIFI_ENABLED
       setup_progress "Rebooting..."
       exec reboot
     fi
@@ -172,19 +179,32 @@ EOF
   source "$1"
 }
 
-if [ -e "/teslausb/teslausb_setup_variables.conf" ]
-then
-  if [ -e /root/bin/remountfs_rw ]
+# The setup variables file, as put on the boot partition for the first boot.
+# teslausb_setup_variables.conf is its name from before the project was
+# renamed, and is still accepted.
+SETUP_VARIABLES_FILE=/root/dashcam-usb_setup_variables.conf
+for conf in dashcam-usb_setup_variables.conf teslausb_setup_variables.conf
+do
+  if [ -e "/dashcam-usb/$conf" ]
   then
-    /root/bin/remountfs_rw
+    if [ -e /root/bin/remountfs_rw ]
+    then
+      /root/bin/remountfs_rw
+    fi
+    mv "/dashcam-usb/$conf" "$SETUP_VARIABLES_FILE"
+    dos2unix "$SETUP_VARIABLES_FILE"
+    break
   fi
-  mv /teslausb/teslausb_setup_variables.conf /root/
-  dos2unix /root/teslausb_setup_variables.conf
-fi
-if [ -e "/root/teslausb_setup_variables.conf" ]
+done
+if [ ! -e "$SETUP_VARIABLES_FILE" ] && [ -e /root/teslausb_setup_variables.conf ]
 then
-  safesource /root/teslausb_setup_variables.conf
-elif [ -e "/teslausb/teslausb_setup_variables.conf.sample" ]
+  SETUP_VARIABLES_FILE=/root/teslausb_setup_variables.conf
+fi
+if [ -e "$SETUP_VARIABLES_FILE" ]
+then
+  safesource "$SETUP_VARIABLES_FILE"
+elif [ -e "/dashcam-usb/dashcam-usb_setup_variables.conf.sample" ] ||
+     [ -e "/dashcam-usb/teslausb_setup_variables.conf.sample" ]
 then
   setup_progress "no config file found, but sample file is present."
 else
@@ -197,20 +217,21 @@ enable_wifi
 
 # This begins the Headless Setup loop
 # If the FINISHED file does not exist then we start setup. Otherwise passes on to normal loop
-if [ ! -e "/teslausb/TESLAUSB_SETUP_FINISHED" ]
+# (TESLAUSB_SETUP_FINISHED is the marker's name from before the rename)
+if [ ! -e "/dashcam-usb/DASHCAM_USB_SETUP_FINISHED" ] && [ ! -e "/dashcam-usb/TESLAUSB_SETUP_FINISHED" ]
 then
   if [ -e /root/bin/remountfs_rw ]
   then
     /root/bin/remountfs_rw
   fi
-  touch "/teslausb/TESLAUSB_SETUP_STARTED"
+  touch "/dashcam-usb/DASHCAM_USB_SETUP_STARTED"
 
-  if [ -e "/root/teslausb_setup_variables.conf" ]
+  if [ -e "$SETUP_VARIABLES_FILE" ]
   then
-    source "/root/teslausb_setup_variables.conf"
+    source "$SETUP_VARIABLES_FILE"
   else
     # No conf file found, can't complete setup
-    setup_progress "Setup appears not to have completed, but you didn't provide a teslausb_setup_variables.conf."
+    setup_progress "Setup appears not to have completed, but you didn't provide a dashcam-usb_setup_variables.conf."
   fi
 
   # Make the bin dir if needed to grab the setup script into it and persist
@@ -219,13 +240,13 @@ then
     mkdir "/root/bin"
   fi
 
-  if [ ! -e "/root/bin/setup-teslausb" ]
+  if [ ! -e "/root/bin/setup-dashcam-usb" ]
   then
-    REPO=${REPO:-marcone}
+    REPO=${REPO:-gwmullin}
     BRANCH=${BRANCH:-main-dev}
     # Script doesn't exist, grab it.
     setup_progress "Grabbing main setup file."
-    if ! get_script /root/bin setup-teslausb setup/pi
+    if ! get_script /root/bin setup-dashcam-usb setup/pi
     then
       setup_progress "Failed to retrieve setup script. Check network settings."
       error_strobe &
@@ -236,7 +257,7 @@ then
   setup_progress "Starting setup."
 
   # Start setup. This should take us all the way through to reboot
-  if ! /root/bin/setup-teslausb
+  if ! /root/bin/setup-dashcam-usb
   then
     error_strobe &
     exit 0
@@ -246,7 +267,7 @@ then
   exec reboot
 fi
 
-# we're done. If setup completed successfully, teslausb will have been
+# we're done. If setup completed successfully, dashcam-usb will have been
 # started as a systemd service at this point
 
 exit 0

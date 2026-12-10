@@ -6,17 +6,48 @@ then
   exit 1
 fi
 
-if [ ! -L /teslausb ]
-then
-  mount / -o remount,rw
-  rm -rf /teslausb
-  if [ -d /boot/firmware ] && findmnt --fstab /boot/firmware &> /dev/null
+# This project used to be called teslausb. Boards set up before the rename
+# keep working: the old names below are still read when the new ones are
+# missing, and setup-dashcam-usb moves a board over to the new names (see
+# migrate_from_teslausb there).
+
+# /dashcam-usb links to the boot partition. /teslausb is the old name of the
+# same link, kept for scripts and habits that still use it.
+for bootlink in /dashcam-usb /teslausb
+do
+  if [ ! -L "$bootlink" ]
   then
-    ln -s /boot/firmware /teslausb
-  else
-    ln -s /boot /teslausb
+    mount / -o remount,rw
+    rm -rf "$bootlink"
+    if [ -d /boot/firmware ] && findmnt --fstab /boot/firmware &> /dev/null
+    then
+      ln -s /boot/firmware "$bootlink"
+    else
+      ln -s /boot "$bootlink"
+    fi
   fi
-fi
+done
+unset bootlink
+
+SETUP_VARIABLES_FILE=/root/dashcam-usb_setup_variables.conf
+OLD_SETUP_VARIABLES_FILE=/root/teslausb_setup_variables.conf
+
+# Print the setup variables file to read: the new name, or the old one on a
+# board that hasn't been moved over yet.
+function setup_variables_file {
+  if [ ! -e "$SETUP_VARIABLES_FILE" ] && [ -e "$OLD_SETUP_VARIABLES_FILE" ]
+  then
+    echo "$OLD_SETUP_VARIABLES_FILE"
+  else
+    echo "$SETUP_VARIABLES_FILE"
+  fi
+}
+
+# Setup state markers on the boot partition (STARTED, FINISHED, FAILED).
+# They used to be called TESLAUSB_SETUP_*; either name counts.
+function setup_marker_exists {
+  [ -e "/dashcam-usb/DASHCAM_USB_SETUP_$1" ] || [ -e "/dashcam-usb/TESLAUSB_SETUP_$1" ]
+}
 
 function safesource {
   cat <<EOF > /tmp/checksetupconf
@@ -43,7 +74,8 @@ EOF
 function read_setup_variables {
   if [ -z "${setup_file+x}" ]
   then
-    local -r setup_file=/root/teslausb_setup_variables.conf
+    local setup_file
+    setup_file=$(setup_variables_file)
   fi
   if [ -e $setup_file ]
   then
@@ -91,6 +123,7 @@ function read_setup_variables {
   newnamefor[aws_access_key_id]=AWS_ACCESS_KEY_ID
   newnamefor[aws_secret_key]=AWS_SECRET_ACCESS_KEY
   newnamefor[aws_sns_topic_arn]=AWS_SNS_TOPIC_ARN
+  newnamefor[TESLAUSB_HOSTNAME]=DASHCAM_USB_HOSTNAME
 
   local oldname
   for oldname in "${!newnamefor[@]}"
@@ -121,8 +154,19 @@ function read_setup_variables {
   fi
   CONFIGURE_ARCHIVING=${CONFIGURE_ARCHIVING:-true}
   UPGRADE_PACKAGES=${UPGRADE_PACKAGES:-false}
-  export TESLAUSB_HOSTNAME=${TESLAUSB_HOSTNAME:-teslausb}
-  export NOTIFICATION_TITLE=${NOTIFICATION_TITLE:-${TESLAUSB_HOSTNAME}}
+  if [ -z "${DASHCAM_USB_HOSTNAME:-}" ]
+  then
+    # a board that's already set up keeps the name it has (often "teslausb"),
+    # so it stays reachable under it; new installs are called dashcam-usb
+    if setup_marker_exists FINISHED
+    then
+      DASHCAM_USB_HOSTNAME=$(hostname)
+    else
+      DASHCAM_USB_HOSTNAME=dashcam-usb
+    fi
+  fi
+  export DASHCAM_USB_HOSTNAME
+  export NOTIFICATION_TITLE=${NOTIFICATION_TITLE:-${DASHCAM_USB_HOSTNAME}}
   SAMBA_ENABLED=${SAMBA_ENABLED:-false}
   SAMBA_GUEST=${SAMBA_GUEST:-false}
   INCREASE_ROOT_SIZE=${INCREASE_ROOT_SIZE:-0}
@@ -143,7 +187,7 @@ then
     function log { echo "$@"; }
     export -f log
   fi
-  complete -W "diagnose upgrade install" setup-teslausb
+  complete -W "diagnose upgrade install" setup-dashcam-usb setup-teslausb
 fi
 
 function isRaspberryPi {
@@ -194,16 +238,16 @@ then
   mkdir -p "$STATUSLED"
 fi
 
-if [ -f /teslausb/cmdline.txt ]
+if [ -f /dashcam-usb/cmdline.txt ]
 then
-  export CMDLINE_PATH=/teslausb/cmdline.txt
+  export CMDLINE_PATH=/dashcam-usb/cmdline.txt
 else
   export CMDLINE_PATH=/dev/null
 fi
 
-if [ -f /teslausb/config.txt ]
+if [ -f /dashcam-usb/config.txt ]
 then
-  export PICONFIG_PATH=/teslausb/config.txt
+  export PICONFIG_PATH=/dashcam-usb/config.txt
 else
   export PICONFIG_PATH=/dev/null
 fi

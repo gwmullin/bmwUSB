@@ -188,7 +188,7 @@ def seed_mock_workspace(base: Path, boombox: bool):
                      "0 wait for their composite's upload"),
         ("20:00:37", "archiveloop: ==== archive run finished after 35.2s"),
     ]))
-    (base / "teslausb-headless-setup.log").write_text(
+    (base / "dashcam-usb-headless-setup.log").write_text(
         "setup-teslausb: configured Radxa Zero 3W (RK3566)\n"
         "configure-web.sh: nginx and fcgiwrap ready\n"
         "Setup completed successfully\n"
@@ -585,7 +585,7 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # Mock logs and dynamic media mounts
-        if path in ("/archiveloop.log", "/bmw.log", "/teslausb-headless-setup.log", "/diagnostics.txt"):
+        if path in ("/archiveloop.log", "/bmw.log", "/dashcam-usb-headless-setup.log", "/diagnostics.txt"):
             self.serve_file_with_range(self.state.base / path.lstrip("/"))
             return
 

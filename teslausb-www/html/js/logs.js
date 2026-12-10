@@ -48,8 +48,8 @@ export class LogsController {
           'bmw.log is not available yet. It is written by BMW composing, live composing and uploads.',
       },
       setup: {
-        url: 'teslausb-headless-setup.log',
-        missing: 'teslausb-headless-setup.log is not available yet.',
+        url: 'dashcam-usb-headless-setup.log',
+        missing: 'dashcam-usb-headless-setup.log is not available yet.',
       },
     };
     this.tailers = {};

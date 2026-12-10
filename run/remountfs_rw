@@ -3,9 +3,9 @@
 echo "Making root partition writeable"
 mount / -o remount,rw
 
-if findmnt /teslausb > /dev/null
+if findmnt /dashcam-usb > /dev/null
 then
   echo "Making boot/firmware partition writeable"
-  mount /teslausb -o remount,rw
+  mount /dashcam-usb -o remount,rw
 fi
 echo "Done. Make any changes needed, and reboot the Pi when ready."

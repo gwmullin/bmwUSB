@@ -35,6 +35,7 @@ if str(RUN_DIR) not in sys.path:
     sys.path.insert(0, str(RUN_DIR))
 
 import bmwcam  # noqa: E402
+import bmwobd  # noqa: E402
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
@@ -43,9 +44,20 @@ mimetypes.add_type("application/manifest+json", ".webmanifest")
 mimetypes.add_type("image/svg+xml", ".svg")
 
 
+HAVE_FFMPEG = shutil.which("ffmpeg") is not None
+
+
+def placeholder(dest: Path):
+    """Without ffmpeg: an empty file, so the UI still lists it (it won't play)."""
+    dest.write_bytes(b"")
+
+
 def generate_mp4(dest: Path, duration_s: int, label: str, color: str, with_audio: bool = False):
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
+        return
+    if not HAVE_FFMPEG:
+        placeholder(dest)
         return
     cmd = [
         "ffmpeg", "-y", "-v", "error",
@@ -69,6 +81,9 @@ def generate_wav(dest: Path, duration_s: int = 2):
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         return
+    if not HAVE_FFMPEG:
+        placeholder(dest)
+        return
     subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error",
@@ -77,6 +92,29 @@ def generate_wav(dest: Path, duration_s: int = 2):
         ],
         check=True,
     )
+
+
+def write_mock_telemetry(composite: Path, stamp: str, event_type: str, duration: float):
+    json_path, _ = bmwobd.sidecar_paths(str(composite))
+    if os.path.exists(json_path):
+        return
+    car = bmwobd.FakeCar()
+    start = bmwobd.start_epoch(bmwcam.datetime.datetime.strptime(stamp, "%Y-%m-%d_%H-%M-%S"))
+    brake = bmwobd.BrakeEstimator()
+    samples = []
+    t = 0.0
+    while t <= duration:
+        # 8 s into the fake drive's braking phase, so BRAKE shows up
+        v = {k: round(x, 2) for k, x in car.values(t + 30).items()}
+        b = brake.update(t, v)
+        if b is not None:
+            v["braking"] = b
+        samples.append((start + t, v))
+        t += 0.2
+    data = bmwobd.build_sidecar(samples, start, duration, bmwobd.DEFAULT_RECORD + ["oil_temp", "voltage"],
+                                stamp, event_type)
+    Path(json_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(json_path).write_text(json.dumps(data))
 
 
 def seed_mock_workspace(base: Path, boombox: bool):
@@ -98,6 +136,10 @@ def seed_mock_workspace(base: Path, boombox: bool):
         "0x334155",
         with_audio=True,
     )
+
+    # OBD-II telemetry sidecar for it (bmwobd.py's fake drive)
+    write_mock_telemetry(composed_dir / "Manual" / "2026-10-07" / "2026-10-07_08-27-18_Manual_Composite.mp4",
+                         "2026-10-07_08-27-18", "Manual", 15)
 
     # 2. BMW 2-camera Accident recording (no composite)
     acc_dir = cam_root / "BMWClips" / "Accident" / "2026-10-08"
@@ -208,6 +250,31 @@ class MockState:
         self.ble = ble
         self.drives_active = True
         self.start_time = time.time() - 4520
+        self.obd_settings = bmwobd.validate_settings({"device": "bt:00:1D:A5:68:98:8B",
+                                                      "burnin": ["speed", "braking"]})
+        self.fake_car = bmwobd.FakeCar()
+
+    def obd_response(self):
+        s = self.obd_settings
+        state = "connected" if s["enabled"] and s["device"] else "no-device" if s["enabled"] else "disabled"
+        values = {k: round(v, 1) for k, v in self.fake_car.values().items() if k in s["record"]}
+        if "braking" in s["record"]:
+            values["braking"] = 0
+        return {
+            "settings": s,
+            "status": {
+                "state": state, "device": s["device"], "elm": "ELM327 v1.5",
+                "protocol": "AUTO, ISO 15765-4 (CAN 11/500)",
+                "supported": [f.key for f in bmwobd.FIELDS if f.key not in ("oil_temp", "fuel_rate")],
+                "values": values if state == "connected" else {},
+                "queries_per_second": 11.4, "updated": time.time(),
+            },
+            "fields": [f.describe() for f in bmwobd.FIELDS],
+            "positions": list(bmwobd.POSITIONS),
+            "bluetooth": True,
+            "ble": True,
+            "obd_enabled": True,
+        }
 
 
 def safe_resolve(root: Path, rel: str) -> Path | None:
@@ -395,6 +462,19 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             finally:
                 sys.stdout = old_stdout
             self.send_text(buf.getvalue(), content_type="application/json")
+            return
+
+        if path == "/cgi-bin/obd.sh":
+            if parsed.query == "scan":
+                time.sleep(1.5)
+                self.send_json({"devices": [
+                    {"address": "00:1D:A5:68:98:8B", "name": "OBDII", "likely_obd": True},
+                    {"address": "8C:DE:52:11:22:33", "name": "Vgate iCar2", "likely_obd": True},
+                    {"address": "00:04:3E:9A:BC:DE", "name": "OBDLink CX", "likely_obd": True, "ble": True},
+                    {"address": "F0:99:B6:44:55:66", "name": "Someone's phone", "likely_obd": False},
+                ]})
+                return
+            self.send_json(self.state.obd_response())
             return
 
         if path == "/cgi-bin/videolist.sh":
@@ -626,6 +706,20 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/cgi-bin/obd.sh":
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+            try:
+                data = json.loads(body or b"{}")
+                if parsed.query == "pair":
+                    time.sleep(1)
+                    self.send_json({"ok": True, "output": "Pairing successful"})
+                    return
+                self.state.obd_settings = bmwobd.validate_settings(data)
+            except ValueError as e:
+                self.send_json({"error": str(e)}, status=400)
+                return
+            self.send_json(self.state.obd_response())
+            return
         if parsed.path != "/cgi-bin/upload.sh":
             self.send_error(404)
             return

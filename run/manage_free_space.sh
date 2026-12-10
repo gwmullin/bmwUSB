@@ -66,6 +66,8 @@ function delete_oldest_composite {
       "which hasn't been uploaded"
   fi
   rm -f "$composed_root/$victim" "$composed_root/.sources/$victim.json"
+  # and its telemetry sidecars (bmwobd.py)
+  rm -f "$composed_root/${victim%_Composite.mp4}_Telemetry.json" "$composed_root/${victim%.mp4}.srt"
   find "$composed_root/BMWComposed" "$composed_root/.sources" -mindepth 1 -type d -empty -delete 2> /dev/null || true
 }
 

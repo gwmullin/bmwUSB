@@ -1,0 +1,217 @@
+# Vehicle telemetry (OBD-II)
+
+With an OBD-II dongle plugged into the car, Dashcam USB records vehicle data
+(speed, RPM, throttle, accelerator pedal, ...) next to each BMW Drive
+Recorder recording. Telemetry goes into a **sidecar file** next to the
+composite, so the video itself is left alone. You can still have chosen
+values **burned into** the composite as well.
+
+See [BMW.md](BMW.md) for composites and [LiveTranscoding.md](LiveTranscoding.md)
+for how they're made while driving.
+
+## What you need
+
+* An **ELM327-compatible OBD-II dongle**. Any of these work:
+  * Bluetooth Classic (SPP), the most common kind: cheap "ELM327 v1.5"
+    dongles, Vgate iCar 2 Bluetooth, OBDLink LX/MX+, Veepeak, Konnwei.
+    Entered as `bt:AA:BB:CC:DD:EE:FF`.
+  * Bluetooth Low Energy: OBDLink CX, Vgate iCar Pro BLE, and other BLE
+    ELM327 dongles. Entered as `ble:AA:BB:CC:DD:EE:FF`. These use the
+    [bleak](https://github.com/hbldh/bleak) Python module.
+  * Wi-Fi dongles: `tcp:192.168.0.10:35000`, if the board can join the
+    dongle's network.
+  * USB dongles: `/dev/ttyUSB0`.
+* Bluetooth on the board. Setup installs `bluez` and `python3-bleak`
+  (unless `BMW_OBD=false`).
+  On a Radxa Zero 3W check that `bluetoothctl list` shows a controller; if
+  it doesn't, the board's Bluetooth needs enabling in its overlays first.
+
+## Setting it up
+
+1. Plug the dongle in and switch the ignition on.
+2. In the web UI open **System → Vehicle Telemetry (OBD-II)**.
+3. Press **Scan**. Likely OBD dongles are highlighted, and Bluetooth LE
+   ones are marked "· BLE". Click one to fill in the **Dongle** field
+   (`bt:...` or `ble:...`). A dongle that does both Classic and LE shows as
+   BLE; either prefix then works.
+4. If a Classic dongle wants a PIN (most do: `1234` or `0000`), press
+   **Pair**. BLE dongles usually connect without pairing; if one is refused,
+   press Pair (no PIN is asked for).
+5. Tick what to **Record**, and optionally what to **Burn into video**,
+   then press **Save**. The badge turns **Connected** within a few seconds
+   and the live values appear on the card.
+
+Settings take effect immediately (no reboot) and apply to recordings from
+then on. They're kept in `/mutable/bmw_obd.json`.
+
+## What gets recorded
+
+| Value | OBD-II PID | Read |
+|---|---|---|
+| Vehicle speed | 010D | every round |
+| Engine RPM | 010C | every round |
+| Throttle position | 0111 | every round |
+| Accelerator pedal | 0149 | every round |
+| Braking (estimated) | from speed | every round |
+| Engine load | 0104 | every round |
+| Manifold pressure | 010B | every round |
+| Air flow (MAF) | 0110 | every round |
+| Timing advance | 010E | every round |
+| Fuel rate | 015E | every second |
+| Coolant / oil / intake temperature | 0105 / 015C / 010F | every 5 s |
+| Battery voltage | 0142 | every 5 s |
+| Outside temperature, fuel level | 0146 / 012F | every 10 s |
+| Barometric pressure | 0133 | every 30 s |
+
+A round is every value due, one request each, at most 10 per second
+(`BMW_OBD_INTERVAL`). A typical Bluetooth dongle answers 10-20 requests a
+second, so with the default selection each value is updated a few times a
+second. Record fewer values for faster updates. Values the car doesn't
+report are marked "(not reported by this car)" on the settings card once
+the dongle has connected.
+
+**Brakes:** standard OBD-II has no brake pedal or brake pressure signal; on
+BMWs those are only available through manufacturer-specific diagnostics.
+"Braking (estimated)" is on while the car slows faster than
+`BMW_OBD_BRAKE_DECEL` km/h per second (default 5) with the accelerator
+released.
+
+## The files
+
+For a recording `2026-10-07_08-27-18_Manual`, next to its composite in
+`BMWComposed/Manual/2026-10-07/`:
+
+| File | What it's for |
+|---|---|
+| `2026-10-07_08-27-18_Manual_Telemetry.json` | All recorded values, for the web viewer's overlay or your own tools |
+| `2026-10-07_08-27-18_Manual_Composite.srt` | The values as subtitles. VLC and most players show it automatically with the composite. Turn off with "Subtitle file (.srt)". |
+
+The sidecars are written when the composite is (live, or at archive time).
+A recording that has no composite (no encoder, or `BMW_COMPOSE=false`) still
+gets them at archive time. They're uploaded with the composites and deleted
+with them when space runs low.
+
+The JSON format:
+
+```json
+{
+  "version": 1,
+  "stamp": "2026-10-07_08-27-18", "type": "Manual",
+  "start": 1791386838.0, "start_local": "2026-10-07T08:27:18", "duration": 64.0,
+  "fields": [{"key": "speed", "label": "Vehicle speed", "unit": "km/h", "decimals": 0,
+              "imperial": {"unit": "mph", "factor": 0.621371, "offset": 0}, ...}, ...],
+  "columns": ["t", "speed", "rpm", "braking"],
+  "samples": [[0.04, 42, 2310.5, 0], [0.31, 43, null, 0], ...]
+}
+```
+
+`t` is seconds from the start of the recording, which is also the
+composite's time 0. Values are always metric. `null` means "not read in
+this round", not "zero".
+
+## Burn-in
+
+Values ticked **Burn into video** are drawn onto the composite with ffmpeg's
+`ass` filter (libass), in a box in the chosen corner, using the chosen units.
+"BRAKE" is shown in red.
+
+* **Composed at archive time:** drawn during the normal encode, at no extra
+  cost.
+* **Composed live:** the live encode starts before the telemetry for the
+  rest of the recording exists, so once the composite is finished bmwlive
+  encodes it once more with the values drawn in, using the same encoder
+  slot as live composing. The archive step waits for this like it waits for
+  any live composite. If the burn-in fails, the composite is kept without it.
+* A composite that was made without burn-in (e.g. before you turned it on)
+  gets it at the next archive run, if it hasn't been uploaded yet.
+
+Burn-in needs ffmpeg with libass: Debian's ffmpeg has it. For the hardware
+build, `tools/install-ffmpeg-rockchip.sh` now builds with
+`--enable-libass`; if you built it before this, run it again.
+`ffmpeg -filters | grep ' ass '` shows whether it's there. Without it the
+values are only in the sidecar, and `bmw.log` says so.
+
+## Overlay in the web viewer
+
+When a recording has telemetry, the Viewer shows a **Telemetry: On/Off**
+button. The overlay (speed and RPM, BRAKE, bars for percentages, and the
+other values) follows playback and seeking in both Multi-View and Composed
+mode. The choice is remembered by the browser. The units follow the
+setting on the System tab.
+
+## How Bluetooth LE dongles are reached
+
+A BLE dongle has no serial port. It offers a GATT service with one
+characteristic that commands are written to and one that sends the answers
+as notifications. bmwobd connects with bleak and picks the service that has
+both. Services that OBD dongles commonly use (`FFF0`, `FFE0`, `18F0`) are
+preferred, and the device's standard services are skipped. Commands are
+sent in 20-byte pieces. Write-without-response is used where offered. The
+characteristics chosen are logged in `bmw.log` ("BLE ...: writing to ...").
+Everything above that layer (the ELM327 commands, logging, sidecars,
+burn-in) is the same as for Classic dongles.
+
+## Timestamps and the clock
+
+The board has no real-time clock: after a boot its clock is wherever it was
+last saved, until bmwlive sets it from the car's first new recording (see
+[LiveTranscoding.md](LiveTranscoding.md#clock-from-the-car)). bmwobd logs
+each sample with both the wall clock and the time since boot. When a sidecar
+is made, every sample of a boot is placed using the newest clock reading of
+that boot, so samples logged before the clock was set still line up with
+the video.
+
+## Settings
+
+The web UI covers everything you'd normally change. In
+`dashcam-usb_setup_variables.conf`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BMW_OBD` | `true` | Run the telemetry logger. It idles until a dongle is set. `false` also skips installing bluez. |
+| `BMW_OBD_DEVICE` | empty | Dongle to use until one is set in the web UI |
+| `BMW_OBD_INTERVAL` | `0.1` | Minimum seconds between rounds of requests |
+| `BMW_OBD_BRAKE_DECEL` | `5` | km/h per second of slowing that counts as braking |
+| `BMW_OBD_KEEP_DAYS` | `30` | Delete raw telemetry logs older than this |
+| `BMW_OBD_MAX_MB` | `500` | ...and keep them under this size |
+| `BMW_OBD_BLE_WRITE`, `BMW_OBD_BLE_NOTIFY` | found automatically | GATT characteristic UUIDs a BLE dongle takes commands on and answers on. Only needed if it isn't found (see below). |
+| `BMW_OBD_CONFIG` | `/mutable/bmw_obd.json` | Settings file the web UI writes |
+| `BMW_OBD_DIR` | `/backingfiles/bmw_obd` | Raw telemetry log |
+
+## Troubleshooting
+
+```bash
+sudo /root/bin/bmwobd.py status          # state, error, latest values
+grep bmwobd: /mutable/bmw.log | tail     # connects, errors, settings changes
+ls -l /backingfiles/bmw_obd/             # one log file per hour of driving
+```
+
+| Symptom | Check |
+|---|---|
+| "No dongle set" | Pick one on the System tab and Save. |
+| "Not connected": `Host is down` / `No route to host` | Dongle unpowered (ignition off), out of range, or another phone is connected to it. |
+| "Not connected": `Permission denied` / `Connection refused` | Pair it (Pair button, PIN 1234 or 0000), or try channel 2: `bt:AA:BB:CC:DD:EE:FF@2`. |
+| BLE: "need the bleak Python module" | `sudo apt-get install python3-bleak` (setup does this). |
+| BLE: "couldn't find the dongle's data characteristics" | The message lists the dongle's characteristics. Set `BMW_OBD_BLE_WRITE` to the one that takes commands (write) and `BMW_OBD_BLE_NOTIFY` to the one that answers (notify). |
+| BLE: "was not found" / connection timeouts | The dongle is asleep or already connected to a phone app (BLE dongles take one connection at a time). Close the app or turn the phone's Bluetooth off. |
+| "the car doesn't answer OBD requests" | Ignition off, or the car's OBD port is asleep. Switch the ignition on. |
+| Connected but a value never appears | The car doesn't report that PID (marked on the card). |
+| No `_Telemetry.json` for a recording | The logger wasn't connected during it (`bmw.log`), or nothing is ticked under Record. |
+| Values are shifted in time | The board's clock was wrong and nothing set it during that boot. Check `TIME_ZONE` and `BMW_SET_CLOCK` ([LiveTranscoding.md](LiveTranscoding.md#clock-from-the-car)). |
+| Burn-in missing | `bmw.log` says why: no libass in ffmpeg, no telemetry, or the composite was already uploaded. |
+
+## Testing without a car
+
+bmwobd includes a fake ELM327 that "drives" in a loop (pull away, cruise,
+brake, stop):
+
+```bash
+run/bmwobd.py emulate --port 35000 &
+BMW_OBD_CONFIG=/tmp/obd.json BMW_OBD_DIR=/tmp/obdlog BMW_OBD_STATUS=/tmp/obd_status.json \
+  BMW_OBD_DEVICE=tcp:127.0.0.1:35000 run/bmwobd.py run
+```
+
+On the board, put `tcp:127.0.0.1:35000` in the web UI's Dongle field while
+`bmwobd.py emulate` runs. `python3 tests/test_bmwobd.py` runs the unit
+tests, including the daemon against the emulator; `tools/dev_webui.py`
+serves the web UI with a mock dongle and a sample sidecar.

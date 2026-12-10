@@ -301,7 +301,8 @@ next boot). archiveloop reads it at startup, so changes take effect after a
 reboot; setup doesn't need to run again. The `bmwcam.py` variables also work
 on the command line, e.g. `BMW_COMPOSE_TILE=native bmwcam.py compose ...`.
 The live composer's settings (`BMW_LIVE*`) are in
-[LiveTranscoding.md](LiveTranscoding.md).
+[LiveTranscoding.md](LiveTranscoding.md), and the OBD-II telemetry settings
+(`BMW_OBD*`) in [Telemetry.md](Telemetry.md).
 
 ### Archiving
 

@@ -1,0 +1,53 @@
+#!/bin/bash
+
+# OBD-II telemetry settings and status for the web UI (see doc/Telemetry.md).
+#   GET  obd.sh            settings, status and the fields that can be recorded
+#   POST obd.sh            save settings (JSON body); answers like GET
+#   GET  obd.sh?scan       nearby Bluetooth devices (takes ~10 s)
+#   POST obd.sh?pair       pair with a dongle ({"address": ..., "pin": ...})
+# /root/bin isn't readable by www-data, so bmwobd.py runs through sudo.
+
+action=get
+case "${QUERY_STRING:-}" in
+  scan) action=scan ;;
+  pair) action=pair ;;
+  "") ;;
+  *)
+    printf 'HTTP/1.0 400 Bad Request\r\nContent-type: application/json\r\n\r\n{"error":"unknown request"}\n'
+    exit 0
+    ;;
+esac
+if [ "${REQUEST_METHOD:-GET}" = "POST" ] && [ "$action" = "get" ]
+then
+  action=set
+fi
+
+body=""
+if [ "$action" = "set" ] || [ "$action" = "pair" ]
+then
+  length=${CONTENT_LENGTH:-0}
+  if ! [[ "$length" =~ ^[0-9]+$ ]] || [ "$length" -gt 65536 ]
+  then
+    printf 'HTTP/1.0 400 Bad Request\r\nContent-type: application/json\r\n\r\n{"error":"bad request body"}\n'
+    exit 0
+  fi
+  body=$(head -c "$length")
+fi
+
+if out=$(printf '%s' "$body" | sudo -n /root/bin/bmwobd.py web "$action" 2> /dev/null)
+then
+  status="200 OK"
+else
+  status="400 Bad Request"
+  if [ -z "$out" ]
+  then
+    out='{"error":"bmwobd.py is not installed or failed"}'
+  fi
+fi
+
+cat << EOF
+HTTP/1.0 $status
+Content-type: application/json
+
+$out
+EOF

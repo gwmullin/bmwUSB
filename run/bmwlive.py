@@ -490,6 +490,52 @@ class Encoder:
             return ""
 
 
+class BurnJob:
+    """ffmpeg drawing telemetry into a finished live composite (one more
+    encode of the composite). Runs in the encoder's slot; the recording keeps
+    its lock until it's done, so compose-list waits for it."""
+
+    def __init__(self, rec, src, burn, accel, fps, result):
+        self.rec = rec
+        self.src = src
+        self.ass, self.keys = burn
+        self.result = result        # (seconds composed, expected, encode start)
+        self.out = os.path.join(rec.dir, "composite.burnin.mp4")
+        self.started = time.monotonic()
+        self.hot = False
+        cmd = bmwcam.build_burnin_command(src, self.out, self.ass, self.keys, accel, fps,
+                                          bmwcam.composite_comment(src))
+        detail(f"{rec.key}: telemetry burn-in command: {bmwcam.shlex.join(cmd)}")
+        self.logf = open(os.path.join(rec.dir, "burnin.log"), "w")
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.logf, stderr=self.logf)
+        log(f"{rec.key}: burning {', '.join(self.keys)} into the composite ({accel})")
+
+    def poll(self):
+        return self.proc.poll()
+
+    def kill(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.cleanup()
+
+    def cleanup(self):
+        if not self.logf.closed:
+            self.logf.close()
+        bmwcam._unlink(self.ass)
+
+    def error_text(self):
+        try:
+            with open(os.path.join(self.rec.dir, "burnin.log")) as f:
+                return f.read().strip()[-1500:]
+        except OSError:
+            return ""
+
+
 class Live:
     def __init__(self, args):
         self.args = args
@@ -660,7 +706,12 @@ class Live:
                 return
             self.encoder = None
             enc.cleanup()
-            self.finish(enc, rc)
+            if isinstance(enc, BurnJob):
+                self.finish_burn(enc, rc)
+            else:
+                self.finish(enc, rc)
+            if self.encoder is not None:
+                return      # the burn-in pass of the recording just composed
         for key in sorted(self.recs):
             rec = self.recs[key]
             if rec.ready_to_encode():
@@ -699,6 +750,43 @@ class Live:
             return
         final = self.composite_path(cs)
         os.makedirs(os.path.dirname(final), exist_ok=True)
+        # telemetry: the sidecar next to the composite, and the burn-in pass
+        # if some values are to be drawn into the video
+        if bmwcam.telemetry_sidecar(cs, final, got):
+            video = next((t for t in r["tracks"] if t.get("handler") == "vide"), {})
+            burn = None
+            if video.get("width"):
+                burn = bmwcam.prepare_burnin(cs, final, got, (video["width"], video["height"]))
+            if burn:
+                try:
+                    self.encoder = BurnJob(rec, enc.out, burn, self.accel, video.get("fps"),
+                                           (got, expected, enc.started))
+                    return      # published when the burn-in is done (finish_burn)
+                except (OSError, ValueError) as e:
+                    log(f"{rec.key}: couldn't start the telemetry burn-in: {e}")
+                    bmwcam._unlink(burn[0])
+        self.publish(rec, enc.out, got, expected, enc.started)
+
+    def finish_burn(self, job, rc):
+        rec = job.rec
+        got, expected, enc_started = job.result
+        r = bmwcam.inspect_mp4(job.out) if os.path.exists(job.out) else {"complete": False}
+        if rc == 0 and r["complete"] and (r.get("duration_s") or 0) >= got - 2:
+            log(f"{rec.key}: burned {', '.join(job.keys)} into the composite "
+                f"in {time.monotonic() - job.started:.0f}s")
+            bmwcam._unlink(job.src)
+            src = job.out
+        else:
+            log(f"{rec.key}: telemetry burn-in failed ({rc}): {job.error_text()[-300:]}; "
+                "keeping the composite without it")
+            bmwcam._unlink(job.out)
+            src = job.src
+        self.publish(rec, src, got, expected, enc_started)
+
+    def publish(self, rec, src, got, expected, enc_started):
+        """Move a finished composite into place and let the recording go."""
+        cs = rec.clipset()
+        final = self.composite_path(cs)
         # what went in, per camera, so BMW_DELETE_RAW only deletes a raw file
         # the composite has all of (the spool is a byte-for-byte prefix of it)
         try:
@@ -707,8 +795,8 @@ class Live:
                                   for cam in cs.cameras})
         except OSError as e:
             log(f"{rec.key}: couldn't record what went into the composite: {e}")
-        os.replace(enc.out, final)
-        took = time.monotonic() - enc.started
+        os.replace(src, final)
+        took = time.monotonic() - enc_started
         log(f"{rec.key}: composed {got:.1f}s of video live -> {os.path.relpath(final, self.composed_root)} "
             f"({os.path.getsize(final) / 1e6:.1f} MB, encode ran {took:.0f}s)")
         detail(f"{rec.key}: recording tracked for {time.monotonic() - rec.created:.0f}s, "

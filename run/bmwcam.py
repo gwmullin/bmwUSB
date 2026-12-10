@@ -639,13 +639,16 @@ def fit(iw, ih, tw, th):
     return _even(iw * s), _even(ih * s)
 
 
-def build_command(clipset, infos, out_path, accel, live=False):
+def build_command(clipset, infos, out_path, accel, live=False, burnin=None):
     """Return the ffmpeg argv for one ClipSet.  infos: camera -> ffprobe().
 
     live=True is for bmwlive.py: inputs are pipes fed while the car is still
     recording, so the length isn't known.  A missing camera's tile is then
     left to xstack's fill colour instead of a fixed-length black source, and
-    there's no -t: the output ends when the inputs do."""
+    there's no -t: the output ends when the inputs do.
+
+    burnin: (ass_path, keys) to draw telemetry values over the composite
+    (see bmwobd.burnin_ass); the keys are noted in the comment metadata."""
     cams = clipset.cameras
     rows = parse_layout()
     if len(cams) >= 3:
@@ -712,9 +715,14 @@ def build_command(clipset, infos, out_path, accel, live=False):
     else:
         chains[-1] = chains[-1].rsplit("[", 1)[0] + "[vout]"
 
+    vout = "[vout]"
+    if burnin:
+        chains.append(f"[vout]{burnin_filter(burnin[0], pix)}[vburn]")
+        vout = "[vburn]"
+
     # Audio from the first camera that has it, delayed by the same amount as
     # that camera's video so the two stay in sync.
-    maps = ["-map", "[vout]"]
+    maps = ["-map", vout]
     audio_cam = next((c for c in cams if infos[c]["has_audio"]), None)
     if audio_cam is not None and env("BMW_COMPOSE_AUDIO", "true") == "true":
         achain = f"[{input_index[audio_cam]}:a:0]asetpts=PTS-STARTPTS"
@@ -726,21 +734,196 @@ def build_command(clipset, infos, out_path, accel, live=False):
 
     cmd += ["-filter_complex", ";".join(chains)] + maps
 
-    gop = str(max(1, round(fps * 2)))
-    if accel.startswith("rkmpp"):
-        cmd += ["-c:v", "hevc_rkmpp", "-b:v", env("BMW_COMPOSE_BITRATE", "8M"), "-g", gop]
-    else:
-        cmd += ["-c:v", "libx265", "-preset", env("BMW_COMPOSE_X265_PRESET", "ultrafast"),
-                "-crf", env("BMW_COMPOSE_CRF", "26"), "-g", gop, "-x265-params", "log-level=error"]
-    cmd += shlex.split(env("BMW_COMPOSE_EXTRA_ARGS", ""))
+    cmd += encoder_args(accel, fps)
     if total:
         cmd += ["-t", f"{total:.3f}"]
     title = f"{clipset.stamp.replace('_', ' ', 1)} {clipset.event_type}"
     cmd += ["-tag:v", "hvc1", "-movflags", "+faststart",
             "-metadata", f"title={title}",
-            "-metadata", f"comment=Dashcam USB composite; cameras={','.join(cams)}; layout={','.join(slots)}",
+            "-metadata", f"comment=Dashcam USB composite; cameras={','.join(cams)}; layout={','.join(slots)}"
+            + (f"; burnin={','.join(burnin[1])}" if burnin else ""),
             "-f", "mp4", out_path]
     return cmd
+
+
+def encoder_args(accel, fps):
+    """Video encoder options, plus BMW_COMPOSE_EXTRA_ARGS."""
+    gop = str(max(1, round((fps or 30) * 2)))
+    if accel.startswith("rkmpp"):
+        args = ["-c:v", "hevc_rkmpp", "-b:v", env("BMW_COMPOSE_BITRATE", "8M"), "-g", gop]
+    else:
+        args = ["-c:v", "libx265", "-preset", env("BMW_COMPOSE_X265_PRESET", "ultrafast"),
+                "-crf", env("BMW_COMPOSE_CRF", "26"), "-g", gop, "-x265-params", "log-level=error"]
+    return args + shlex.split(env("BMW_COMPOSE_EXTRA_ARGS", ""))
+
+
+def composite_size(clipset, infos):
+    """(width, height) of the composite build_command makes."""
+    tw, th = tile_size(list(infos.values()))
+    n = len(clipset.cameras)
+    return (tw * (2 if n >= 2 else 1), th * (2 if n >= 3 else 1))
+
+
+# ---------------------------------------------------------------------------
+# Telemetry (OBD-II data logged by bmwobd.py): sidecar files and burn-in
+# ---------------------------------------------------------------------------
+
+def burnin_filter(ass_path, pix):
+    """Filters drawing an ASS file over the video. libass needs planar YUV,
+    so nv12 from the hardware path is converted around it."""
+    if not re.fullmatch(r"[\w./-]+", ass_path):
+        raise ValueError(f"unsafe path for an ffmpeg filter: {ass_path!r}")
+    return f"format=yuv420p,ass=filename={ass_path},format={pix}"
+
+
+def telemetry_module():
+    """bmwobd, or None if it isn't installed next to this script."""
+    try:
+        import bmwobd
+        return bmwobd
+    except ImportError:
+        return None
+
+
+def burnin_available():
+    return "ass" in ffmpeg_caps()["filters"]
+
+
+def composite_comment(path):
+    """The comment bmwcam wrote into a composite ('' if none or unreadable)."""
+    try:
+        out = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json",
+                              "-show_entries", "format_tags=comment", path],
+                             capture_output=True, text=True, timeout=60)
+        return json.loads(out.stdout or "{}").get("format", {}).get("tags", {}).get("comment", "") or ""
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+
+
+def comment_burnin(comment):
+    """The telemetry keys a composite's comment says were burned in."""
+    m = re.search(r"burnin=([\w,]+)", comment or "")
+    return m.group(1).split(",") if m else []
+
+
+def telemetry_relpath(composite_rel):
+    """The telemetry sidecar's path for a ..._Composite.mp4 path."""
+    return composite_rel[:-len("_Composite.mp4")] + "_Telemetry.json"
+
+
+def _mp4_duration(path):
+    try:
+        return inspect_mp4(path).get("duration_s")
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def telemetry_sidecar(clipset, out_path, duration, tlog=None):
+    """Write (if missing) and return the telemetry sidecar of a composite,
+    or None when there's no telemetry. Never raises."""
+    obd = telemetry_module()
+    if obd is None:
+        return None
+    try:
+        return obd.write_sidecars(out_path, clipset, duration, tlog=tlog)
+    except Exception as e:      # telemetry must never stop a composite
+        log(f"{clipset}: couldn't write the telemetry sidecar: {e}")
+        return None
+
+
+def prepare_burnin(clipset, out_path, duration, size, tlog=None):
+    """(ass_path, keys) to burn telemetry into a composite of the given
+    (width, height), or None if nothing is to be burned in."""
+    obd = telemetry_module()
+    if obd is None:
+        return None
+    ass = None
+    try:
+        settings = obd.load_settings()
+        if not obd.burnin_keys(settings):
+            return None
+        if not burnin_available():
+            log(f"{clipset}: telemetry burn-in is on, but this ffmpeg has no 'ass' filter "
+                "(libass); the values are only in the sidecar file")
+            return None
+        sidecar = telemetry_sidecar(clipset, out_path, duration, tlog)
+        if not sidecar:
+            return None
+        # a plain path needs no quoting in the filter graph
+        fd, ass = tempfile.mkstemp(prefix="bmwburnin_", suffix=".ass")
+        os.close(fd)
+        keys = obd.burnin_ass(sidecar, ass, size[0], size[1], settings)
+    except Exception as e:      # telemetry must never stop a composite
+        log(f"{clipset}: couldn't prepare the telemetry burn-in: {e}")
+        if ass:
+            _unlink(ass)
+        return None
+    if not keys:
+        _unlink(ass)
+        return None
+    return ass, keys
+
+
+def build_burnin_command(src, out_path, ass, keys, accel, fps, comment=""):
+    """ffmpeg argv re-encoding an existing composite with telemetry burned in."""
+    pix = "nv12" if accel.startswith("rkmpp") else "yuv420p"
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", env("BMW_FFMPEG_LOGLEVEL", "error")]
+    if accel == "rkmpp":
+        cmd += ["-hwaccel", "rkmpp"]        # decoded frames come back to memory for libass
+    cmd += ["-i", src, "-map", "0:v:0", "-map", "0:a?", "-vf", burnin_filter(ass, pix)]
+    cmd += encoder_args(accel, fps or 30)
+    comment = re.sub(r";? ?burnin=[\w,]*", "", comment or "").strip() or "Dashcam USB composite"
+    cmd += ["-c:a", "copy", "-map_metadata", "0", "-tag:v", "hvc1", "-movflags", "+faststart",
+            "-metadata", f"comment={comment}; burnin={','.join(keys)}", "-f", "mp4", out_path]
+    return cmd
+
+
+def burnin_composite(clipset, path, accel=None, tlog=None):
+    """Burn telemetry into an existing composite that hasn't got it (made
+    before burn-in was turned on, or before the telemetry was there),
+    replacing it. Returns True if it was done."""
+    obd = telemetry_module()
+    try:
+        if obd is None or not obd.burnin_keys():
+            return False
+    except Exception:
+        return False
+    comment = composite_comment(path)
+    if comment_burnin(comment):
+        return False
+    info = ffprobe(path)
+    if not info["width"]:
+        return False
+    burn = prepare_burnin(clipset, path, info["duration"], (info["width"], info["height"]), tlog)
+    if not burn:
+        return False
+    try:
+        accel = choose_accel(accel)
+    except RuntimeError as e:
+        _unlink(burn[0])
+        log(f"{clipset}: can't burn in telemetry: {e}")
+        return False
+    tmp = path + ".burnin.partial"
+    cmd = build_burnin_command(path, tmp, burn[0], burn[1], accel, info["fps"], comment)
+    log(f"{clipset}: burning {', '.join(burn[1])} into the composite ({accel})")
+    detail(f"  ffmpeg command: {shlex.join(cmd)}")
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=max(300.0, 10 * (info["duration"] or 0)))
+        ok = proc.returncode == 0 and clip_complete(tmp)
+        err = proc.stderr.strip()[-1000:]
+    except (OSError, subprocess.TimeoutExpired) as e:
+        ok, err = False, str(e)
+    finally:
+        _unlink(burn[0])
+    if not ok:
+        _unlink(tmp)
+        log(f"{clipset}: telemetry burn-in failed ({err or 'no output'}); keeping the composite without it")
+        return False
+    os.replace(tmp, path)
+    detail(f"  burn-in took {time.monotonic() - t0:.1f}s")
+    return True
 
 
 def _unlink(path):
@@ -774,7 +957,12 @@ def compose_set(clipset, out_path, accel=None, dry_run=False):
                            "(incomplete recording? see 'bmwcam.py inspect')")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     tmp = out_path + ".partial"
-    cmd = build_command(clipset, infos, tmp, accel)
+    total = max((infos[c]["duration"] or 0) + clipset.offset(c) for c in clipset.cameras)
+    burn = None
+    if not dry_run:
+        telemetry_sidecar(clipset, out_path, total)
+        burn = prepare_burnin(clipset, out_path, total, composite_size(clipset, infos))
+    cmd = build_command(clipset, infos, tmp, accel, burnin=burn)
     stats = {"set": repr(clipset), "accel": accel, "cameras": clipset.cameras,
              "inputs": {c: infos[c] for c in clipset.cameras}, "command": cmd}
     if dry_run:
@@ -785,7 +973,11 @@ def compose_set(clipset, out_path, accel=None, dry_run=False):
     detail(f"  ffmpeg command: {shlex.join(cmd)}")
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        finally:
+            if burn:
+                _unlink(burn[0])
     except subprocess.TimeoutExpired as e:
         # subprocess.run has already killed ffmpeg
         _unlink(tmp)
@@ -1119,6 +1311,9 @@ def cmd_compose_list(args):
     #    runs (its raw clips are still archived).
     max_fail = _env_number("BMW_COMPOSE_MAX_FAILURES", 3, int)
     live_wait = _env_number("BMW_LIVE_WAIT", 300)
+    uploaded_before = read_uploaded(args.uploaded) if args.uploaded else set()
+    obd = telemetry_module()
+    tlog = obd.TelemetryLog() if obd else None
     current = {s.output_relpath() for s in sets}
     failures = {k: v for k, v in state["failures"].items() if k in current and isinstance(v, int)}
     mapping = []
@@ -1166,6 +1361,9 @@ def cmd_compose_list(args):
                 log(f"{rel_out} already composed")
                 detail(f"{s}: using the existing composite ({file_mb(out)}, written "
                        f"{datetime.datetime.fromtimestamp(os.path.getmtime(out)):%Y-%m-%d %H:%M:%S})")
+                if composing and rel_out not in uploaded_before:
+                    # composed live, or before burn-in was turned on
+                    burnin_composite(s, out, accel, tlog)
             elif busy:
                 log(f"{s} is still being composed live; it goes with the next archive run")
                 hold(s, "is still being composed live")
@@ -1202,6 +1400,14 @@ def cmd_compose_list(args):
                 log(f"giving up on composing {s}; uploading its raw clips instead")
     state["failures"] = failures
 
+    # Telemetry sidecars, also for recordings that have no composite (yet)
+    if tlog is not None and tlog.files:
+        for s in to_compose:
+            out = os.path.join(args.out_root, s.output_relpath())
+            duration = max((_mp4_duration(c.path) or 0) + s.offset(c.camera)
+                           for c in s.clips.values())
+            telemetry_sidecar(s, out, duration, tlog)
+
     with open(args.map, "w") as f:
         for out, src in mapping:
             f.write(f"{out}\t{src}\n")
@@ -1213,7 +1419,7 @@ def cmd_compose_list(args):
     if os.path.isdir(args.out_root):
         for dirpath, _, filenames in os.walk(args.out_root):
             for name in filenames:
-                if name.endswith(".mp4"):
+                if name.endswith((".mp4", "_Telemetry.json", ".srt")):
                     finished.append(os.path.relpath(os.path.join(dirpath, name), args.out_root))
                 elif name.endswith(".partial"):
                     _unlink(os.path.join(dirpath, name))
@@ -1229,7 +1435,10 @@ def cmd_compose_list(args):
         save_state(args.state, state)
     except OSError as e:
         log(f"couldn't save state to {args.state}: {e}")
-    log(f"{len(pending)} composite(s) ready to upload, {len(finished) - len(pending)} already uploaded")
+    extra = sum(1 for rel in pending if not rel.endswith(".mp4"))
+    log(f"{len(pending) - extra} composite(s) ready to upload"
+        + (f" (plus {extra} telemetry file(s))" if extra else "")
+        + f", {len(finished) - len(pending)} file(s) already uploaded")
     pending_bytes = 0
     for rel in pending:
         try:
@@ -1243,7 +1452,9 @@ def cmd_compose_list(args):
            f"{len(covered)} raw file(s) covered by a composite, {len(defer)} held back, "
            f"{len(raw_up)} raw BMW file(s) left in the upload list"
            + (" (BMW_ARCHIVE_RAW=true)" if not composites_only else "")
-           + f", {len(pending)} composite(s) to upload ({mb(pending_bytes)})")
+           + f", {len(pending) - extra} composite(s)"
+           + (f" and {extra} telemetry file(s)" if extra else "")
+           + f" to upload ({mb(pending_bytes)})")
     if composites_only:
         for r in raw_up:
             reason = ("cut off and unreadable" if r in abandoned
@@ -1619,6 +1830,7 @@ def _weblist_build(args):
                 total = max(total or 0, s.offset(cam) + d)
         composite = s.output_relpath()
         have_composite = os.path.isfile(os.path.join(args.composed_root, composite))
+        telemetry = telemetry_relpath(composite)
         recordings.append({
             "stamp": s.stamp,
             "type": s.event_type,
@@ -1629,6 +1841,7 @@ def _weblist_build(args):
             "duration": round(total, 3) if total else None,
             "composite": composite if have_composite else None,
             "composite_uploaded": have_composite and composite in uploaded,
+            "telemetry": telemetry if os.path.isfile(os.path.join(args.composed_root, telemetry)) else None,
         })
 
     # composites kept after their raw footage was deleted
@@ -1650,7 +1863,9 @@ def _weblist_build(args):
                         "duration": duration(os.path.join(dirpath, name)),
                         "composite": rel,
                         "composite_uploaded": rel in uploaded,
-                    })
+                        "telemetry": (telemetry_relpath(rel) if os.path.isfile(
+                            os.path.join(args.composed_root, telemetry_relpath(rel))) else None),
+                                })
     recordings = sorted(recordings + orphans, key=lambda r: (r["stamp"], r["type"]))
 
     if args.cache and new_cache != cache:

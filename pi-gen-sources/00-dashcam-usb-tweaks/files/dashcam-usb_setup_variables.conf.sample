@@ -137,6 +137,16 @@ export SHARE_PASSWORD='password'
 #
 # Experimental: record how the car writes files to the drive, to work out
 # near-realtime re-encoding. Sessions go to /backingfiles/bmwprobe/sessions/.
+# OBD-II telemetry (doc/Telemetry.md): record vehicle data from a Bluetooth
+# ELM327 dongle into a sidecar file next to each composite, and optionally
+# burn chosen values into the video. The dongle and the values are chosen in
+# the web UI (System tab); BMW_OBD=false turns it off entirely.
+#export BMW_OBD=false
+#export BMW_OBD_DEVICE=bt:00:1D:A5:00:00:00   # used until one is set in the web UI (ble:... for BLE dongles)
+#export BMW_OBD_KEEP_DAYS=30             # delete raw telemetry logs older than this
+#export BMW_OBD_MAX_MB=500               # and keep them under this size
+#export BMW_OBD_BRAKE_DECEL=5            # km/h per second that counts as braking
+
 #export BMW_PROBE=true
 #export BMW_PROBE_INTERVAL=5             # seconds between snapshots
 #export BMW_PROBE_SAVE_PARTIALS_MB=2000  # keep copies of in-progress files

@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""Tests for run/bmwobd.py (OBD-II telemetry) and its hooks in bmwcam.py.
+Run: python3 tests/test_bmwobd.py
+
+Nothing here needs a car, a dongle, Bluetooth or ffmpeg: the dongle is
+bmwobd's own ELM327 emulator."""
+
+import datetime
+import io
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stdout
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "run"))
+import bmwcam  # noqa: E402
+import bmwobd  # noqa: E402
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def mp4(seconds):
+    """Smallest file inspect_mp4 accepts as complete: ftyp, mdat, moov/mvhd."""
+    def box(typ, payload):
+        return struct.pack(">I4s", 8 + len(payload), typ) + payload
+    mvhd = box(b"mvhd", b"\0" * 12 + struct.pack(">II", 1000, int(seconds * 1000)) + b"\0" * 80)
+    return box(b"ftyp", b"isom" + b"\0" * 8) + box(b"mdat", b"x" * 16) + box(b"moov", mvhd)
+
+
+class EnvTest(unittest.TestCase):
+    """Points every bmwobd path at a temporary directory."""
+
+    def setUp(self):
+        self.saved_env = dict(os.environ)
+        for k in list(os.environ):
+            if k.startswith("BMW_"):
+                del os.environ[k]
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        os.environ["BMW_OBD_CONFIG"] = os.path.join(self.d, "obd.json")
+        os.environ["BMW_OBD_DIR"] = os.path.join(self.d, "log")
+        os.environ["BMW_OBD_STATUS"] = os.path.join(self.d, "status.json")
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved_env)
+        self.tmp.cleanup()
+
+
+class FieldTest(unittest.TestCase):
+    def test_encode_decode_round_trip(self):
+        car = bmwobd.FakeCar().values(20)
+        for f in bmwobd.FIELDS:
+            if f.pid is None:
+                continue
+            got = f.decode(f.encode(car[f.key]))
+            self.assertAlmostEqual(got, car[f.key], delta=1, msg=f.key)
+
+    def test_known_answers(self):
+        F = bmwobd.FIELD_BY_KEY
+        self.assertEqual(F["rpm"].decode(bytes.fromhex("1AF8")), 1726)
+        self.assertEqual(F["speed"].decode(bytes([88])), 88)
+        self.assertEqual(F["coolant_temp"].decode(bytes([0x7B])), 83)
+        self.assertAlmostEqual(F["throttle"].decode(bytes([255])), 100)
+        self.assertAlmostEqual(F["voltage"].decode(bytes.fromhex("3732")), 14.13)
+
+    def test_format(self):
+        F = bmwobd.FIELD_BY_KEY
+        self.assertEqual(bmwobd.format_value(F["speed"], 100), "100 km/h")
+        self.assertEqual(bmwobd.format_value(F["speed"], 100, "imperial"), "62 mph")
+        self.assertEqual(bmwobd.format_value(F["rpm"], 2150.25), "2150 rpm")
+        self.assertEqual(bmwobd.format_value(F["throttle"], 33.7), "THR 34%")
+        self.assertEqual(bmwobd.format_value(F["coolant_temp"], 90, "imperial"), "COOL 194°F")
+        self.assertEqual(bmwobd.format_value(F["braking"], 1), "BRAKE")
+        self.assertEqual(bmwobd.format_value(F["braking"], 0), "")
+        self.assertEqual(bmwobd.format_value(F["timing_advance"], -0.01), "ADV 0.0°")
+
+
+class SettingsTest(EnvTest):
+    def test_parse_device(self):
+        p = bmwobd.parse_device
+        self.assertEqual(p("bt:00:1d:a5:68:98:8b"), ("bt", "00:1D:A5:68:98:8B", 1))
+        self.assertEqual(p("00:1D:A5:68:98:8B@2"), ("bt", "00:1D:A5:68:98:8B", 2))
+        self.assertEqual(p("tcp:192.168.0.10:35000"), ("tcp", "192.168.0.10", 35000))
+        self.assertEqual(p("/dev/rfcomm0"), ("serial", "/dev/rfcomm0", 38400))
+        self.assertEqual(p("/dev/ttyUSB0@115200"), ("serial", "/dev/ttyUSB0", 115200))
+        for bad in ("bt:nope", "bt:00:1D:A5:68:98:8B@99", "tcp:host", "/dev/../etc/passwd",
+                    "rfcomm0", "; rm -rf /"):
+            with self.assertRaises(ValueError, msg=bad):
+                p(bad)
+
+    def test_validate(self):
+        v = bmwobd.validate_settings
+        s = v({})
+        self.assertEqual(s["record"], bmwobd.DEFAULT_RECORD)
+        self.assertEqual(s["burnin"], [])
+        # burn-in only for recorded values; order follows FIELDS
+        s = v({"record": ["rpm", "speed"], "burnin": ["rpm", "throttle", "speed"]})
+        self.assertEqual(s["record"], ["speed", "rpm"])
+        self.assertEqual(s["burnin"], ["speed", "rpm"])
+        for bad in ({"record": ["warp_drive"]}, {"units": "furlongs"}, {"nope": 1},
+                    {"burnin_position": "middle"}, {"device": "bt:xx"}, {"record": "speed"}, []):
+            with self.assertRaises(ValueError, msg=bad):
+                v(bad)
+
+    def test_save_load_and_env_device(self):
+        self.assertEqual(bmwobd.load_settings()["device"], "")
+        os.environ["BMW_OBD_DEVICE"] = "tcp:127.0.0.1:35000"
+        self.assertEqual(bmwobd.load_settings()["device"], "tcp:127.0.0.1:35000")
+        bmwobd.save_settings({"device": "bt:00:1D:A5:68:98:8B", "units": "imperial"})
+        s = bmwobd.load_settings()
+        self.assertEqual((s["device"], s["units"]), ("bt:00:1D:A5:68:98:8B", "imperial"))
+        # a damaged file falls back to defaults
+        with open(os.environ["BMW_OBD_CONFIG"], "w") as f:
+            f.write("{oops")
+        self.assertEqual(bmwobd.load_settings()["units"], "metric")
+
+    def test_web_set_and_get(self):
+        sys.stdin, old = io.StringIO(json.dumps({"record": ["speed"], "burnin": ["speed"]})), sys.stdin
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(bmwobd.main(["web", "set"]), 0)
+        finally:
+            sys.stdin = old
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["settings"]["burnin"], ["speed"])
+        self.assertEqual(out["status"]["state"], "not-running")
+        self.assertIn("speed", [f["key"] for f in out["fields"]])
+        sys.stdin, old = io.StringIO('{"units": "parsecs"}'), sys.stdin
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(bmwobd.main(["web", "set"]), 1)
+        finally:
+            sys.stdin = old
+        self.assertIn("error", json.loads(buf.getvalue()))
+
+
+class FakeDongle:
+    """bmwobd.FakeCar answering over a socketpair, like a dongle would."""
+
+    def __init__(self, car=None, old_clone=False):
+        self.car = car or bmwobd.FakeCar()
+        self.old_clone = old_clone
+        self.ours, theirs = socket.socketpair()
+        self.thread = threading.Thread(target=self.serve, args=(theirs,), daemon=True)
+        self.thread.start()
+        self.transport = bmwobd.Transport(self.ours.fileno(), self.ours.close)
+        self.commands = []
+
+    def serve(self, conn):
+        buf = b""
+        with conn:
+            while True:
+                try:
+                    data = conn.recv(1024)
+                except OSError:
+                    return
+                if not data:
+                    return
+                buf += data
+                while b"\r" in buf:
+                    line, buf = buf.split(b"\r", 1)
+                    cmd = line.decode()
+                    self.commands.append(cmd)
+                    if self.old_clone and cmd.startswith("01") and len(cmd) == 5:
+                        answer = "?"
+                    else:
+                        answer = self.car.answer(cmd)
+                    # echo on, like a real ELM327 before ATE0
+                    conn.sendall(line + b"\r" + answer.encode() + b"\r\r>")
+
+
+class ELMTest(unittest.TestCase):
+    def test_init_and_read(self):
+        car = bmwobd.FakeCar(supported={0x0C, 0x0D, 0x05, 0x49})
+        dongle = FakeDongle(car)
+        elm = bmwobd.ELM327(dongle.transport)
+        elm.init()
+        self.assertIn("ELM327", elm.version)
+        self.assertTrue({0x0C, 0x0D, 0x05, 0x49} <= elm.supported)
+        self.assertNotIn(0x11, elm.supported)
+        speed = elm.read(bmwobd.FIELD_BY_KEY["speed"])
+        self.assertIsInstance(speed, int)
+        self.assertIsNone(elm.read(bmwobd.FIELD_BY_KEY["throttle"]))     # NO DATA
+        self.assertIn("010D1", dongle.commands)
+        dongle.transport.close()
+
+    def test_old_clone_without_count_suffix(self):
+        dongle = FakeDongle(old_clone=True)
+        elm = bmwobd.ELM327(dongle.transport)
+        elm.init()
+        self.assertFalse(elm.count_suffix)
+        self.assertIsNotNone(elm.read(bmwobd.FIELD_BY_KEY["rpm"]))
+        dongle.transport.close()
+
+    def test_bus_error_raises(self):
+        class Broken(bmwobd.FakeCar):
+            def answer(self, cmd):
+                return "UNABLE TO CONNECT" if cmd.startswith("01") else super().answer(cmd)
+        dongle = FakeDongle(Broken())
+        elm = bmwobd.ELM327(dongle.transport)
+        with self.assertRaises(bmwobd.ObdError):
+            elm.init()
+        dongle.transport.close()
+
+
+class BrakeTest(unittest.TestCase):
+    def test_estimate(self):
+        b = bmwobd.BrakeEstimator()
+        self.assertIsNone(b.update(0.0, {"speed": 80, "accel_pedal": 14}))
+        self.assertEqual(b.update(1.0, {"speed": 79, "accel_pedal": 14}), 0)      # coasting
+        self.assertEqual(b.update(2.0, {"speed": 70, "accel_pedal": 14}), 1)      # hard stop
+        self.assertEqual(b.update(3.0, {"speed": 62, "accel_pedal": 40}), 0)      # pedal pressed
+        self.assertIsNone(b.update(4.0, {"rpm": 900}))                            # no speed
+
+
+class LogTest(EnvTest):
+    def write_log(self, boot, rows, opened_m):
+        os.makedirs(os.environ["BMW_OBD_DIR"], exist_ok=True)
+        path = os.path.join(os.environ["BMW_OBD_DIR"], f"obd_{boot}_{int(opened_m):08d}.jsonl")
+        with open(path, "w") as f:
+            f.write(json.dumps({"boot": boot, "m": opened_m, "t": 0, "fields": ["speed"]}) + "\n")
+            for m, t, v in rows:
+                f.write(json.dumps({"m": m, "t": t, "v": v}) + "\n")
+            f.write('{"m": 99')      # cut off by a power loss
+        return path
+
+    def test_clock_fixed_afterwards(self):
+        # The board booted with a stale clock (an hour slow), then bmwlive set
+        # it at boottime 100. Samples from before that belong an hour later.
+        real0 = 1_800_000_000
+        rows = [(m, real0 + m - (3600 if m < 100 else 0), {"speed": m}) for m in range(50, 151, 10)]
+        self.write_log("bootA", rows, 50)
+        tl = bmwobd.TelemetryLog()
+        self.assertEqual(tl.offsets["bootA"], real0)
+        got = tl.samples(real0 + 60, real0 + 120)
+        self.assertEqual([v["speed"] for _, v in got], [60, 70, 80, 90, 100, 110, 120])
+        self.assertEqual(got[0][0], real0 + 60)
+
+    def test_boots_kept_apart(self):
+        self.write_log("bootA", [(10, 1000, {"speed": 1}), (20, 1010, {"speed": 2})], 10)
+        self.write_log("bootB", [(5, 5000, {"speed": 3})], 5)
+        tl = bmwobd.TelemetryLog()
+        self.assertEqual([v["speed"] for _, v in tl.samples(0, 10000)], [1, 2, 3])
+        self.assertEqual(tl.samples(2000, 4000), [])
+
+    def test_writer_and_prune(self):
+        w = bmwobd.SampleWriter(os.environ["BMW_OBD_DIR"], boot="bootW", keep_days=30, max_mb=500)
+        for i in range(5):
+            w.write({"speed": i}, ["speed"])
+        w.close()
+        tl = bmwobd.TelemetryLog()
+        now = time.time()
+        self.assertEqual([v["speed"] for _, v in tl.samples(now - 60, now + 60)], [0, 1, 2, 3, 4])
+        old = self.write_log("bootOld", [(1, 1, {"speed": 0})], 1)
+        os.utime(old, (now - 40 * 86400, now - 40 * 86400))
+        bmwobd.prune_logs(os.environ["BMW_OBD_DIR"], keep_days=30, max_mb=500)
+        self.assertFalse(os.path.exists(old))
+        self.assertEqual(len(os.listdir(os.environ["BMW_OBD_DIR"])), 1)
+
+
+STAMP = "2026-10-07_08-27-18"
+
+
+def make_clipset():
+    start = datetime.datetime.strptime(STAMP, "%Y-%m-%d_%H-%M-%S")
+    cs = bmwcam.ClipSet("Manual")
+    cs.clips["Front"] = bmwcam.Clip("", "", start, "Manual", "Front", STAMP)
+    return cs
+
+
+def log_drive(test, seconds=20, step=0.5):
+    """Log the fake drive around STAMP, as the daemon would have."""
+    start = bmwobd.start_epoch(make_clipset().start)
+    boot_m = 1000.0
+    rows = []
+    car = bmwobd.FakeCar()
+    brake = bmwobd.BrakeEstimator()
+    t = -5.0
+    while t <= seconds + 5:
+        v = {k: round(x, 2) for k, x in car.values(t + 30).items()
+             if k in ("speed", "rpm", "accel_pedal", "coolant_temp")}
+        b = brake.update(t, v)
+        if b is not None:
+            v["braking"] = b
+        rows.append((boot_m + t, start + t, v))
+        t += step
+    LogTest.write_log(test, "bootS", rows, boot_m - 5)
+    return start
+
+
+class SidecarTest(EnvTest):
+    STAMP = STAMP
+
+    def clipset(self):
+        return make_clipset()
+
+    def log_drive(self, seconds=20, step=0.5):
+        return log_drive(self, seconds, step)
+
+    def test_write_sidecars(self):
+        self.log_drive()
+        bmwobd.save_settings({"record": ["speed", "rpm", "braking", "throttle"]})
+        out = os.path.join(self.d, "c", f"{self.STAMP}_Manual_Composite.mp4")
+        data = bmwobd.write_sidecars(out, self.clipset(), 20)
+        js, srt = bmwobd.sidecar_paths(out)
+        self.assertTrue(js.endswith(f"{self.STAMP}_Manual_Telemetry.json"))
+        self.assertTrue(srt.endswith(f"{self.STAMP}_Manual_Composite.srt"))
+        on_disk = json.loads(read(js))
+        self.assertEqual(on_disk, data)
+        # throttle wasn't logged, accel_pedal/coolant weren't asked for
+        self.assertEqual(data["columns"], ["t", "speed", "rpm", "braking"])
+        ts = [r[0] for r in data["samples"]]
+        self.assertGreaterEqual(min(ts), -1)
+        self.assertLessEqual(max(ts), 21)
+        self.assertEqual(data["duration"], 20)
+        text = read(srt)
+        self.assertIn("00:00:00,000 --> ", text)
+        self.assertIn("km/h", text)
+        self.assertIn("BRAKE", text)       # the fake drive brakes 5-15 s in
+        # not rewritten once it exists
+        os.utime(js, (1, 1))
+        bmwobd.write_sidecars(out, self.clipset(), 20)
+        self.assertEqual(os.path.getmtime(js), 1)
+
+    def test_no_telemetry_no_file(self):
+        out = os.path.join(self.d, "c", f"{self.STAMP}_Manual_Composite.mp4")
+        self.assertIsNone(bmwobd.write_sidecars(out, self.clipset(), 20))
+        self.assertFalse(os.path.exists(bmwobd.sidecar_paths(out)[0]))
+
+    def test_timeline_and_ass(self):
+        sidecar = {"columns": ["t", "speed", "braking"], "duration": 10,
+                   "samples": [[0.0, 10, 0], [0.3, 11, 0], [1.0, 20, 1], [8.0, 0, 0]]}
+        tl = bmwobd.timeline(sidecar, ["speed", "braking"])
+        # on a 0.25 s grid: the 0.3 s sample shows from 0.5 s
+        self.assertEqual(tl[0], (0.0, 0.5, ["10 km/h"]))
+        self.assertEqual(tl[1], (0.5, 1.0, ["11 km/h"]))
+        brake = [e for e in tl if "BRAKE" in e[2]]
+        self.assertEqual((brake[0][0], brake[-1][1]), (1.0, 6.25))   # stale after 5 s
+        self.assertEqual(tl[-1], (8.0, 10, ["0 km/h"]))
+        ass = bmwobd.ass_text(sidecar, ["speed", "braking"], 1920, 1080, position="top-right")
+        self.assertIn("PlayResX: 1920", ass)
+        self.assertIn(",9,", ass.split("Style: OBD,")[1])         # top-right alignment
+        self.assertIn("Dialogue: 0,0:00:01.00,", ass)
+        self.assertIn("{\\c&H3030FF&}BRAKE{\\c}", ass)
+        self.assertIsNone(bmwobd.ass_text(sidecar, ["rpm"], 1920, 1080))
+
+    def test_burnin_ass_respects_settings(self):
+        sidecar = {"columns": ["t", "speed", "rpm"], "duration": 2, "samples": [[0, 50, 2000]]}
+        path = os.path.join(self.d, "b.ass")
+        self.assertEqual(bmwobd.burnin_ass(sidecar, path, 640, 360, bmwobd.validate_settings({})), [])
+        st = bmwobd.validate_settings({"record": ["speed", "rpm", "throttle"],
+                                       "burnin": ["rpm", "throttle"]})
+        self.assertEqual(bmwobd.burnin_ass(sidecar, path, 640, 360, st), ["rpm"])
+        self.assertIn("2000 rpm", read(path))
+
+
+class DaemonTest(EnvTest):
+    def test_logs_from_emulator(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        car = bmwobd.FakeCar()
+
+        def serve():
+            conn, _ = srv.accept()
+            buf = b""
+            with conn:
+                while True:
+                    try:
+                        data = conn.recv(1024)
+                    except OSError:
+                        return
+                    if not data:
+                        return
+                    buf += data
+                    while b"\r" in buf:
+                        line, buf = buf.split(b"\r", 1)
+                        conn.sendall(car.answer(line.decode()).encode() + b"\r\r>")
+        threading.Thread(target=serve, daemon=True).start()
+        bmwobd.save_settings({"device": f"tcp:127.0.0.1:{port}",
+                              "record": ["speed", "rpm", "braking", "oil_temp"]})
+        os.environ["BMW_OBD_INTERVAL"] = "0.05"
+        daemon = bmwobd.Daemon(None)
+        old_log = bmwobd.log
+        bmwobd.log = lambda *a: None
+        try:
+            threading.Timer(2.5, lambda: setattr(daemon, "stopping", True)).start()
+            daemon.run()
+        finally:
+            bmwobd.log = old_log
+            srv.close()
+        status = bmwobd.read_status()
+        self.assertEqual(status["state"], "stopped")
+        self.assertIn("speed", status["values"])
+        self.assertEqual(status["elm"], "ELM327 v1.5")
+        now = time.time()
+        samples = bmwobd.TelemetryLog().samples(now - 30, now + 30)
+        self.assertGreater(len(samples), 5)
+        keys = set().union(*(v.keys() for _, v in samples))
+        self.assertEqual(keys, {"speed", "rpm", "braking", "oil_temp"})
+        # oil temperature is a slow value: read every 5 s, not every round
+        self.assertEqual(sum(1 for _, v in samples if "oil_temp" in v), 1)
+
+
+class FakeChar:
+    def __init__(self, uuid, *properties):
+        self.uuid = uuid
+        self.properties = list(properties)
+
+
+class FakeService:
+    def __init__(self, uuid, *chars):
+        self.uuid = uuid
+        self.characteristics = list(chars)
+
+
+def uuid16(x):
+    return f"0000{x}-0000-1000-8000-00805f9b34fb"
+
+
+def dongle_services():
+    """GATT layout like BLE OBD dongles: generic services, a vendor one, and
+    the serial data service (FFF0: notify FFF1, write FFF2)."""
+    return [
+        FakeService(uuid16("1800"), FakeChar(uuid16("2a00"), "read", "write")),
+        FakeService(uuid16("180a"), FakeChar(uuid16("2a29"), "read")),
+        FakeService("e7810a71-73ae-499d-8c15-faa9aef0c3f2",
+                    FakeChar("bef8d6c9-9c21-4c9e-b632-bd58c1009f9f", "read", "write", "notify")),
+        FakeService(uuid16("fff0"), FakeChar(uuid16("fff1"), "notify"),
+                    FakeChar(uuid16("fff2"), "write", "write-without-response")),
+    ]
+
+
+def fake_bleak(car=None, services=dongle_services, fail_connect=False):
+    """A stand-in for the bleak module, answering like bmwobd.FakeCar."""
+    import types
+    mod = types.ModuleType("bleak")
+    car = car or bmwobd.FakeCar()
+    log = {"writes": [], "response": [], "disconnected": False}
+
+    class BleakClient:
+        def __init__(self, address, disconnected_callback=None):
+            self.address = address
+            self.on_disconnect = disconnected_callback
+            self.pending = b""
+            self.services = None
+
+        async def connect(self):
+            if fail_connect:
+                raise RuntimeError("Device with address XX was not found")
+            self.services = services()
+
+        async def start_notify(self, char, callback):
+            self.callback = callback
+
+        async def write_gatt_char(self, char, data, response=False):
+            assert char.uuid == uuid16("fff2"), char.uuid
+            assert len(data) <= 20
+            log["writes"].append(bytes(data))
+            log["response"].append(response)
+            self.pending += data
+            while b"\r" in self.pending:
+                line, self.pending = self.pending.split(b"\r", 1)
+                answer = (car.answer(line.decode()) + "\r\r>").encode()
+                for i in range(0, len(answer), 20):     # notifications are small
+                    self.callback(char, bytearray(answer[i:i + 20]))
+
+        async def disconnect(self):
+            log["disconnected"] = True
+
+    class BleakScanner:
+        @staticmethod
+        async def discover(timeout=5):
+            dev = types.SimpleNamespace(address="00:04:3e:9a:bc:de", name="OBDLink CX")
+            return [dev]
+
+    mod.BleakClient = BleakClient
+    mod.BleakScanner = BleakScanner
+    mod.log = log
+    return mod
+
+
+class BleTest(EnvTest):
+    def setUp(self):
+        super().setUp()
+        self.saved = sys.modules.get("bleak")
+
+    def tearDown(self):
+        if self.saved is None:
+            sys.modules.pop("bleak", None)
+        else:
+            sys.modules["bleak"] = self.saved
+        super().tearDown()
+
+    def test_parse(self):
+        self.assertEqual(bmwobd.parse_device("ble:00:04:3e:9a:bc:de"), ("ble", "00:04:3E:9A:BC:DE", None))
+        with self.assertRaises(ValueError):
+            bmwobd.parse_device("ble:nope")
+
+    def test_pick_characteristics(self):
+        w, n, response = bmwobd.pick_characteristics(dongle_services())
+        self.assertEqual((w.uuid, n.uuid, response), (uuid16("fff2"), uuid16("fff1"), False))
+        # a dongle with one combined characteristic, written with response
+        combined = [FakeService(uuid16("ffe0"), FakeChar(uuid16("ffe1"), "write", "notify"))]
+        w, n, response = bmwobd.pick_characteristics(combined)
+        self.assertIs(w, n)
+        self.assertTrue(response)
+        # named explicitly
+        os.environ["BMW_OBD_BLE_WRITE"] = "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f"
+        os.environ["BMW_OBD_BLE_NOTIFY"] = "BEF8D6C9-9C21-4C9E-B632-BD58C1009F9F"
+        w, n, _ = bmwobd.pick_characteristics(dongle_services())
+        self.assertEqual(w.uuid, "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f")
+        os.environ["BMW_OBD_BLE_WRITE"] = uuid16("abcd")
+        with self.assertRaisesRegex(OSError, "BMW_OBD_BLE_WRITE"):
+            bmwobd.pick_characteristics(dongle_services())
+        del os.environ["BMW_OBD_BLE_WRITE"], os.environ["BMW_OBD_BLE_NOTIFY"]
+        with self.assertRaisesRegex(OSError, "set BMW_OBD_BLE_WRITE"):
+            bmwobd.pick_characteristics([FakeService(uuid16("1800"), FakeChar(uuid16("2a00"), "read"))])
+
+    def test_elm_over_ble(self):
+        sys.modules["bleak"] = mod = fake_bleak()
+        t = bmwobd.open_transport("ble:00:04:3E:9A:BC:DE")
+        try:
+            elm = bmwobd.ELM327(t)
+            elm.init()
+            self.assertIn("ELM327", elm.version)
+            self.assertIn(0x0D, elm.supported)
+            self.assertIsInstance(elm.read(bmwobd.FIELD_BY_KEY["speed"]), int)
+            self.assertAlmostEqual(elm.read(bmwobd.FIELD_BY_KEY["voltage"]), 14.1, places=1)
+        finally:
+            t.close()
+        self.assertTrue(mod.log["disconnected"])
+        self.assertFalse(any(mod.log["response"]))      # write-without-response offered
+        self.assertFalse(t.thread.is_alive())
+
+    def test_disconnect_is_noticed(self):
+        sys.modules["bleak"] = fake_bleak()
+        t = bmwobd.open_transport("ble:00:04:3E:9A:BC:DE")
+        try:
+            t.client.on_disconnect(t.client)
+            with self.assertRaises(ConnectionError):
+                t.read(1)
+            with self.assertRaises(ConnectionError):
+                t.write(b"ATZ\r")
+        finally:
+            t.close()
+
+    def test_connect_failure_and_missing_bleak(self):
+        sys.modules["bleak"] = fake_bleak(fail_connect=True)
+        with self.assertRaisesRegex(OSError, "was not found"):
+            bmwobd.open_transport("ble:00:04:3E:9A:BC:DE")
+        sys.modules["bleak"] = None         # import fails
+        with self.assertRaisesRegex(OSError, "python3-bleak"):
+            bmwobd.open_transport("ble:00:04:3E:9A:BC:DE")
+
+    def test_daemon_logs_over_ble(self):
+        sys.modules["bleak"] = fake_bleak()
+        bmwobd.save_settings({"device": "ble:00:04:3E:9A:BC:DE", "record": ["speed", "rpm"]})
+        os.environ["BMW_OBD_INTERVAL"] = "0.05"
+        daemon = bmwobd.Daemon(None)
+        old_log, old_power = bmwobd.log, bmwobd.bt_power_on
+        bmwobd.log, bmwobd.bt_power_on = (lambda *a: None), (lambda: None)
+        try:
+            threading.Timer(1.5, lambda: setattr(daemon, "stopping", True)).start()
+            daemon.run()
+        finally:
+            bmwobd.log, bmwobd.bt_power_on = old_log, old_power
+        now = time.time()
+        samples = bmwobd.TelemetryLog().samples(now - 30, now + 30)
+        self.assertGreater(len(samples), 3)
+        self.assertEqual(set().union(*(v.keys() for _, v in samples)), {"speed", "rpm"})
+
+    def test_scan_marks_ble_devices(self):
+        sys.modules["bleak"] = fake_bleak()
+        import subprocess
+        real_run = bmwobd.subprocess.run
+
+        def fake_run(cmd, **kw):
+            out = ("Device 00:1D:A5:68:98:8B OBDII\n"
+                   "Device 00:04:3E:9A:BC:DE 00-04-3E-9A-BC-DE\n"
+                   "Device F0:99:B6:44:55:66 Phone\n") if cmd[-1] == "devices" else ""
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        bmwobd.subprocess.run = fake_run
+        try:
+            devices = {d["address"]: d for d in bmwobd.bt_devices(scan_seconds=1)}
+        finally:
+            bmwobd.subprocess.run = real_run
+        self.assertEqual(devices["00:04:3E:9A:BC:DE"],
+                         {"address": "00:04:3E:9A:BC:DE", "name": "OBDLink CX", "ble": True, "likely_obd": True})
+        self.assertFalse(devices["00:1D:A5:68:98:8B"]["ble"])
+        self.assertFalse(devices["F0:99:B6:44:55:66"]["likely_obd"])
+
+
+class BmwcamHooksTest(EnvTest):
+    def test_build_command_with_burnin(self):
+        cs = bmwcam.ClipSet("Manual")
+        start = datetime.datetime(2026, 10, 7, 8, 27, 18)
+        for cam in ("Front", "Rear"):
+            cs.clips[cam] = bmwcam.Clip(f"/in/{cam}.mp4", "", start, "Manual", cam, "2026-10-07_08-27-18")
+        info = {"width": 1024, "height": 576, "fps": 30, "duration": 10, "codec": "h264", "has_audio": False}
+        infos = {c: dict(info) for c in cs.cameras}
+        self.assertEqual(bmwcam.composite_size(cs, infos), (1920, 540))
+        cmd = bmwcam.build_command(cs, infos, "/out.mp4", "rkmpp", burnin=("/tmp/bmwburnin_x.ass", ["speed", "rpm"]))
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("[vout]format=yuv420p,ass=filename=/tmp/bmwburnin_x.ass,format=nv12[vburn]", graph)
+        self.assertEqual(cmd[cmd.index("-map") + 1], "[vburn]")
+        comment = next(a for a in cmd if a.startswith("comment="))
+        self.assertEqual(bmwcam.comment_burnin(comment), ["speed", "rpm"])
+        plain = bmwcam.build_command(cs, infos, "/out.mp4", "rkmpp")
+        self.assertNotIn("ass=", plain[plain.index("-filter_complex") + 1])
+        self.assertEqual(bmwcam.comment_burnin(next(a for a in plain if a.startswith("comment="))), [])
+        with self.assertRaises(ValueError):
+            bmwcam.burnin_filter("/tmp/it's:here.ass", "nv12")
+
+    def test_burnin_command(self):
+        cmd = bmwcam.build_burnin_command("/c.mp4", "/c.partial", "/tmp/bmwburnin_y.ass", ["speed"], "rkmpp",
+                                          30, "Dashcam USB composite; cameras=Front; burnin=rpm")
+        self.assertEqual(cmd[cmd.index("-hwaccel") + 1], "rkmpp")
+        self.assertIn("format=yuv420p,ass=filename=/tmp/bmwburnin_y.ass,format=nv12", cmd)
+        self.assertIn("comment=Dashcam USB composite; cameras=Front; burnin=speed", cmd)
+        self.assertIn("hevc_rkmpp", cmd)
+
+    def test_weblist_and_compose_list_carry_sidecars(self):
+        root, store, composed = (os.path.join(self.d, x) for x in ("TeslaCam", "store", "composed"))
+        day = "BMWClips/Manual/2026-10-07"
+        os.makedirs(os.path.join(root, day))
+        os.makedirs(store)
+        rels = []
+        for cam in ("Front", "Rear"):
+            name = f"2026-10-07_08-27-18_Manual_Camera_{cam}.mp4"
+            with open(os.path.join(store, name), "wb") as f:
+                f.write(mp4(20) + b"\0" * 2000)
+            os.symlink(os.path.join(store, name), os.path.join(root, day, name))
+            rels.append(f"{day}/{name}")
+        log_drive(self)
+        lst, out_list, cmap = (os.path.join(self.d, x) for x in ("list", "outlist", "map"))
+        with open(lst, "w") as f:
+            f.write("".join(r + "\n" for r in rels))
+        short, bmwcam.SHORT_BYTES = bmwcam.SHORT_BYTES, 100
+        try:
+            with redirect_stdout(io.StringIO()):
+                rc = bmwcam.main(["compose-list", "--root", root, "--list", lst, "--out-root", composed,
+                                  "--out-list", out_list, "--map", cmap, "--defer", os.path.join(self.d, "defer"),
+                                  "--state", os.path.join(self.d, "state.json"), "--no-compose"])
+        finally:
+            bmwcam.SHORT_BYTES = short
+        self.assertEqual(rc, 0)
+        side = "BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Telemetry.json"
+        srt = "BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.srt"
+        self.assertEqual(sorted(read(out_list).split()), sorted([side, srt]))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            bmwcam.main(["weblist", "--root", root, "--composed-root", composed, "--cache", ""])
+        rec = json.loads(buf.getvalue())["recordings"][0]
+        self.assertEqual(rec["telemetry"], side)
+        self.assertIsNone(rec["composite"])
+
+
+if __name__ == "__main__":
+    unittest.main()

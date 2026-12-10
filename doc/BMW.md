@@ -1,6 +1,6 @@
 # BMW Drive Recorder support
 
-bmwUSB adapts teslausb to the BMW Drive Recorder, running on a Radxa Zero 3W
+Dashcam USB supports the BMW Drive Recorder, running on a Radxa Zero 3W
 (RK3566). The car writes to the emulated USB drive as before; this document
 covers what's different for BMW footage.
 For how the system as a whole works (snapshots, the archive loop, every
@@ -231,7 +231,7 @@ that answers the key questions:
 
 ### Running it in the car
 
-Either set it to start at boot (in `teslausb_setup_variables.conf`):
+Either set it to start at boot (in `dashcam-usb_setup_variables.conf`):
 
 ```
 export BMW_PROBE=true
@@ -239,7 +239,7 @@ export BMW_PROBE_INTERVAL=5
 export BMW_PROBE_SAVE_PARTIALS_MB=2000
 ```
 
-or start it by hand over SSH (for example via the teslausb Wi-Fi AP):
+or start it by hand over SSH (for example via the board's Wi-Fi AP):
 
 ```
 sudo /root/bin/bmw_probe.py run --interval 2 --save-partials 2000
@@ -294,9 +294,9 @@ which caps latency at roughly the snapshot interval plus segment overhead.
 ## Configuration reference
 
 All variables go in the config file as `export NAME=value`. On an installed
-system the active file is `/root/teslausb_setup_variables.conf` (edit it after
+system the active file is `/root/dashcam-usb_setup_variables.conf` (edit it after
 `/root/bin/remountfs_rw`, or put a complete replacement in
-`/teslausb/teslausb_setup_variables.conf`, which is moved into place at the
+`/dashcam-usb/dashcam-usb_setup_variables.conf`, which is moved into place at the
 next boot). archiveloop reads it at startup, so changes take effect after a
 reboot; setup doesn't need to run again. The `bmwcam.py` variables also work
 on the command line, e.g. `BMW_COMPOSE_TILE=native bmwcam.py compose ...`.

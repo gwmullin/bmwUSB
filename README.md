@@ -1,21 +1,29 @@
-# bmwUSB
+# Dashcam USB
 
-bmwUSB is a fork of [teslausb](https://github.com/marcone/teslausb) that adds
-support for the **BMW Drive Recorder**, targeting the Radxa Zero 3W (RK3566).
-It keeps all of teslausb's Tesla features, and additionally:
+Dashcam USB turns a small single-board computer into a smart USB drive for a
+car's dashcam: the car records to it as if it were a USB stick, and the board
+keeps, combines, serves and archives the recordings.
+
+It started as a fork of [teslausb](https://github.com/marcone/teslausb) (and
+was called bmwUSB for a while; the GitHub repository still is) and adds
+support for the **BMW Drive Recorder**, targeting the Radxa Zero 3W (RK3566):
 
 - archives BMW Drive Recorder clips (`<date>_<time>_<type>_Camera_<position>.mp4`)
   grouped by event type and date
 - combines the cameras of each BMW recording into a single H.265 video
-  (2x2 grid or side by side), using the RK3566's hardware encoder
-- includes a probe for recording how the car writes its files, aimed at
-  near-realtime re-encoding
+  (2x2 grid or side by side), using the RK3566's hardware encoder, while the
+  car is still recording
+- includes a probe for recording how the car writes its files
+
+teslausb's Tesla features (keep-awake, BLE pairing, TeslaCam folders, music,
+light show and boombox drives) are still there as an optional integration,
+used only when configured.
 
 ## Documentation
 
 | Document | What it covers |
 |---|---|
-| [How bmwUSB works](doc/Architecture.md) | Architecture, storage layout, the archive loop, and a reference of every component and the program that runs it |
+| [How Dashcam USB works](doc/Architecture.md) | Architecture, storage layout, the archive loop, and a reference of every component and the program that runs it |
 | [BMW Drive Recorder support](doc/BMW.md) | BMW file naming, composites, hardware encoding, the probe experiment |
 | [Live transcoding](doc/LiveTranscoding.md) | Composing BMW recordings while the car is still recording them |
 | [Installing on a Radxa Zero 3W](doc/RadxaZero3W.md) | Generic installer, pointing setup at this fork, building ffmpeg-rockchip |
@@ -28,27 +36,24 @@ It keeps all of teslausb's Tesla features, and additionally:
 | [Notifications](doc/ConfigureNotificationsForArchive.md) | Push notifications when archiving starts/finishes |
 | [External drive on a Pi 4](doc/Pi4ExternalDriveSetup.md) | Storing the drive images on a USB SSD |
 | [Building an image](pi-gen-sources/Readme.md) | Building a flashable Raspberry Pi OS image |
+| [Renamed from teslausb](doc/Rename.md) | What changed in the rename, and how existing boards move over |
 
-To install from this fork rather than upstream teslausb, set `REPO=gwmullin`,
-`REPO_NAME=bmwUSB` and `BRANCH` in `teslausb_setup_variables.conf`.
-On the Radxa Zero 3W, see [RadxaZero3W.md](doc/RadxaZero3W.md): the generic
-installer needs an extra step to use this fork.
+Setup downloads from `gwmullin/bmwUSB` by default (`REPO`, `REPO_NAME` and
+`BRANCH` in `dashcam-usb_setup_variables.conf` choose another source). On the
+Radxa Zero 3W, see [RadxaZero3W.md](doc/RadxaZero3W.md).
 
-## Intro (from teslausb)
+## Intro
 
-Raspberry Pi and other [SBCs](## "Single Board Computers") can emulate a USB drive, so can act as a drive for your Tesla to write dashcam footage to. Because the SBC has full access to the emulated drive, it can:
+Raspberry Pi and other [SBCs](## "Single Board Computers") can emulate a USB drive, so can act as a drive for your car to write dashcam footage to. Because the SBC has full access to the emulated drive, it can:
 
 - automatically copy the recordings to an archive server when you get home
-- hold both dashcam recordings and music files
-- automatically repair filesystem corruption produced by the Tesla's current failure to properly dismount the USB drives before cutting power to the USB ports
+- combine a multi-camera recording into one video as it's recorded
+- automatically repair filesystem corruption caused by the car cutting power without unmounting the drive
 - serve up a web UI to view or download the recordings
-- retain more than one hour of RecentClips (assuming large enough storage)
+- keep more recordings than the car would (assuming large enough storage)
 
-This video (not mine) has a nice overview of teslausb and how to install it:
-
-[![teslausb intro and installation](http://img.youtube.com/vi/ETs6r1vKTO8/0.jpg)](http://www.youtube.com/watch?v=ETs6r1vKTO8 "teslausb intro and installation")
-
-If you are interested in having more detailed information about how TeslaUsb works, have a look into the [wiki](https://github.com/marcone/teslausb/wiki).
+Upstream teslausb's [wiki](https://github.com/marcone/teslausb/wiki) has more
+background on how the drive emulation and archiving work.
 
 ## Prerequisites
 
@@ -63,7 +68,7 @@ Required:
 
 - [A Raspberry Pi or other SBC that supports USB OTG](https://github.com/marcone/teslausb/wiki/Hardware).
 - A Micro SD card, at least 64 GB in size, and an adapter (if necessary) to connect the card to your computer.
-- Cable(s) to connect the SBC to the Tesla (USB A/Micro B cable for the Pi Zero, USB A/C cable for the Pi 4 and 5, other SBCs vary)
+- Cable(s) to connect the SBC to the car (USB A/Micro B cable for the Pi Zero, USB A/C cable for the Pi 4 and 5, other SBCs vary)
 
 Optional:
 
@@ -72,7 +77,7 @@ Optional:
 
 ## Installing
 
-To install teslausb on a Raspberry Pi, it is recommended to use the [prebuilt image](https://github.com/marcone/teslausb/releases) and [one step setup instructions](doc/OneStepSetup.md). For other SBCs, start [here](https://github.com/marcone/teslausb/wiki/Installation)
+On a Raspberry Pi, use upstream teslausb's [prebuilt image](https://github.com/marcone/teslausb/releases) with the [one step setup instructions](doc/OneStepSetup.md), and set `REPO=gwmullin` and `REPO_NAME=bmwUSB` in the config file so setup installs Dashcam USB. On the Radxa Zero 3W and other SBCs, see [RadxaZero3W.md](doc/RadxaZero3W.md) and upstream's [installation notes](https://github.com/marcone/teslausb/wiki/Installation).
 
 ## Contributing
 
@@ -81,6 +86,6 @@ For pull requests, please split complex changes into multiple pull requests when
 
 ## Meta
 
-This repo contains steps and scripts originally from [this thread on Reddit](https://www.reddit.com/r/teslamotors/comments/9m9gyk/build_a_smart_usb_drive_for_your_tesla_dash_cam/)
+teslausb, which this project grew from, contains steps and scripts originally from [this thread on Reddit](https://www.reddit.com/r/teslamotors/comments/9m9gyk/build_a_smart_usb_drive_for_your_tesla_dash_cam/)
 
 Many people in that thread suggested that the scripts be hosted on GitHub but the author didn't seem interested in making that happen, so GitHub user "cimryan" hosted the scripts on GitHub with the Reddit user's permission.

@@ -1,4 +1,4 @@
-# Code review: bmwUSB (December 2026)
+# Code review: bmwUSB, now Dashcam USB (December 2026)
 
 A review of the repository at commit `3c39e34`. The focus is the BMW
 additions from that commit (`bmwcam.py`, `bmw_probe.py`, and the changes to
@@ -121,7 +121,7 @@ snapshot that still has unarchived files, and keep the archive-time lock.
 
 ## 3. Web UI: unauthenticated file access as root (High, **upstream**)
 
-**Where:** [teslausb-www/html/cgi-bin/](../teslausb-www/html/cgi-bin/),
+**Where:** [www/html/cgi-bin/](../www/html/cgi-bin/),
 [setup/pi/configure-web.sh](../setup/pi/configure-web.sh).
 
 * Basic auth is **off** unless `WEB_USERNAME`/`WEB_PASSWORD` are set.
@@ -140,7 +140,7 @@ makes www-data root-equivalent for any future CGI bug.
 in the config); in each CGI, resolve the path with `realpath -m` and refuse
 anything outside an allowlist (`/var/www/html/TeslaCam`, `/var/www/html/fs`);
 pass `--` before file arguments; limit the sudoers entry to the specific
-commands the CGI scripts run (`vcgencmd`, `setup-teslausb diagnose`,
+commands the CGI scripts run (`vcgencmd`, `setup-dashcam-usb diagnose`,
 `enable_gadget.sh`/`disable_gadget.sh`, `reboot`, `tesla-control`, `grep` on
 the config).
 
@@ -162,6 +162,9 @@ board. The workaround is in [RadxaZero3W.md](RadxaZero3W.md).
 `install.sh` (defaulting to this fork) and use them in all five URLs.
 Also point the "instructions are at ..." message and the config sample at
 this fork.
+
+**Status:** fixed in the rename to Dashcam USB ([Rename.md](Rename.md)):
+`install.sh` downloads from this repository, and setup defaults to it.
 
 ## 5. Composite audio is out of sync (Medium) *Fixed*
 
@@ -250,7 +253,7 @@ the same run or the next one).
 ## 10. Executable bit dropped from four scripts (Low) *Fixed*
 
 Commit `3c39e34` changed `run/archiveloop`, `run/make_snapshot.sh`,
-`setup/pi/setup-teslausb` and `pi-gen-sources/.../rc.local` from mode 755 to
+`setup/pi/setup-dashcam-usb` and `pi-gen-sources/.../rc.local` from mode 755 to
 644, and the working-tree copies are `-rw-------`. Installed copies are
 fine, because `copy_script` runs `chmod +x`. But anything that runs them
 straight from a checkout or a tarball fails (`./check.sh` still works
@@ -261,7 +264,7 @@ affected.
 **Fix:**
 
 ```bash
-git update-index --chmod=+x run/archiveloop run/make_snapshot.sh setup/pi/setup-teslausb pi-gen-sources/00-teslausb-tweaks/files/rc.local
+git update-index --chmod=+x run/archiveloop run/make_snapshot.sh setup/pi/setup-dashcam-usb pi-gen-sources/00-dashcam-usb-tweaks/files/rc.local
 ```
 
 ## 11. One bad value or file crashes `compose-list` (Low) *Fixed*
@@ -289,7 +292,7 @@ parse errors as `truncated`. `bmw_probe.mp4_summary` already does this.
 *Fixed upstream in `62cb58f`, `9200fd9` and `ad5708d`: the viewer has a BMW
 menu fed by `bmwcam.py weblist`.*
 
-**Where:** [teslausb-www/html/index.html](../teslausb-www/html/index.html)
+**Where:** [www/html/index.html](../www/html/index.html)
 around line 2852.
 
 `videolist.sh` lists every link under `/mutable/TeslaCam`, including
@@ -363,7 +366,7 @@ types that are `.`/`..` or contain characters outside `[A-Za-z0-9_-]`.
   tests skip themselves).
 * **Upstream URLs in user-facing messages.** The setup banner in
   `install.sh`, `doc/OneStepSetup.md` and the config sample still send users
-  to `marcone/teslausb` for this fork's instructions.
+  to `marcone/teslausb` for this fork's instructions. (Fixed in the rename.)
 * **Local secrets.** `.ssh-claude/` (an SSH private key) is git-ignored in
   the uncommitted `.gitignore` change. Commit that change so the key can't
   be added by accident.

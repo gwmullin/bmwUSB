@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bmwcam - BMW Drive Recorder clip tooling for bmwUSB.
+"""bmwcam - BMW Drive Recorder clip tooling for Dashcam USB.
 
 The BMW Drive Recorder writes one file per camera per recording, e.g.
 
@@ -738,7 +738,7 @@ def build_command(clipset, infos, out_path, accel, live=False):
     title = f"{clipset.stamp.replace('_', ' ', 1)} {clipset.event_type}"
     cmd += ["-tag:v", "hvc1", "-movflags", "+faststart",
             "-metadata", f"title={title}",
-            "-metadata", f"comment=bmwUSB composite; cameras={','.join(cams)}; layout={','.join(slots)}",
+            "-metadata", f"comment=Dashcam USB composite; cameras={','.join(cams)}; layout={','.join(slots)}",
             "-f", "mp4", out_path]
     return cmd
 

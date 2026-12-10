@@ -5,8 +5,8 @@ body:
     attributes:
       value: |
         **Is this the right place for my bug report?**
-        If you simply have a question, please check the [FAQ](/marcone/teslausb/wiki/FAQ) first, and/or check the [troubleshooting steps](/marcone/teslausb/wiki/Troubleshooting). If those do not answer your question use [Discord](https://discord.gg/b4MHf2x).
-        If you you are reporting a problem with teslausb itself, this is the right place.
+        If you simply have a question, please check the [documentation](/gwmullin/bmwUSB/tree/main-dev/doc) first, and upstream teslausb's [FAQ](/marcone/teslausb/wiki/FAQ) and [troubleshooting steps](/marcone/teslausb/wiki/Troubleshooting).
+        If you are reporting a problem with Dashcam USB itself, this is the right place.
         If the problem is a more general Linux or Raspberry Pi OS problem, then [the Raspberry Pi forums](https://www.raspberrypi.org/forums) may offer some help
 
   - type: textarea
@@ -30,6 +30,7 @@ body:
         - Raspberry Pi 4
         - Raspberry Pi 5
         - Radxa Zero
+        - Radxa Zero 3W
         - Rock Pi 4C plus
         - Other
     validations:
@@ -42,7 +43,8 @@ body:
       description: Which OS did you install?
       multiple: false
       options:
-        - Prebuilt TeslaUSB image
+        - Prebuilt teslausb image
+        - Radxa OS
         - Armbian
         - other
     validations:
@@ -51,14 +53,16 @@ body:
   - type: dropdown
     id: carmodel
     attributes:
-      label: Car Model
-      description: In which model car are you seeing the problem?
+      label: Car
+      description: In which car are you seeing the problem?
       multiple: false
       options:
-        - Model S
-        - Model 3
-        - Model X
-        - Model Y
+        - BMW
+        - Tesla Model S
+        - Tesla Model 3
+        - Tesla Model X
+        - Tesla Model Y
+        - Other
     validations:
       required: true
 
@@ -71,6 +75,7 @@ body:
       options:
         - Center console
         - Glove box
+        - Other
     validations:
       required: true
 
@@ -80,7 +85,7 @@ body:
       label: Logs
       description: |
         If the web interface is working, use it to download diagnostics and copy/paste or attach them here.
-        If the web interface is not working but you can ssh in to the Pi, run `sudo /root/bin/setup-teslausb diagnose` on the Pi to obtain diagnostics and attach them here.
+        If the web interface is not working but you can ssh in to the Pi, run `sudo /root/bin/setup-dashcam-usb diagnose` on the Pi to obtain diagnostics and attach them here.
 
   - type: textarea
     id: additional

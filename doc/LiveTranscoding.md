@@ -94,7 +94,7 @@ cam_disk.bin ──reflink every 5 s──► snapshot (read-only mount)
 
 ## Settings
 
-In `teslausb_setup_variables.conf`:
+In `dashcam-usb_setup_variables.conf`:
 
 | Variable | Default | Meaning |
 |---|---|---|

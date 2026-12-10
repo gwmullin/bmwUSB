@@ -258,7 +258,7 @@ def _write_tesla_api_json():
 def _get_log_timestamp():
     # I can't figure out how to get a timezone aware version of now() in
     # Python 2.7 without pytz, so I kludged this together. It outputs the
-    # same timestamp format as the other logging done by TeslaUSB's code.
+    # same timestamp format as the other logging done by this project's code.
     zone = time.tzname[time.daylight]
     return datetime.now().strftime('%a %d %b %H:%M:%S {} %Y'.format(zone))
 

@@ -1,7 +1,7 @@
-# How bmwUSB works
+# How Dashcam USB works
 
-bmwUSB is a fork of [teslausb](https://github.com/marcone/teslausb) that also
-supports the BMW Drive Recorder. A small Linux board (Raspberry Pi, or here a
+Dashcam USB started as a fork of [teslausb](https://github.com/marcone/teslausb)
+(see [Rename.md](Rename.md)) and adds support for the BMW Drive Recorder. A small Linux board (Raspberry Pi, or here a
 Radxa Zero 3W) plugs into the car's USB port and pretends to be a USB drive.
 The car records dashcam footage onto it. When the car gets home and the board
 can reach your archive server over Wi-Fi, the board copies the footage off.
@@ -25,7 +25,7 @@ multi-camera composites, the probe experiment) see [BMW.md](BMW.md).
 ```
                  USB (mass storage gadget)
   ┌──────────┐  ◄─────────────────────────►  ┌──────────────────────────────────────────┐
-  │   Car    │   sees "TeslaUSB CAM" drive   │ Board                                    │
+  │   Car    │   sees "DashcamUSB CAM" drive   │ Board                                    │
   └──────────┘                               │                                          │
                                              │  /backingfiles/cam_disk.bin  ◄── car     │
                                              │        │  writes here                    │
@@ -66,12 +66,12 @@ The key ideas:
 
 ## Storage layout
 
-`setup-teslausb` repartitions the boot disk (or a separate `DATA_DRIVE`) into:
+`setup-dashcam-usb` repartitions the boot disk (or a separate `DATA_DRIVE`) into:
 
 | Mount | Filesystem | Purpose |
 |---|---|---|
 | `/` | ext4, **mounted read-only** | OS and scripts in `/root/bin`. Read-only so a power cut can't corrupt it. Use `remountfs_rw` to change it. |
-| `/teslausb` | symlink to `/boot/firmware` (or `/boot`) | Boot partition. Holds `teslausb_setup_variables.conf` before setup, the setup log and marker files. |
+| `/dashcam-usb` | symlink to `/boot/firmware` (or `/boot`) | Boot partition. Holds `dashcam-usb_setup_variables.conf` before setup, the setup log and marker files. |
 | `/backingfiles` | XFS with `reflink=1` | Drive images and snapshots. Reflink support is what makes cheap snapshots possible. |
 | `/mutable` | ext4, ~300 MB | Small writable area: `archiveloop.log`, the `TeslaCam` symlink tree, the "already archived" list, rclone/SSH config. |
 | `/tmp`, `/var/log`, `/var/tmp`, `/var/spool` | tmpfs | Scratch space in RAM, so normal operation doesn't write to the root fs. |
@@ -99,18 +99,18 @@ BMWClips/<type>/<date>/...       BMW Drive Recorder clips (Manual, ...)
 
 ## Boot sequence
 
-1. **`/etc/rc.local`** (from `pi-gen-sources/00-teslausb-tweaks/files/rc.local`)
+1. **`/etc/rc.local`** (from `pi-gen-sources/00-dashcam-usb-tweaks/files/rc.local`)
    runs at every boot. On a fresh image it brings up Wi-Fi from the config
-   file, downloads `setup-teslausb` and runs it (headless setup). Once setup
+   file, downloads `setup-dashcam-usb` and runs it (headless setup). Once setup
    has finished it does nothing else.
 2. **systemd mounts** `/backingfiles` and `/mutable`, which triggers
-   **`teslausb.service`** (created by `configure.sh`):
+   **`dashcam-usb.service`** (created by `configure.sh`):
    `ExecStart=/bin/bash /root/bin/archiveloop`, `Restart=always`.
 3. **autofs** mounts each snapshot on demand under
-   `/tmp/snapshots/snap-NNNNNN` (map: `auto.teslausb`), and the music,
+   `/tmp/snapshots/snap-NNNNNN` (map: `auto.dashcam-usb`), and the music,
    lightshow and boombox images under `/var/www/html/fs/` (map: `auto.www`).
 4. **nginx + fcgiwrap** serve the web UI on port 80. The `cttseraser` FUSE
-   filesystem mounts `/mutable/TeslaCam` at `/var/www/html/TeslaCam`.
+   filesystem mounts `/mutable/TeslaCam` at `/var/www/html/recordings`.
 
 ## Runtime: the archive loop
 
@@ -184,7 +184,7 @@ back, so it archives straight away.
 | Fast blink | Archive reachable, archiving in progress. |
 | Heartbeat (double blink) | Archiving done, waiting for the car to leave. |
 | Steady flashes during setup | Setup progress (number of flashes = stage). |
-| All LEDs strobing | Setup error, see `/teslausb/teslausb-headless-setup.log`. |
+| All LEDs strobing | Setup error, see `/dashcam-usb/dashcam-usb-headless-setup.log`. |
 
 ## Component reference
 
@@ -194,18 +194,18 @@ Everything under `run/` is installed to `/root/bin/` on the device.
 
 | Component | Program | Started by | Purpose |
 |---|---|---|---|
-| Archive daemon | `run/archiveloop` (bash) | `teslausb.service` | Main loop described above: snapshots, archiving, cleanup, LEDs, background helpers. |
-| Shared environment | `setup/pi/envsetup.sh` (sourced) | Every script | Loads `/root/teslausb_setup_variables.conf`, maps old variable names to new ones, sets defaults, finds the status LED, detects the board (`isPi4`, `isRadxaZero`, ...), and provides `losetup_find_show`. |
-| USB gadget on | `run/enable_gadget.sh` | archiveloop, web UI | Builds a configfs USB gadget named `teslausb` with one mass-storage LUN per drive image (cam, music, lightshow, boombox) and binds it to the USB controller. |
+| Archive daemon | `run/archiveloop` (bash) | `dashcam-usb.service` | Main loop described above: snapshots, archiving, cleanup, LEDs, background helpers. |
+| Shared environment | `setup/pi/envsetup.sh` (sourced) | Every script | Loads `/root/dashcam-usb_setup_variables.conf`, maps old variable names to new ones, sets defaults, finds the status LED, detects the board (`isPi4`, `isRadxaZero`, ...), and provides `losetup_find_show`. |
+| USB gadget on | `run/enable_gadget.sh` | archiveloop, web UI | Builds a configfs USB gadget named `dashcam-usb` with one mass-storage LUN per drive image (cam, music, lightshow, boombox) and binds it to the USB controller. |
 | USB gadget off | `run/disable_gadget.sh` | archiveloop, web UI | Detaches and tears down that gadget so the board can safely fsck/mount the images. |
 | Snapshot | `run/make_snapshot.sh` | archiveloop | `cp --reflink` of `cam_disk.bin`, optional fsck, write a `.toc`, discard it if identical to the last one, otherwise build the `/mutable/TeslaCam` symlinks (Tesla folders plus BMW clips by type and date). |
 | Snapshot release | `run/release_snapshot.sh` | `manage_free_space.sh`, `make_snapshot.sh` | Unmounts and deletes a snapshot and removes the symlinks that pointed into it. |
 | Free-space manager | `run/manage_free_space.sh` | archiveloop `freespacemanager` | Deletes the oldest snapshots (down to the newest one), then the oldest BMW composites, uploaded ones first, until free space reaches the reserve. |
 | Idle detector | `run/waitforidle` | archiveloop `snapshotloop` | Watches the gadget's `file-storage` kernel thread write counter and waits (up to 90 s) for 5 s with no writes, so snapshots don't land mid-burst. |
-| Snapshot automount map | `run/auto.teslausb` (dash) | autofs | Returns mount options for `/tmp/snapshots/snap-*`: the image file, read-only, at the partition offset. |
+| Snapshot automount map | `run/auto.dashcam-usb` (dash) | autofs | Returns mount options for `/tmp/snapshots/snap-*`: the image file, read-only, at the partition offset. |
 | Extra-drive automount map | `run/auto.www` (dash) | autofs | Same for Music, LightShow and Boombox under `/var/www/html/fs/`, read-write (for the web file browser). |
-| Mount helpers | `run/mountoptsforimage`, `run/mountimage` | autofs maps, `make_snapshot.sh` | Work out the filesystem type (vfat/exfat) and partition offset in an image and mount it. `mountimage` is also linked as `/sbin/mount.teslausb`. |
-| Root fs unlock | `run/remountfs_rw` | You, setup | Remounts `/` and `/teslausb` read-write until the next reboot. |
+| Mount helpers | `run/mountoptsforimage`, `run/mountimage` | autofs maps, `make_snapshot.sh` | Work out the filesystem type (vfat/exfat) and partition offset in an image and mount it. `mountimage` is also linked as `/sbin/mount.dashcam-usb`. |
+| Root fs unlock | `run/remountfs_rw` | You, setup | Remounts `/` and `/dashcam-usb` read-write until the next reboot. |
 | Force sync | `run/force_sync.sh` | You | Triggers an archive run now (see above). |
 
 ### Archive backends
@@ -260,7 +260,7 @@ ends. Configure at most one method:
 | `TESLA_BLE_VIN` | Bluetooth LE through Tesla's `tesla-control` binary (`/root/bin/tesla-control`, key in `/root/.ble/`). Pair from the web UI. |
 | `KEEP_AWAKE_WEBHOOK_URL` | POSTs `{"awake_command": "start" | "nudge" | "stop"}` to your own webhook (e.g. Home Assistant). |
 
-These are Tesla-specific. With a BMW, the car's USB power behaviour decides
+These are part of the optional Tesla integration. With a BMW, the car's USB power behaviour decides
 how long the board has after the car is switched off.
 
 `run/tesla_api.py` is a legacy Tesla owner-API client. Nothing installs or
@@ -281,26 +281,26 @@ Set-up: [ConfigureNotificationsForArchive.md](ConfigureNotificationsForArchive.m
 
 | Component | Program | Purpose |
 |---|---|---|
-| Web server | nginx, config `teslausb-www/teslausb.nginx` | Serves `/var/www/html` on port 80, plus `/BMWComposed/` and `/TeslaCam/BMWComposed/` from `/backingfiles/bmw_composed/` (composites kept on the board). Optional basic auth when `WEB_USERNAME`/`WEB_PASSWORD` are set. |
-| Static UI | `teslausb-www/html/` (`index.html`, `filebrowser.js`, ...) plus the prebuilt viewer downloaded from teslausb-webui into `/var/www/html/new` | Video viewer (Tesla clips, plus a BMW menu, see [BMW.md](BMW.md#web-viewer)), file browser for the music/lightshow/boombox drives, logs, diagnostics, settings. The optional `/new` UI comes from upstream and doesn't show BMW recordings. |
-| Video FS | `teslausb-www/cttseraser.cpp`, built to `/root/cttseraser` and mounted via `/sbin/mount.ctts` | Read-only FUSE view of `/mutable/TeslaCam` at `/var/www/html/TeslaCam` that blanks the MP4 `ctts` box so the car's videos play correctly in browsers. |
-| CGI scripts | `teslausb-www/html/cgi-bin/*.sh` via fcgiwrap (run as `www-data` with passwordless sudo) | `status.sh` (JSON status), `videolist.sh` (Tesla clips), `bmwclips.sh` (BMW recordings as JSON, via `bmwcam.py weblist`), `config.sh`, `trigger_sync.sh`, `toggledrives.sh` (gadget on/off), `diagnose.sh`, `reboot.sh`; file operations `ls/cp/mv/rm/mkdir/upload/download/downloadzip.sh`; BLE `pairBLEkey.sh`, `checkBLEstatus.sh`; `randomdata.sh` (speed test). |
+| Web server | nginx, config `www/dashcam-usb.nginx` | Serves `/var/www/html` on port 80, plus `/BMWComposed/` and `/recordings/BMWComposed/` from `/backingfiles/bmw_composed/` (composites kept on the board). Optional basic auth when `WEB_USERNAME`/`WEB_PASSWORD` are set. |
+| Static UI | `www/html/` (`index.html`, `filebrowser.js`, ...) plus the prebuilt viewer downloaded from teslausb-webui into `/var/www/html/new` | Video viewer (Tesla clips, plus a BMW menu, see [BMW.md](BMW.md#web-viewer)), file browser for the music/lightshow/boombox drives, logs, diagnostics, settings. The optional `/new` UI comes from upstream and doesn't show BMW recordings. |
+| Video FS | `www/cttseraser.cpp`, built to `/root/cttseraser` and mounted via `/sbin/mount.ctts` | Read-only FUSE view of `/mutable/TeslaCam` at `/var/www/html/recordings` that blanks the MP4 `ctts` box so the car's videos play correctly in browsers. |
+| CGI scripts | `www/html/cgi-bin/*.sh` via fcgiwrap (run as `www-data` with passwordless sudo) | `status.sh` (JSON status), `videolist.sh` (Tesla clips), `bmwclips.sh` (BMW recordings as JSON, via `bmwcam.py weblist`), `config.sh`, `trigger_sync.sh`, `toggledrives.sh` (gadget on/off), `diagnose.sh`, `reboot.sh`; file operations `ls/cp/mv/rm/mkdir/upload/download/downloadzip.sh`; BLE `pairBLEkey.sh`, `checkBLEstatus.sh`; `randomdata.sh` (speed test). |
 
 Logs are linked into the web root: `archiveloop.log`,
-`teslausb-headless-setup.log` and `diagnostics.txt`.
+`dashcam-usb-headless-setup.log` and `diagnostics.txt`.
 
 ### Setup and installation
 
 | Component | Program | Purpose |
 |---|---|---|
-| Image build | `pi-gen-sources/` (`prepare.sh`, `pi-gen-config`, `00-teslausb-tweaks/`) | Plugs into Raspberry Pi's pi-gen to build a flashable image with the packages, `rc.local`, `run_once` hook and sample config already in place. See [pi-gen-sources/Readme.md](../pi-gen-sources/Readme.md). |
-| First boot | `rc.local` | Connects Wi-Fi from the config, fetches `setup-teslausb` from `REPO`/`REPO_NAME`/`BRANCH`, runs it, and strobes LEDs on failure. |
-| Non-Pi prep | `setup/generic/install.sh` | Makes other Debian SBCs (Radxa, Rock Pi, ...) look enough like Raspberry Pi OS for the main installer, then installs `setup-teslausb`. |
-| Main installer | `setup/pi/setup-teslausb` | Idempotent installer and maintenance tool. Downloads the repo tarball, enables the `dwc2` USB overlay, grows the root fs, partitions storage, creates the drive images, sets hostname/timezone, runs the `configure-*` scripts, makes the root fs read-only and marks setup done. Subcommands: `upgrade`, `diagnose`, `install <path>`. |
+| Image build | `pi-gen-sources/` (`prepare.sh`, `pi-gen-config`, `00-dashcam-usb-tweaks/`) | Plugs into Raspberry Pi's pi-gen to build a flashable image with the packages, `rc.local`, `run_once` hook and sample config already in place. See [pi-gen-sources/Readme.md](../pi-gen-sources/Readme.md). |
+| First boot | `rc.local` | Connects Wi-Fi from the config, fetches `setup-dashcam-usb` from `REPO`/`REPO_NAME`/`BRANCH`, runs it, and strobes LEDs on failure. |
+| Non-Pi prep | `setup/generic/install.sh` | Makes other Debian SBCs (Radxa, Rock Pi, ...) look enough like Raspberry Pi OS for the main installer, then installs `setup-dashcam-usb`. |
+| Main installer | `setup/pi/setup-dashcam-usb` | Idempotent installer and maintenance tool. Downloads the repo tarball, enables the `dwc2` USB overlay, grows the root fs, partitions storage, creates the drive images, sets hostname/timezone, runs the `configure-*` scripts, makes the root fs read-only and marks setup done. Subcommands: `upgrade`, `diagnose`, `install <path>`. |
 | Config check | `setup/pi/verify-configuration.sh` | Before anything changes, checks the board has a USB device controller (UDC), the kernel's XFS supports reflinks, and required variables are set. |
 | Partitioning | `setup/pi/create-backingfiles-partition.sh` | Creates the XFS `backingfiles` and ext4 `mutable` partitions, adds fstab entries. |
 | Drive images | `setup/pi/create-backingfiles.sh` | Creates `cam_disk.bin` and the optional music, lightshow and boombox images (sparse file, one partition, vfat or exfat). `CAM_SIZE` can be a size or a percentage. |
-| Runtime install | `setup/pi/configure.sh` | Validates archive and notification settings, installs the chosen archive backend, BMW deps (python3, ffmpeg), keep-awake and notification scripts, and writes and enables `teslausb.service`. |
+| Runtime install | `setup/pi/configure.sh` | Validates archive and notification settings, installs the chosen archive backend, BMW deps (python3, ffmpeg), keep-awake and notification scripts, and writes and enables `dashcam-usb.service`. |
 | Optional services | `configure-samba.sh`, `configure-ap.sh`, `configure-web.sh`, `configure-automount.sh`, `configure-ssh.sh` | Samba share of the recordings (if `SAMBA_ENABLED`); Wi-Fi access point (if `AP_SSID` is set); nginx web UI (always); autofs maps (always); root SSH key (`SSH_ROOT_PUBLIC_KEY`) and optionally disabling password login. |
 | Read-only root | `setup/pi/make-root-fs-readonly.sh` | Adds `ro` to cmdline and fstab, moves `/tmp`, logs and spool to tmpfs, disables swap and services that write to disk. |
 | One-off migrations | `setup/pi/once/*` | Run once per install (tracked by checksum in `/mutable/once/`), e.g. `clean_sentry_files_archived`. |
@@ -309,7 +309,7 @@ Logs are linked into the web root: `archiveloop.log`,
 
 | Tool | Purpose |
 |---|---|
-| `tools/merge_config.sh` | Merge an old `teslausb_setup_variables.conf` into a newer sample. |
+| `tools/merge_config.sh` | Merge an old `dashcam-usb_setup_variables.conf` into a newer sample. |
 | `tools/resize-image.sh` | Grow a drive image file. |
 | `tools/updatemutableinodes.sh` | Reformat `/mutable` with more inodes if the symlink tree runs out. |
 | `tools/checksnapshotlinks.sh` | Check that RecentClips links match the snapshot contents. |
@@ -319,18 +319,18 @@ Logs are linked into the web root: `archiveloop.log`,
 
 ## Configuration
 
-All settings live in one shell file, **`/root/teslausb_setup_variables.conf`**.
+All settings live in one shell file, **`/root/dashcam-usb_setup_variables.conf`**.
 Before setup you put it on the boot partition as
-`/teslausb/teslausb_setup_variables.conf`, and setup moves it. The annotated
+`/dashcam-usb/dashcam-usb_setup_variables.conf`, and setup moves it. The annotated
 template is
-[`teslausb_setup_variables.conf.sample`](../pi-gen-sources/00-teslausb-tweaks/files/teslausb_setup_variables.conf.sample).
+[`dashcam-usb_setup_variables.conf.sample`](../pi-gen-sources/00-dashcam-usb-tweaks/files/dashcam-usb_setup_variables.conf.sample).
 
 The most important variables:
 
 | Group | Variables |
 |---|---|
-| Source | `REPO`, `REPO_NAME` (`bmwUSB` for this fork), `BRANCH` |
-| Network | `SSID`, `WIFIPASS`, `TESLAUSB_HOSTNAME`, `AP_SSID`, `AP_PASS` |
+| Source | `REPO` (default `gwmullin`), `REPO_NAME` (default `bmwUSB`), `BRANCH` (default `main-dev`) |
+| Network | `SSID`, `WIFIPASS`, `DASHCAM_USB_HOSTNAME`, `AP_SSID`, `AP_PASS` |
 | Storage | `CAM_SIZE`, `MUSIC_SIZE`, `LIGHTSHOW_SIZE`, `BOOMBOX_SIZE`, `DATA_DRIVE`, `USE_EXFAT` |
 | Archive | `ARCHIVE_SYSTEM`, `ARCHIVE_SERVER`, `SHARE_NAME`, `SHARE_USER`, `SHARE_PASSWORD`, `RSYNC_*`, `RCLONE_*`, `ARCHIVE_DELAY`, `SNAPSHOT_INTERVAL`, `SNAPSHOT_MODE` |
 | What to archive | `ARCHIVE_SAVEDCLIPS`, `ARCHIVE_SENTRYCLIPS`, `ARCHIVE_RECENTCLIPS`, `ARCHIVE_TRACKMODECLIPS`, `ARCHIVE_BMWCLIPS` |
@@ -350,24 +350,24 @@ sudo -i
 ```
 
 ```bash
-nano /root/teslausb_setup_variables.conf
+nano /root/dashcam-usb_setup_variables.conf
 ```
 
 ```bash
-/root/bin/setup-teslausb
+/root/bin/setup-dashcam-usb
 ```
 
-Re-running `setup-teslausb` is safe. It only redoes what changed. To pull the
-latest scripts from `REPO`/`BRANCH`, run `setup-teslausb upgrade` instead.
+Re-running `setup-dashcam-usb` is safe. It only redoes what changed. To pull the
+latest scripts from `REPO`/`BRANCH`, run `setup-dashcam-usb upgrade` instead.
 
 ## Logs and troubleshooting
 
 | What | Where |
 |---|---|
 | Archive loop activity | `/mutable/archiveloop.log` (web: `/archiveloop.log`) |
-| Setup progress/errors | `/teslausb/teslausb-headless-setup.log` |
-| Full health report | `sudo /root/bin/setup-teslausb diagnose` (web: Diagnostics) |
-| Service status | `systemctl status teslausb`, `journalctl -u teslausb` |
+| Setup progress/errors | `/dashcam-usb/dashcam-usb-headless-setup.log` |
+| Full health report | `sudo /root/bin/setup-dashcam-usb diagnose` (web: Diagnostics) |
+| Service status | `systemctl status dashcam-usb`, `journalctl -u dashcam-usb` |
 | USB connection state | `cat /sys/class/udc/*/state` (`configured` = the car is using the drive) |
 | BMW composite step | `archiveloop.log` lines from `bmwcam`; `bmwcam.py doctor` for encoder checks; held-back clips and failure counts in `/mutable/bmw_state.json` |
 | BMW probe | `/tmp/bmw_probe.log`, `/backingfiles/bmwprobe/sessions/` |
@@ -389,7 +389,7 @@ run/                      runtime scripts, installed to /root/bin
 setup/pi/                 installer and configure-* steps
 setup/generic/            pre-install for non-Raspberry-Pi boards
 pi-gen-sources/           custom Raspberry Pi OS image build
-teslausb-www/             nginx config, web UI, CGI scripts, cttseraser
+www/                      nginx config, web UI, CGI scripts, cttseraser
 tools/                    maintenance and development utilities
 tests/                    unit/integration tests
 doc/                      documentation (you are here)
@@ -409,9 +409,8 @@ sample-footage/           local-only real footage (git-ignored)
 - **Without the car:** `tools/bmw_fake_recorder.py` plus
   `bmw_probe.py run --dir` (see [BMW.md](BMW.md#testing-without-the-car)), and
   `bmwcam.py compose -n` to print ffmpeg commands without running them.
-- **Installing from this fork:** set `REPO=gwmullin`, `REPO_NAME=bmwUSB` and
-  `BRANCH=<your branch>` in the config so `rc.local` and `setup-teslausb`
-  download this repository instead of upstream teslausb. On the Radxa the
-  generic installer needs an extra step, see [RadxaZero3W.md](RadxaZero3W.md).
+- **Installing a branch:** set `BRANCH=<your branch>` (and `REPO`/`REPO_NAME`
+  for a fork) in the config so `rc.local` and `setup-dashcam-usb` download
+  it. On the Radxa, see [RadxaZero3W.md](RadxaZero3W.md).
 - More on iterating on the board, conventions and CI coverage:
   [Development.md](Development.md).

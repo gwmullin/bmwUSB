@@ -1,4 +1,4 @@
-# Developing bmwUSB
+# Developing Dashcam USB
 
 ## Repository layout
 
@@ -6,10 +6,10 @@
 |---|---|
 | [run/](../run/) | Runtime scripts installed to `/root/bin`: `archiveloop`, snapshot handling, gadget control, notifications, `bmwcam.py`, `bmw_probe.py` |
 | [run/*_archive/](../run/) | One directory per archive backend (see [Architecture.md](Architecture.md#archive-modules)) |
-| [setup/pi/](../setup/pi/) | `setup-teslausb` and the configure/create scripts it runs |
+| [setup/pi/](../setup/pi/) | `setup-dashcam-usb` and the configure/create scripts it runs |
 | [setup/generic/](../setup/generic/) | Pre-installer for non-Raspberry Pi boards |
 | [pi-gen-sources/](../pi-gen-sources/) | Raspberry Pi image build: `rc.local`, config sample |
-| [teslausb-www/](../teslausb-www/) | Web UI (static HTML/JS, shell CGI, nginx config, FUSE helper) |
+| [www/](../www/) | Web UI (static HTML/JS, shell CGI, nginx config, FUSE helper) |
 | [tools/](../tools/) | Standalone helpers: `install-ffmpeg-rockchip.sh`, `bmw_fake_recorder.py`, image resize, snapshot link checks |
 | [tests/](../tests/) | `test_bmwcam.py`, `test_bmwlive.py` (Python unit tests), shell tests for backing-file creation |
 | [sample-footage/](../sample-footage/) | Local-only real footage and probe sessions (git-ignored) |
@@ -67,9 +67,9 @@ scp run/bmwcam.py run/archiveloop root@<board>:/root/bin/
 ```
 
 Then reboot the board (archiveloop only re-reads scripts and config when it
-starts). Keep the executable bit: `setup-teslausb` sets it when installing,
+starts). Keep the executable bit: `setup-dashcam-usb` sets it when installing,
 but `scp` copies the local mode. To install a branch properly, set `BRANCH`
-(and `REPO`/`REPO_NAME`) in the config and run `/root/bin/setup-teslausb`.
+(and `REPO`/`REPO_NAME`) in the config and run `/root/bin/setup-dashcam-usb`.
 
 ## Conventions
 

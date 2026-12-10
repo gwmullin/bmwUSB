@@ -1,9 +1,8 @@
-# Installing bmwUSB on a Radxa Zero 3W
+# Installing Dashcam USB on a Radxa Zero 3W
 
-The Radxa Zero 3W (RK3566) isn't a Raspberry Pi, so it uses teslausb's
-generic installer ([setup/generic/install.sh](../setup/generic/install.sh))
-rather than the prebuilt Pi image. This page covers what's different when
-installing this fork rather than upstream teslausb.
+The Radxa Zero 3W (RK3566) isn't a Raspberry Pi, so it uses the generic
+installer ([setup/generic/install.sh](../setup/generic/install.sh)) rather
+than a prebuilt Pi image.
 
 ## 1. Base OS
 
@@ -17,30 +16,7 @@ The installer needs at least 32 GB of unpartitioned space after the root
 partition. If there isn't, it will try to shrink the root filesystem, which
 only works when root is the last partition.
 
-## 2. Point setup at this fork
-
-Setup downloads its scripts from GitHub using three config variables. For
-this fork, set all three in `teslausb_setup_variables.conf`:
-
-```bash
-export REPO=gwmullin
-export REPO_NAME=bmwUSB
-export BRANCH=main-dev
-```
-
-`REPO_NAME` only exists in this fork. Without it, setup looks for a
-repository called `teslausb` under `REPO`.
-
-## 3. Run the generic installer, then swap in this fork's rc.local
-
-> **Known problem:** `setup/generic/install.sh` always downloads the
-> **upstream** `rc.local` and config sample from `marcone/teslausb`. Upstream
-> `rc.local` doesn't know about `REPO_NAME`, so it tries to fetch
-> `github.com/gwmullin/teslausb/...`, which doesn't exist, and retries
-> forever. See [CodeReview.md](CodeReview.md).
-
-Until the installer is fixed, run it from this fork and replace `rc.local`
-before continuing:
+## 2. Run the generic installer
 
 ```bash
 sudo -i
@@ -48,25 +24,24 @@ curl -s https://raw.githubusercontent.com/gwmullin/bmwUSB/main-dev/setup/generic
 ```
 
 If the installer has to shrink the root filesystem it reboots and runs again
-by itself; wait until it prints the "To continue teslausb setup" box. Then:
+by itself; wait until it prints the "To continue Dashcam USB setup" box.
+
+## 3. Configure and run setup
+
+Fill in `/dashcam-usb/dashcam-usb_setup_variables.conf` (the installer puts
+the [sample](../pi-gen-sources/00-dashcam-usb-tweaks/files/dashcam-usb_setup_variables.conf.sample)
+there; it documents the `BMW_*` settings), then run `/etc/rc.local`. Setup
+reboots a few times; progress is in
+`/dashcam-usb/dashcam-usb-headless-setup.log`.
+
+Setup downloads from `gwmullin/bmwUSB`'s `main-dev` branch. To install
+something else, set these in the config file:
 
 ```bash
-curl -o /etc/rc.local https://raw.githubusercontent.com/gwmullin/bmwUSB/main-dev/pi-gen-sources/00-teslausb-tweaks/files/rc.local
+export REPO=gwmullin
+export REPO_NAME=bmwUSB
+export BRANCH=main-dev
 ```
-
-```bash
-chmod a+x /etc/rc.local
-```
-
-Then fill in `/teslausb/teslausb_setup_variables.conf` (start from this
-fork's
-[sample](../pi-gen-sources/00-teslausb-tweaks/files/teslausb_setup_variables.conf.sample),
-which documents the `BMW_*` settings; the installer drops the upstream sample
-there), and run `/etc/rc.local`. Setup reboots a few times; progress is in
-`/teslausb/teslausb-headless-setup.log`.
-
-Once the fork's `setup-teslausb` has run, it keeps `/etc/rc.local` in sync
-with the fork on its own.
 
 ## 4. Hardware video encoding
 

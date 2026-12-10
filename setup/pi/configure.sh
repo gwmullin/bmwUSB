@@ -308,13 +308,13 @@ function check_and_configure_tesla_ble () {
     else
       log_progress "WARNING: Tesla BLE keys exist, but the car is not reachable."
       log_progress "If you are performing setup away from your car, this is expected. Otherwise, please check the VIN and try again."
-      log_progress "If you have not already, please visit the web UI after TeslaUSB is in the car to pair the key."
+      log_progress "If you have not already, please visit the web UI after the board is in the car to pair the key."
       pairing_needed=false
     fi
 
     if $pairing_needed
     then
-      log_progress "Please visit the web UI after TeslaUSB is in the car to pair the key."
+      log_progress "Please visit the web UI after the board is in the car to pair the key."
     fi
 
     log_progress "Tesla BLE API enabled."

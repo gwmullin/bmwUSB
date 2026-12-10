@@ -1190,6 +1190,30 @@ then
   bmwlive &
 fi
 
+# Record vehicle data from an OBD-II dongle next to the recordings (see
+# doc/Telemetry.md). It idles until a dongle is set in the web UI.
+function bmwobd {
+  echo -n bmwobdwatch > /proc/self/comm
+  while true
+  do
+    /root/bin/bmwobd.py run --plain 2>&1 | while IFS= read -r line
+    do
+      log "$line"
+    done
+    local rc=${PIPESTATUS[0]}
+    if [ "$rc" = "3" ]
+    then
+      return
+    fi
+    logboth "bmwobd exited with code $rc, restarting it in 30s"
+    sleep 30
+  done
+}
+if [ "${BMW_OBD:-true}" = "true" ] && has_cam_disk && [ -x /root/bin/bmwobd.py ]
+then
+  bmwobd &
+fi
+
 # Experimental: record how the car writes files (see doc/BMW.md)
 if [ "${BMW_PROBE:-false}" = "true" ] && has_cam_disk
 then

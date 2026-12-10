@@ -1,5 +1,6 @@
 import { fetchJson, fetchText, formatDateHeading, formatDurationMs } from './api.js';
 import { buildClipCatalog, CATEGORY_META, encodePath } from './clips.js';
+import { TelemetryOverlay } from './telemetry.js';
 
 const ALL_ROLES = ['front', 'back', 'left', 'right', 'left_pillar', 'right_pillar'];
 const ROLE_LABELS = {
@@ -89,6 +90,9 @@ export class ViewerController {
       this.tiles[role] = tile;
       this.videos[role] = tile ? tile.querySelector('video') : null;
     }
+
+    this.telemetry = new TelemetryOverlay(this.stageEl, q('#telemetryToggleBtn'));
+    this.telemetryFrame = null;
 
     this.mapDialog = document.getElementById('mapDialog');
     this.mapFrame = document.getElementById('mapFrame');
@@ -395,6 +399,7 @@ export class ViewerController {
 
   showEmptyState() {
     this.currentSeq = null;
+    this.telemetry.clear();
     this.emptyStageEl.hidden = false;
     this.gridEl.hidden = true;
     this.clipTitleEl.textContent = 'No recording selected';
@@ -430,6 +435,7 @@ export class ViewerController {
     this.renderTimelineTicks();
     this.loadSegment(0, 0, false);
     this.loadEventJson(seq);
+    this.telemetry.load(seq.telemetryUrl || null);
   }
 
   updateClipSelectionUI() {
@@ -869,6 +875,7 @@ export class ViewerController {
       this.segmentStartMs(this.currentSeq, this.currentSegIdx) + Math.round(clamped * 1000);
     this.sliderEl.value = String(globalMs);
     this.timeNowEl.textContent = formatDurationMs(globalMs);
+    this.telemetry.update(globalMs / 1000);
   }
 
   seekToMs(globalMs) {
@@ -878,6 +885,7 @@ export class ViewerController {
     const clamped = Math.min(Math.max(0, globalMs), total);
     this.sliderEl.value = String(clamped);
     this.timeNowEl.textContent = formatDurationMs(clamped);
+    this.telemetry.update(clamped / 1000);
 
     const idx = this.segmentIndexAtMs(seq, clamped);
     if (idx !== this.currentSegIdx) {
@@ -906,6 +914,7 @@ export class ViewerController {
       Math.round(this.primaryVideo.currentTime * 1000);
     this.sliderEl.value = String(globalMs);
     this.timeNowEl.textContent = formatDurationMs(globalMs);
+    this.telemetry.update(globalMs / 1000);
 
     if (this.isPlaying) {
       for (const v of this.activeVideos) {
@@ -944,10 +953,27 @@ export class ViewerController {
     });
   }
 
+  // timeupdate only fires ~4 times a second; follow the video frame by frame
+  // so the telemetry overlay keeps up with it
+  startTelemetryFrames() {
+    if (this.telemetryFrame !== null) return;
+    const tick = () => {
+      this.telemetryFrame = null;
+      if (!this.isPlaying || !this.currentSeq || !this.primaryVideo) return;
+      const ms =
+        this.segmentStartMs(this.currentSeq, this.currentSegIdx) +
+        this.primaryVideo.currentTime * 1000;
+      this.telemetry.update(ms / 1000);
+      this.telemetryFrame = requestAnimationFrame(tick);
+    };
+    this.telemetryFrame = requestAnimationFrame(tick);
+  }
+
   play() {
     if (!this.currentSeq) return;
     this.isPlaying = true;
     this.updatePlayButton();
+    this.startTelemetryFrames();
     if (!this.readyToPlay) {
       this.pendingPlay = true;
       return;

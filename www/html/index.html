@@ -60,6 +60,7 @@
                 <button type="button" id="modeRawBtn" class="seg-btn" aria-pressed="true">Multi-View</button>
                 <button type="button" id="modeComposedBtn" class="seg-btn" aria-pressed="false">Composed</button>
               </div>
+              <button type="button" id="telemetryToggleBtn" class="btn btn-ghost btn-sm" aria-pressed="true" title="Show the vehicle data recorded with this clip" hidden>Telemetry: On</button>
               <a id="downloadComposedLink" class="btn btn-ghost btn-sm" hidden>Download Composed</a>
               <button type="button" id="clipMapBtn" class="btn btn-ghost btn-sm" hidden>Map</button>
               <button type="button" id="soloResetBtn" class="btn btn-accent btn-sm" hidden>All Cameras</button>
@@ -210,6 +211,48 @@
               <div id="rtcRow" hidden><dt>RTC Battery</dt><dd id="rtcBatt"></dd></div>
             </dl>
             <div id="throttledWarnings" class="inline-alert" hidden></div>
+          </article>
+
+          <article id="obdCard" class="card card-wide" hidden>
+            <div class="card-header">
+              <h2>Vehicle Telemetry (OBD-II)</h2>
+              <span id="obdStateBadge" class="status-badge" data-state="muted">Checking...</span>
+            </div>
+            <p id="obdStatusText" class="muted-text"></p>
+            <div id="obdLiveValues" class="chip-row" hidden></div>
+            <div class="obd-settings">
+              <label class="obd-check"><input id="obdEnabled" type="checkbox" data-obd-setting> Record telemetry</label>
+              <div class="obd-row">
+                <label for="obdDevice">Dongle</label>
+                <input id="obdDevice" type="text" class="input-field" data-obd-setting spellcheck="false" placeholder="bt:AA:BB:CC:DD:EE:FF, ble:AA:BB:CC:DD:EE:FF, tcp:192.168.0.10:35000 or /dev/rfcomm0">
+                <button type="button" id="obdScanBtn" class="btn btn-sm">Scan</button>
+                <button type="button" id="obdPairBtn" class="btn btn-sm">Pair</button>
+              </div>
+              <div id="obdDevices" class="chip-row"></div>
+              <div class="obd-row">
+                <label for="obdUnits">Units</label>
+                <select id="obdUnits" class="select-sm" data-obd-setting>
+                  <option value="metric">Metric (km/h, °C)</option>
+                  <option value="imperial">Imperial (mph, °F)</option>
+                </select>
+                <label for="obdPosition">Burn-in position</label>
+                <select id="obdPosition" class="select-sm" data-obd-setting></select>
+                <label class="obd-check"><input id="obdSrt" type="checkbox" data-obd-setting> Subtitle file (.srt) for VLC</label>
+              </div>
+              <div class="obd-table-wrap">
+                <table class="obd-table">
+                  <thead>
+                    <tr><th scope="col">Value</th><th scope="col" title="Logged and saved in the sidecar file next to the video">Record</th><th scope="col" title="Drawn into the composite video itself">Burn into video</th></tr>
+                  </thead>
+                  <tbody id="obdFields"></tbody>
+                </table>
+              </div>
+              <p class="muted-text">Recorded values go into a <code>_Telemetry.json</code> file next to each composite, shown over the video in the Viewer (Telemetry button). Values marked “Burn into video” are also drawn into the composite, which takes an extra encode for recordings composed while driving.</p>
+              <div class="action-row">
+                <button type="button" id="obdSaveBtn" class="btn btn-primary">Save</button>
+                <span id="obdSaveMsg" class="muted-text"></span>
+              </div>
+            </div>
           </article>
 
           <article class="card card-wide">

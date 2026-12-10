@@ -125,6 +125,7 @@ runs, reads the config through `envsetup.sh`, and starts background helpers:
 | `wifichecker` | Watches `dmesg` for a Broadcom Wi-Fi firmware failure and reloads the driver. |
 | `temperature_monitor` | Optional CPU temperature logging and alerts. |
 | `bmwlive.py run` | Composes BMW recordings while the car records them (`BMW_LIVE`, on by default with a hardware encoder). See [LiveTranscoding.md](LiveTranscoding.md). |
+| `bmwobd.py run` | Logs OBD-II data from a dongle for the telemetry sidecars (`BMW_OBD`, on by default; idle until a dongle is set). See [Telemetry.md](Telemetry.md). |
 | `bmw_probe.py run` | Optional (`BMW_PROBE=true`), see [BMW.md](BMW.md). |
 
 Then the main sequence:
@@ -334,7 +335,7 @@ The most important variables:
 | Storage | `CAM_SIZE`, `MUSIC_SIZE`, `LIGHTSHOW_SIZE`, `BOOMBOX_SIZE`, `DATA_DRIVE`, `USE_EXFAT` |
 | Archive | `ARCHIVE_SYSTEM`, `ARCHIVE_SERVER`, `SHARE_NAME`, `SHARE_USER`, `SHARE_PASSWORD`, `RSYNC_*`, `RCLONE_*`, `ARCHIVE_DELAY`, `SNAPSHOT_INTERVAL`, `SNAPSHOT_MODE` |
 | What to archive | `ARCHIVE_SAVEDCLIPS`, `ARCHIVE_SENTRYCLIPS`, `ARCHIVE_RECENTCLIPS`, `ARCHIVE_TRACKMODECLIPS`, `ARCHIVE_BMWCLIPS` |
-| BMW | `BMW_COMPOSE`, `BMW_ARCHIVE_RAW`, `BMW_DELETE_RAW`, `BMW_COMPOSE_*`, `BMW_PROBE*` (see [BMW.md](BMW.md)) |
+| BMW | `BMW_COMPOSE`, `BMW_ARCHIVE_RAW`, `BMW_DELETE_RAW`, `BMW_COMPOSE_*`, `BMW_PROBE*` (see [BMW.md](BMW.md)), `BMW_OBD*` (see [Telemetry.md](Telemetry.md)) |
 | Web/remote access | `WEB_USERNAME`, `WEB_PASSWORD` (the web UI is always installed), `SAMBA_ENABLED`, `SSH_ROOT_PUBLIC_KEY`, `SSH_DISABLE_PASSWORD_AUTHENTICATION` |
 | Notifications | `<SERVICE>_ENABLED` plus that service's keys, `NOTIFICATION_TITLE` |
 | Tuning | `CPU_GOVERNOR`, `DIRTY_BACKGROUND_BYTES`, `DIRTY_RATIO`, `TEMPERATURE_*` |

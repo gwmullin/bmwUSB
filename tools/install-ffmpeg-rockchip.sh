@@ -35,7 +35,7 @@ JOBS=$(nproc)
 
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get -y install git build-essential cmake meson ninja-build \
-  pkg-config libdrm-dev
+  pkg-config libdrm-dev libass-dev libfreetype-dev libfontconfig-dev fonts-dejavu-core
 
 mkdir -p "$BUILD"
 cd "$BUILD"
@@ -76,6 +76,7 @@ PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" ./configure \
   --prefix="$PREFIX" \
   --enable-gpl --enable-version3 \
   --enable-libdrm --enable-rkmpp --enable-rkrga \
+  --enable-libass --enable-libfreetype --enable-libfontconfig \
   --disable-doc --disable-debug
 make -j "$JOBS"
 make install

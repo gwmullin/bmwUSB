@@ -3,6 +3,7 @@ import { ViewerController } from './viewer.js';
 import { SystemController } from './system.js';
 import { FilesController } from './files.js';
 import { LogsController } from './logs.js';
+import { TelemetrySettingsController } from './telemetry.js';
 
 const VIEWS = ['viewer', 'system', 'files', 'logs'];
 
@@ -109,6 +110,9 @@ class DashcamApp {
       promptDialog,
     });
     this.logs = new LogsController(this.panels.get('logs'));
+    this.telemetrySettings = new TelemetrySettingsController(document.getElementById('obdCard'), {
+      promptDialog,
+    });
 
     this.initTheme();
     this.bindNav();
@@ -190,6 +194,7 @@ class DashcamApp {
 
     if (view !== 'viewer') this.viewer.pause();
     this.system.setActive(view === 'system');
+    this.telemetrySettings.setActive(view === 'system');
     this.logs.setActive(view === 'logs');
   }
 

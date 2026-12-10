@@ -138,6 +138,7 @@ export function parseBmwRecordings(recordings = []) {
       composedUrl,
       composedFilename,
       compositeUploaded: Boolean(rec.composite_uploaded),
+      telemetryUrl: rec.telemetry ? encodePath(rec.telemetry) : null,
       eventJsonUrls: [],
       thumbUrl: null,
       segments: [

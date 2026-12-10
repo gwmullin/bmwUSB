@@ -377,6 +377,7 @@ function install_archive_scripts () {
   copy_script run/bmwcam.py "$install_path"
   copy_script run/bmw_probe.py "$install_path"
   copy_script run/bmwlive.py "$install_path"
+  copy_script run/bmwobd.py "$install_path"
   copy_script run/bmwlog.sh "$install_path"
   log_progress "Installing archive module scripts"
   copy_script "$archive_module"/verify-and-configure-archive.sh /tmp
@@ -404,6 +405,35 @@ function install_bmw_dependencies () {
   then
     log_progress "Installing ffmpeg"
     DEBIAN_FRONTEND=noninteractive apt-get -y --force-yes install ffmpeg
+  fi
+  if [ "${BMW_OBD:-true}" = "true" ]
+  then
+    # OBD-II telemetry (bmwobd.py): Bluetooth for the dongle, and a font for
+    # burning values into composites
+    if ! command -v bluetoothctl &> /dev/null || [ ! -e /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf ]
+    then
+      log_progress "Installing bluez and fonts for OBD-II telemetry"
+      DEBIAN_FRONTEND=noninteractive apt-get -y --force-yes install bluez fonts-dejavu-core ||
+        log_progress "couldn't install bluez/fonts; OBD-II telemetry may not work"
+    fi
+    # Bluetooth LE dongles (e.g. OBDLink CX) are reached through bleak
+    if ! python3 -c "import bleak" &> /dev/null
+    then
+      log_progress "Installing python3-bleak for Bluetooth LE OBD-II dongles"
+      DEBIAN_FRONTEND=noninteractive apt-get -y --force-yes install python3-bleak ||
+        log_progress "couldn't install python3-bleak; Bluetooth LE dongles won't work (Classic ones will)"
+    fi
+    # pairings are kept in /var/lib/bluetooth, which has to survive the
+    # read-only root filesystem
+    if [ -d /var/lib/bluetooth ] && [ ! -L /var/lib/bluetooth ] && findmnt --mountpoint /mutable > /dev/null
+    then
+      log_progress "Moving /var/lib/bluetooth to mutable"
+      mkdir -p /mutable/var/lib
+      rm -rf /mutable/var/lib/bluetooth
+      mv /var/lib/bluetooth /mutable/var/lib/
+      ln -s /mutable/var/lib/bluetooth /var/lib/bluetooth
+    fi
+    systemctl enable bluetooth &> /dev/null || true
   fi
 }
 

@@ -30,6 +30,14 @@ python3 tests/test_bmwcam.py
 python3 tests/test_bmwlive.py
 ```
 
+```bash
+python3 tests/test_bmwobd.py
+```
+
+```bash
+node --test tests/test_webui_api.mjs tests/test_webui_clips.mjs tests/test_webui_telemetry.mjs
+```
+
 The compose and MP4 tests run only when `ffmpeg` with `libx265` is on PATH;
 otherwise they're skipped.
 

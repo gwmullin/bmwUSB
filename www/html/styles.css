@@ -902,6 +902,197 @@ html, body {
   gap: 0.75rem;
 }
 
+.status-badge[data-state="warn"] {
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+  color: var(--warn);
+}
+
+.status-badge[data-state="danger"] {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  color: var(--danger);
+}
+
+/* OBD-II TELEMETRY: settings card */
+.obd-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.obd-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.obd-row > label {
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.obd-row #obdDevice {
+  flex: 1 1 18rem;
+  min-inline-size: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.obd-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.85rem;
+}
+
+.obd-table-wrap {
+  overflow-x: auto;
+}
+
+.obd-table {
+  inline-size: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.obd-table th,
+.obd-table td {
+  padding: 0.35rem 0.5rem;
+  border-block-end: 1px solid var(--border-color);
+  text-align: start;
+  vertical-align: top;
+}
+
+.obd-table td {
+  text-align: center;
+  inline-size: 7rem;
+}
+
+.obd-table thead th {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.obd-table thead th:not(:first-child) {
+  text-align: center;
+}
+
+.obd-table tbody th {
+  font-weight: 500;
+}
+
+.obd-table .obd-note {
+  display: block;
+  font-size: 0.75rem;
+  font-weight: 400;
+}
+
+.obd-table tr.is-unsupported th {
+  color: var(--text-muted);
+}
+
+/* OBD-II TELEMETRY: overlay over the viewer */
+.telemetry-overlay {
+  position: absolute;
+  inset-block-end: 0.75rem;
+  inset-inline-start: 0.75rem;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-inline-size: min(22rem, calc(100% - 1.5rem));
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.5rem;
+  background: rgba(2, 6, 23, 0.62);
+  color: #f8fafc;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  backdrop-filter: blur(2px);
+}
+
+.telemetry-overlay[hidden] {
+  display: none;
+}
+
+.telemetry-main {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.9rem;
+}
+
+.telemetry-big strong {
+  font-size: 1.6rem;
+  line-height: 1;
+}
+
+.telemetry-big small {
+  margin-inline-start: 0.2rem;
+  font-size: 0.75rem;
+  color: #cbd5e1;
+}
+
+.telemetry-rpm strong {
+  font-size: 1.1rem;
+}
+
+.telemetry-brake {
+  padding: 0.1rem 0.45rem;
+  border-radius: 0.3rem;
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  background: rgba(148, 163, 184, 0.25);
+  color: #94a3b8;
+}
+
+.telemetry-brake[data-on="1"] {
+  background: #dc2626;
+  color: #fff;
+}
+
+.telemetry-bars {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.telemetry-bar {
+  display: grid;
+  grid-template-columns: 3rem 1fr 2.6rem;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.72rem;
+}
+
+.telemetry-bar-label {
+  color: #cbd5e1;
+  font-weight: 600;
+}
+
+.telemetry-bar-track {
+  block-size: 0.4rem;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.3);
+  overflow: hidden;
+}
+
+.telemetry-bar-fill {
+  display: block;
+  block-size: 100%;
+  background: #22c55e;
+}
+
+.telemetry-bar-value {
+  text-align: end;
+}
+
+.telemetry-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.6rem;
+  font-size: 0.72rem;
+  color: #e2e8f0;
+}
+
 /* FILES */
 .files-shell {
   display: flex;

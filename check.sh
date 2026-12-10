@@ -9,7 +9,7 @@ shellcheck -V
 shellcheck --exclude=SC1091 \
            ./setup/pi/setup-dashcam-usb \
            ./setup/pi/setup-teslausb \
-           ./pi-gen-sources/00-teslausb-tweaks/files/rc.local \
+           ./pi-gen-sources/00-dashcam-usb-tweaks/files/rc.local \
            ./run/archiveloop \
            ./run/auto.dashcam-usb \
            ./run/awake_start \
@@ -21,4 +21,4 @@ shellcheck --exclude=SC1091 \
            ./run/send-push-message \
            ./run/temperature_monitor \
            ./run/waitforidle \
-           ./teslausb-www/html/cgi-bin/*.sh
+           ./www/html/cgi-bin/*.sh

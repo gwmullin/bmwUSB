@@ -1,7 +1,7 @@
-IMG_NAME=teslausb
-PI_GEN_RELEASE=teslausb-prebuilt
+IMG_NAME=dashcam-usb
+PI_GEN_RELEASE=dashcam-usb-prebuilt
 LOCALE_DEFAULT=en_US.UTF-8
-TARGET_HOSTNAME=teslausb
+TARGET_HOSTNAME=dashcam-usb
 KEYBOARD_KEYMAP=us
 KEYBOARD_LAYOUT="English (US)"
 TIMEZONE_DEFAULT="America/Los_Angeles"
@@ -10,5 +10,5 @@ FIRST_USER_PASS=raspberry
 DISABLE_FIRST_BOOT_USER_RENAME=1
 WPA_COUNTRY=US
 ENABLE_SSH=1
-STAGE_LIST="stage0 stage1 stage2 stage_teslausb"
+STAGE_LIST="stage0 stage1 stage2 stage_dashcam_usb"
 RELEASE=bookworm

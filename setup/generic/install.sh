@@ -10,16 +10,24 @@ then
   exit 1
 fi
 
-if [ ! -L /teslausb ]
-then
-  rm -rf /teslausb
-  if [ -d /boot/firmware ] && findmnt --fstab /boot/firmware &> /dev/null
+# where this project's files are downloaded from
+readonly RAW_URL=https://raw.githubusercontent.com/gwmullin/bmwUSB/main-dev
+
+# /dashcam-usb links to the boot partition (/teslausb is its old name, kept
+# for older scripts)
+for bootlink in /dashcam-usb /teslausb
+do
+  if [ ! -L "$bootlink" ]
   then
-    ln -s /boot/firmware /teslausb
-  else
-    ln -s /boot /teslausb
+    rm -rf "$bootlink"
+    if [ -d /boot/firmware ] && findmnt --fstab /boot/firmware &> /dev/null
+    then
+      ln -s /boot/firmware "$bootlink"
+    else
+      ln -s /boot "$bootlink"
+    fi
   fi
-fi
+done
 
 function error_exit {
   echo "STOP: $*"
@@ -88,7 +96,7 @@ then
     cat <<- EOF > /etc/rc.local
 		#!/bin/bash
 		{
-		  while ! curl -s https://raw.githubusercontent.com/marcone/teslausb/main-dev/setup/generic/install.sh
+		  while ! curl -s "$RAW_URL/setup/generic/install.sh"
 		  do
 		    sleep 1
 		  done
@@ -101,18 +109,18 @@ then
       # This device did not boot using an initramfs. If we're running
       # Raspberry Pi OS, we can switch it over to using initramfs first,
       # then revert back after.
-      if [ -f /etc/os-release ] && grep -q Raspbian /etc/os-release && [ -e /teslausb/config.txt ]
+      if [ -f /etc/os-release ] && grep -q Raspbian /etc/os-release && [ -e /dashcam-usb/config.txt ]
       then
         echo "Temporarily switching Rasspberry Pi OS to use initramfs"
         update-initramfs -c -k "$(uname -r)"
-        echo "initramfs initrd.img-$(uname -r) followkernel # TESLAUSB-REMOVE" >> /teslausb/config.txt
+        echo "initramfs initrd.img-$(uname -r) followkernel # DASHCAM-USB-REMOVE" >> /dashcam-usb/config.txt
       else
         error_exit "can't automatically shrink root partition for this OS, please shrink it manually before proceeding"
       fi
     fi
 
     {
-      while ! curl -s https://raw.githubusercontent.com/marcone/teslausb/main-dev/tools/debian-resizefs.sh
+      while ! curl -s "$RAW_URL/tools/debian-resizefs.sh"
       do
         sleep 1
       done
@@ -128,10 +136,11 @@ then
 
   echo "${rootpartstartsector},${fsnumsectors}" | sfdisk --force "${rootdev}" -N "${partnum}"
 
-  if [ -e /teslausb/config.txt ] && grep -q TESLAUSB-REMOVE /teslausb/config.txt
+  # (TESLAUSB-REMOVE is the marker's name from before the project was renamed)
+  if [ -e /dashcam-usb/config.txt ] && grep -q -E 'DASHCAM-USB-REMOVE|TESLAUSB-REMOVE' /dashcam-usb/config.txt
   then
     # switch Raspberry Pi OS back to not using initramfs
-    sed -i '/TESLAUSB-REMOVE/d' /teslausb/config.txt
+    sed -i -e '/DASHCAM-USB-REMOVE/d' -e '/TESLAUSB-REMOVE/d' /dashcam-usb/config.txt
     rm -rf "/boot/initrd.img-$(uname -r)"
   else
     # restore initramfs without the resize code that debian-resizefs.sh added
@@ -143,31 +152,32 @@ then
 fi
 
 # Copy the sample config file from github
-if [ ! -e /teslausb/teslausb_setup_variables.conf ] && [ ! -e /root/teslausb_setup_variables.conf ]
+if [ ! -e /dashcam-usb/dashcam-usb_setup_variables.conf ] && [ ! -e /root/dashcam-usb_setup_variables.conf ] &&
+   [ ! -e /dashcam-usb/teslausb_setup_variables.conf ] && [ ! -e /root/teslausb_setup_variables.conf ]
 then
-  while ! curl -o /teslausb/teslausb_setup_variables.conf https://raw.githubusercontent.com/marcone/teslausb/main-dev/pi-gen-sources/00-teslausb-tweaks/files/teslausb_setup_variables.conf.sample
+  while ! curl -o /dashcam-usb/dashcam-usb_setup_variables.conf "$RAW_URL/pi-gen-sources/00-dashcam-usb-tweaks/files/dashcam-usb_setup_variables.conf.sample"
   do
     sleep 1
   done
 fi
 
 # and the wifi config template
-if [ ! -e /teslausb/wpa_supplicant.conf.sample ]
+if [ ! -e /dashcam-usb/wpa_supplicant.conf.sample ]
 then
-  while ! curl -o /teslausb/wpa_supplicant.conf.sample https://raw.githubusercontent.com/marcone/teslausb/main-dev/pi-gen-sources/00-teslausb-tweaks/files/wpa_supplicant.conf.sample
+  while ! curl -o /dashcam-usb/wpa_supplicant.conf.sample "$RAW_URL/pi-gen-sources/00-dashcam-usb-tweaks/files/wpa_supplicant.conf.sample"
   do
     sleep 1
   done
 fi
 
 # The user should have configured networking manually, so disable wifi setup
-touch /teslausb/WIFI_ENABLED
+touch /dashcam-usb/WIFI_ENABLED
 
 # Copy our rc.local from github, which will allow setup to
 # continue using the regular "one step setup" process used
 # for setting up a Raspberry Pi with the prebuilt image
 rm -f /etc/rc.local
-while ! curl -o /etc/rc.local https://raw.githubusercontent.com/marcone/teslausb/main-dev/pi-gen-sources/00-teslausb-tweaks/files/rc.local
+while ! curl -o /etc/rc.local "$RAW_URL/pi-gen-sources/00-dashcam-usb-tweaks/files/rc.local"
 do
   sleep 1
 done
@@ -210,11 +220,11 @@ then
   if [ ! -e "/home/$DEFUSER/.bashrc" ] || ! grep -q "SETUP_FINISHED" "/home/$DEFUSER/.bashrc"
   then
     cat <<- EOF >> "/home/$DEFUSER/.bashrc"
-		if [ ! -e /teslausb/TESLAUSB_SETUP_FINISHED ]
+		if [ ! -e /dashcam-usb/DASHCAM_USB_SETUP_FINISHED ]
 		then
-		  echo "+-------------------------------------------+"
-		  echo "| To continue teslausb setup, run 'sudo -i' |"
-		  echo "+-------------------------------------------+"
+		  echo "+----------------------------------------------+"
+		  echo "| To continue Dashcam USB setup, run 'sudo -i' |"
+		  echo "+----------------------------------------------+"
 		fi
 	EOF
     chown "$DEFUSER:$DEFUSER" "/home/$DEFUSER/.bashrc"
@@ -224,14 +234,14 @@ fi
 if ! grep -q "SETUP_FINISHED" /root/.bashrc
 then
   cat <<- EOF >> /root/.bashrc
-	if [ ! -e /teslausb/TESLAUSB_SETUP_FINISHED ]
+	if [ ! -e /dashcam-usb/DASHCAM_USB_SETUP_FINISHED ]
 	then
 	  echo "+------------------------------------------------------------------------+"
-	  echo "| To continue teslausb setup, edit the file                              |"
-	  echo "| /teslausb/teslausb_setup_variables.conf with your favorite             |"
-	  echo "| editor, e.g. 'nano /teslausb/teslausb_setup_variables.conf' and fill   |"
-	  echo "| in the required variables. Instructions are in the file, and at        |"
-	  echo "| https://github.com/marcone/teslausb/blob/main-dev/doc/OneStepSetup.md  |"
+	  echo "| To continue Dashcam USB setup, edit the file                           |"
+	  echo "| /dashcam-usb/dashcam-usb_setup_variables.conf with your favorite       |"
+	  echo "| editor, e.g. 'nano /dashcam-usb/dashcam-usb_setup_variables.conf' and  |"
+	  echo "| fill in the required variables. Instructions are in the file, and at   |"
+	  echo "| https://github.com/gwmullin/bmwUSB/blob/main-dev/doc/OneStepSetup.md   |"
 	  echo "| (though ignore the Raspberry Pi specific bits about flashing and       |"
 	  echo "| mounting the sd card on a PC)                                          |"
 	  echo "|                                                                        |"

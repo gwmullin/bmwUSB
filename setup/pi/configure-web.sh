@@ -27,13 +27,13 @@ umount /var/www/html/fs/LightShow &> /dev/null || true
 umount /var/www/html/fs/Boombox &> /dev/null || true
 find /var/www/html -mount \( -type f -o -type l \) -print0 | xargs -0 rm
 rm -rf /var/www/html/new
-cp -r "$SOURCE_DIR/teslausb-www/html" /var/www/
+cp -r "$SOURCE_DIR/www/html" /var/www/
 ln -sf /dashcam-usb/dashcam-usb-headless-setup.log /var/www/html/
 ln -sf /mutable/archiveloop.log /var/www/html/
 ln -sf /mutable/bmw.log /var/www/html/
 ln -sf /tmp/diagnostics.txt /var/www/html/
 mkdir -p /var/www/html/recordings
-cp -rf "$SOURCE_DIR/teslausb-www/dashcam-usb.nginx" /etc/nginx/sites-available
+cp -rf "$SOURCE_DIR/www/dashcam-usb.nginx" /etc/nginx/sites-available
 ln -sf /etc/nginx/sites-available/dashcam-usb.nginx /etc/nginx/sites-enabled/default
 # the site's name from before the project was renamed
 rm -f /etc/nginx/sites-available/teslausb.nginx
@@ -50,7 +50,7 @@ fi
 
 # install the fuse layer needed to work around an incompatibility
 # between Chrome and older dashcam recordings
-g++ -o /root/cttseraser -D_FILE_OFFSET_BITS=64 "$SOURCE_DIR/teslausb-www/cttseraser.cpp" -lstdc++ -lfuse
+g++ -o /root/cttseraser -D_FILE_OFFSET_BITS=64 "$SOURCE_DIR/www/cttseraser.cpp" -lstdc++ -lfuse
 
 
 cat > /sbin/mount.ctts << EOF

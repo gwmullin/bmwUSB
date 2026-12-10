@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Local development and preview server for the Dashcam USB Web UI.
 
-Serves teslausb-www/html/ over HTTP with mock CGI endpoints, synthetic BMW and
+Serves www/html/ over HTTP with mock CGI endpoints, synthetic BMW and
 legacy dashcam MP4 footage, HTTP Range support (for video seeking & log
 tailing), and optional Boombox/BLE flags.
 
@@ -28,7 +28,7 @@ import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-HTML_DIR = REPO_ROOT / "teslausb-www" / "html"
+HTML_DIR = REPO_ROOT / "www" / "html"
 RUN_DIR = REPO_ROOT / "run"
 
 if str(RUN_DIR) not in sys.path:

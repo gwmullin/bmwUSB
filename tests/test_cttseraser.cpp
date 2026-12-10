@@ -1,5 +1,5 @@
 #define CTTS_PARSER_ONLY
-#include "../teslausb-www/cttseraser.cpp"
+#include "../www/cttseraser.cpp"
 
 #include <assert.h>
 #include <vector>

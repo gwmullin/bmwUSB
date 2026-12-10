@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { fetchText } from '../teslausb-www/html/js/api.js';
+import { fetchText } from '../www/html/js/api.js';
 
-const CGI_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'teslausb-www', 'html', 'cgi-bin');
+const CGI_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'www', 'html', 'cgi-bin');
 
 // Capture the URL fetchText() requests instead of hitting the network.
 async function requestedUrl(url, options) {

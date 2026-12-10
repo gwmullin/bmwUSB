@@ -5,7 +5,7 @@ import {
   buildClipCatalog,
   parseBmwRecordings,
   parseLegacyVideoList,
-} from '../teslausb-www/html/js/clips.js';
+} from '../www/html/js/clips.js';
 
 test('parseBmwRecordings handles multi-cam, skewed offsets, and paired composites', () => {
   const recordings = [

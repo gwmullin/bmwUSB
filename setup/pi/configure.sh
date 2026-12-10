@@ -17,12 +17,16 @@ function log_progress () {
 
 if [ "${FLOCKED:-}" != "$0" ]
 then
+  # (process names are cut to 15 characters: "setup-dashcam-u")
   PARENT="$(ps -o comm= $PPID)"
-  if [ "$PARENT" != "setup-teslausb" ]
-  then
-    log_progress "STOP: $0 must be called from setup-teslausb: $PARENT"
-    exit 1
-  fi
+  case "$PARENT" in
+    setup-dashcam-u*|setup-teslausb)
+      ;;
+    *)
+      log_progress "STOP: $0 must be called from setup-dashcam-usb: $PARENT"
+      exit 1
+      ;;
+  esac
 
   if FLOCKED="$0" flock -en -E 99 "$0" "$0" "$@" || case "$?" in
   99) echo already running
@@ -833,11 +837,14 @@ install_bmw_dependencies
 install_archive_scripts /root/bin "$archive_module"
 /tmp/verify-and-configure-archive.sh
 
+systemctl disable dashcam-usb.service || true
+# teslausb.service is the service's name from before the project was renamed
 systemctl disable teslausb.service || true
+rm -f /lib/systemd/system/teslausb.service
 
-cat << EOF > /lib/systemd/system/teslausb.service
+cat << EOF > /lib/systemd/system/dashcam-usb.service
 [Unit]
-Description=TeslaUSB archiveloop service
+Description=Dashcam USB archiveloop service
 DefaultDependencies=no
 After=mutable.mount backingfiles.mount
 
@@ -850,4 +857,5 @@ Restart=always
 WantedBy=backingfiles.mount
 EOF
 
-systemctl enable teslausb.service
+systemctl daemon-reload
+systemctl enable dashcam-usb.service

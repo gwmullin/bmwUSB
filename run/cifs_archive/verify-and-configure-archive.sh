@@ -51,7 +51,7 @@ function check_archive_mountable () {
     mkdir "$test_mount_location"
   fi
 
-  local tmp_credentials_file_path="/tmp/teslaCamArchiveCredentials"
+  local tmp_credentials_file_path="/tmp/dashcam-usb-archive-credentials"
   write_archive_configs_to "$tmp_credentials_file_path"
 
   local mounted=false
@@ -151,10 +151,12 @@ function configure_archive () {
     mkdir "$archive_path"
   fi
 
-  local credentials_file_path="/root/.teslaCamArchiveCredentials"
+  local credentials_file_path="/root/.dashcam-usb-archive-credentials"
   write_archive_configs_to "$credentials_file_path"
 
-  sed -i "/^.*\.teslaCamArchiveCredentials.*$/ d" /etc/fstab
+  # (.teslaCamArchiveCredentials is the file's name from before the rename)
+  sed -i -e "/^.*\.dashcam-usb-archive-credentials.*$/ d" -e "/^.*\.teslaCamArchiveCredentials.*$/ d" /etc/fstab
+  rm -f /root/.teslaCamArchiveCredentials
 
 
   if [ -e /backingfiles/cam_disk.bin ]

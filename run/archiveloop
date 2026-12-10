@@ -24,7 +24,7 @@ function log () {
 
 function log_errors_on_exit {
   log "archiveloop exited with code $1. Recent errors follow"
-  journalctl -n 15 -u teslausb >> "$LOG_FILE"
+  journalctl -n 15 -u dashcam-usb >> "$LOG_FILE"
   log "end of errors."
   exit "$1"
 }
@@ -265,8 +265,8 @@ function wait_for_archive_to_be_unreachable () {
 }
 
 function check_if_usb_gadget_is_mounted () {
-  LUNFILE=/sys/kernel/config/usb_gadget/teslausb/configs/c.1/mass_storage.0/lun.0/file
-  if [ -n "$(cat /sys/kernel/config/usb_gadget/teslausb/UDC)" ] &&
+  LUNFILE=/sys/kernel/config/usb_gadget/dashcam-usb/configs/c.1/mass_storage.0/lun.0/file
+  if [ -n "$(cat /sys/kernel/config/usb_gadget/dashcam-usb/UDC)" ] &&
      [ -e "$LUNFILE" ] &&
      [ -n "$(cat $LUNFILE)" ]
   then
@@ -442,7 +442,7 @@ function clean_cam_mount {
   ensure_cam_file_is_mounted
 
   # Delete the files that fsck "recovered". These are generally files
-  # that were deleted previously by the car or teslausb
+  # that were deleted previously by the car or by this board
   find "${CAM_MOUNT}" \( \( -type f -name FSCK\*.REC \) -o \( -type f -name "*~[0-9].MP4" \) \) -print0 | xargs -0 rm -rf
 
   # Delete short recordings

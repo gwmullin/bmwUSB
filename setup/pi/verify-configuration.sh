@@ -31,7 +31,7 @@ function check_supported_hardware () {
     return
   fi
   setup_progress "STOP: unsupported hardware: '$(cat /sys/firmware/devicetree/base/model)'"
-  setup_progress "(only Pi Zero W, Pi 4, and Pi 5 have the necessary hardware to run teslausb)"
+  setup_progress "(only Pi Zero W, Pi 4, and Pi 5 have the necessary hardware to run Dashcam USB)"
   exit 1
 }
 
@@ -147,20 +147,26 @@ function check_available_space_usb () {
   setup_progress "There is sufficient space available."
 }
 
-function check_setup_teslausb () {
-  if [ ! -e /root/bin/setup-teslausb ]
+function check_setup_script () {
+  # setup-teslausb is the old name (during an upgrade from before the rename
+  # it's the only one there until the upgrade finishes)
+  if [ ! -e /root/bin/setup-dashcam-usb ] && [ ! -e /root/bin/setup-teslausb ]
   then
-    setup_progress "STOP: setup-teslausb is not in /root/bin"
+    setup_progress "STOP: setup-dashcam-usb is not in /root/bin"
     exit 1
   fi
 
+  # (process names are cut to 15 characters: "setup-dashcam-u")
   local parent
   parent="$(ps -o comm= $PPID)"
-  if [ "$parent" != "setup-teslausb" ]
-  then
-    setup_progress "STOP: $0 must be called from setup-teslausb: $parent"
-    exit 1
-  fi
+  case "$parent" in
+    setup-dashcam-u*|setup-teslausb)
+      ;;
+    *)
+      setup_progress "STOP: $0 must be called from setup-dashcam-usb: $parent"
+      exit 1
+      ;;
+  esac
 }
 
 check_supported_hardware
@@ -169,7 +175,7 @@ check_udc
 
 check_xfs
 
-check_setup_teslausb
+check_setup_script
 
 check_variable "CAM_SIZE"
 

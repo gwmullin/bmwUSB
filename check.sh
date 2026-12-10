@@ -11,7 +11,7 @@ shellcheck --exclude=SC1091 \
            ./setup/pi/setup-teslausb \
            ./pi-gen-sources/00-teslausb-tweaks/files/rc.local \
            ./run/archiveloop \
-           ./run/auto.teslausb \
+           ./run/auto.dashcam-usb \
            ./run/awake_start \
            ./run/awake_stop \
            ./run/bmwlog.sh \

@@ -9,23 +9,32 @@ then
   echo "error: configfs not found"
   exit 1
 fi
-readonly gadget_root="$configfs_root/usb_gadget/teslausb"
+# "teslausb" is the gadget's name from before the project was renamed: a
+# board that has just been upgraded may still have that one running
+released=0
+for gadget_root in "$configfs_root/usb_gadget/dashcam-usb" "$configfs_root/usb_gadget/teslausb"
+do
+  if [ ! -d "$gadget_root" ]
+  then
+    continue
+  fi
+  released=1
+  echo > "$gadget_root/UDC" || true
+  rmdir "$gadget_root"/configs/*/strings/* || true
+  rm -f "$gadget_root"/configs/*/mass_storage.0 || true
+  rmdir "$gadget_root"/functions/mass_storage.0/lun.1 &> /dev/null || true
+  rmdir "$gadget_root"/functions/mass_storage.0/lun.2 &> /dev/null || true
+  rmdir "$gadget_root"/functions/mass_storage.0/lun.3 &> /dev/null || true
+  rmdir "$gadget_root"/functions/mass_storage.0 || true
+  rmdir "$gadget_root"/configs/* || true
+  rmdir "$gadget_root"/strings/* || true
+  rmdir "$gadget_root"
+done
 
-if [ ! -d "$gadget_root" ]
+if [ "$released" = 0 ]
 then
   echo "already released"
   exit 2
 fi
-
-echo > "$gadget_root/UDC" || true
-rmdir "$gadget_root"/configs/*/strings/* || true
-rm -f "$gadget_root"/configs/*/mass_storage.0 || true
-rmdir "$gadget_root"/functions/mass_storage.0/lun.1 &> /dev/null || true
-rmdir "$gadget_root"/functions/mass_storage.0/lun.2 &> /dev/null || true
-rmdir "$gadget_root"/functions/mass_storage.0/lun.3 &> /dev/null || true
-rmdir "$gadget_root"/functions/mass_storage.0 || true
-rmdir "$gadget_root"/configs/* || true
-rmdir "$gadget_root"/strings/* || true
-rmdir "$gadget_root"
 
 modprobe -r usb_f_mass_storage g_ether usb_f_ecm usb_f_rndis libcomposite || true

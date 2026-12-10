@@ -28,7 +28,7 @@ server {
          fastcgi_max_temp_file_size 0;
     }
     # BMW multi-camera composites kept on the device (see doc/BMW.md). Also
-    # reachable as TeslaCam/BMWComposed (a symlink in /mutable/TeslaCam), so
+    # reachable as recordings/BMWComposed (a symlink in /mutable/TeslaCam), so
     # they show up in the Recordings tab; serve that path directly rather
     # than through cttseraser.
     location /BMWComposed/ {
@@ -39,7 +39,7 @@ server {
          fancyindex_css_href /fancyindex.css;
     }
 
-    location /TeslaCam/BMWComposed/ {
+    location /recordings/BMWComposed/ {
          auth_basic off;
          auth_basic_user_file /etc/nginx/.htpasswd;
          alias /backingfiles/bmw_composed/BMWComposed/;
@@ -47,11 +47,17 @@ server {
          fancyindex_css_href /fancyindex.css;
     }
 
-    location /TeslaCam/ {
+    location /recordings/ {
          auth_basic off;
          auth_basic_user_file /etc/nginx/.htpasswd;
          root /var/www/html;
          fancyindex on;
          fancyindex_css_href /fancyindex.css;
+    }
+
+    # the recordings were at /TeslaCam/ before the project was renamed;
+    # send old bookmarks and links there
+    location ~ ^/TeslaCam/(.*)$ {
+         return 301 /recordings/$1$is_args$args;
     }
 }

@@ -33,7 +33,7 @@
   To run manually:
   cttseraser <sourcedir> -f <mountpoint>
   e.g.
-  cttseraser /mutable/TeslaCam -f /var/www/html/TeslaCam
+  cttseraser /mutable/TeslaCam -f /var/www/html/recordings
 */
 
 #ifndef CTTS_PARSER_ONLY

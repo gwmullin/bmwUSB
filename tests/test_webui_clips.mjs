@@ -53,7 +53,7 @@ test('parseBmwRecordings handles multi-cam, skewed offsets, and paired composite
   assert.equal(manual.segments[0].angles.back.startOffsetSec, 1);
   assert.equal(
     manual.segments[0].angles.front.url,
-    'TeslaCam/BMWClips/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Camera_Front.mp4'
+    'recordings/BMWClips/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Camera_Front.mp4'
   );
 
   const orphan = seqs[1];

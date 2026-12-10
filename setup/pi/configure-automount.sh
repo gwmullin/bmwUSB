@@ -37,8 +37,10 @@ if [ ! -d /etc/auto.master.d ]
 then
   mkdir /etc/auto.master.d
 fi
-copy_script run/auto.teslausb /root/bin
-echo "/tmp/snapshots  /root/bin/auto.teslausb" > /etc/auto.master.d/teslausb.autofs
+copy_script run/auto.dashcam-usb /root/bin
+echo "/tmp/snapshots  /root/bin/auto.dashcam-usb" > /etc/auto.master.d/dashcam-usb.autofs
+# the map's names from before the project was renamed
+rm -f /etc/auto.master.d/teslausb.autofs /root/bin/auto.teslausb
 rm -f /root/bin/mount_image.sh
 log_progress "converting snapshot mountpoints to links"
 for snapdir in /backingfiles/snapshots/snap-*/

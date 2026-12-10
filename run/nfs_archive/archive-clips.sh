@@ -31,8 +31,9 @@ function connectionmonitor {
 
 connectionmonitor $$ &
 
-rsynctmp=".teslausbtmp"
+rsynctmp=".dashcam-usb-tmp"
 rm -rf "$ARCHIVE_MOUNT/${rsynctmp:?}" || true
+rm -rf "$ARCHIVE_MOUNT/.teslausbtmp" || true    # its name before the rename
 mkdir -p "$ARCHIVE_MOUNT/$rsynctmp"
 
 rm -f /tmp/archive-rsync-cmd.log /tmp/archive-error.log

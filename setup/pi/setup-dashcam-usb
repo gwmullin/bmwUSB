@@ -797,7 +797,7 @@ function diagnose {
     fi
     checkfsrw /backingfiles rw
     checkfsrw /mutable rw
-    checkmounted /var/www/html/TeslaCam
+    checkmounted /var/www/html/recordings
     checkmounted /var/www/html/fs
 
     echo -e "====== disk / images ======"

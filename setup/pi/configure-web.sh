@@ -18,7 +18,10 @@ apt-get -y --force-yes install nginx fcgiwrap libnginx-mod-http-fancyindex fuse 
 # install data files and config files
 systemctl stop nginx.service &> /dev/null || true
 mkdir -p /var/www
+umount /var/www/html/recordings &> /dev/null || true
+# the recordings mount's place before the project was renamed
 umount /var/www/html/TeslaCam &> /dev/null || true
+rmdir /var/www/html/TeslaCam &> /dev/null || true
 umount /var/www/html/fs/Music &> /dev/null || true
 umount /var/www/html/fs/LightShow &> /dev/null || true
 umount /var/www/html/fs/Boombox &> /dev/null || true
@@ -29,18 +32,20 @@ ln -sf /dashcam-usb/dashcam-usb-headless-setup.log /var/www/html/
 ln -sf /mutable/archiveloop.log /var/www/html/
 ln -sf /mutable/bmw.log /var/www/html/
 ln -sf /tmp/diagnostics.txt /var/www/html/
-mkdir -p /var/www/html/TeslaCam
-cp -rf "$SOURCE_DIR/teslausb-www/teslausb.nginx" /etc/nginx/sites-available
-ln -sf /etc/nginx/sites-available/teslausb.nginx /etc/nginx/sites-enabled/default
+mkdir -p /var/www/html/recordings
+cp -rf "$SOURCE_DIR/teslausb-www/dashcam-usb.nginx" /etc/nginx/sites-available
+ln -sf /etc/nginx/sites-available/dashcam-usb.nginx /etc/nginx/sites-enabled/default
+# the site's name from before the project was renamed
+rm -f /etc/nginx/sites-available/teslausb.nginx
 
 # Setup /etc/nginx/.htpasswd if user requested web auth, otherwise disable auth_basic
 if [ -n "${WEB_USERNAME:-}" ] && [ -n "${WEB_PASSWORD:-}" ]
 then
   apt-get -y --force-yes install apache2-utils
   htpasswd -bc /etc/nginx/.htpasswd "$WEB_USERNAME" "$WEB_PASSWORD"
-  sed -i 's/auth_basic off/auth_basic "Restricted Content"/' /etc/nginx/sites-available/teslausb.nginx
+  sed -i 's/auth_basic off/auth_basic "Restricted Content"/' /etc/nginx/sites-available/dashcam-usb.nginx
 else
-  sed -i 's/auth_basic "Restricted Content"/auth_basic off/' /etc/nginx/sites-available/teslausb.nginx
+  sed -i 's/auth_basic "Restricted Content"/auth_basic off/' /etc/nginx/sites-available/dashcam-usb.nginx
 fi
 
 # install the fuse layer needed to work around an incompatibility
@@ -55,12 +60,12 @@ EOF
 chmod +x /sbin/mount.ctts
 
 sed -i '/mount.ctts/d' /etc/fstab
-echo "mount.ctts#/mutable/TeslaCam /var/www/html/TeslaCam fuse defaults,nofail,x-systemd.requires=/mutable 0 0" >> /etc/fstab
+echo "mount.ctts#/mutable/TeslaCam /var/www/html/recordings fuse defaults,nofail,x-systemd.requires=/mutable 0 0" >> /etc/fstab
 mkdir -p /mutable/TeslaCam
 
 sed -i 's/#user_allow_other/user_allow_other/' /etc/fuse.conf
 
-# to get diagnostics and perform other teslausb functionality,
+# to get diagnostics and perform other Dashcam USB functions,
 # nginx needs to be able to sudo
 echo 'www-data ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/010_www-data-nopasswd
 chmod 440 /etc/sudoers.d/010_www-data-nopasswd

@@ -189,7 +189,7 @@ def seed_mock_workspace(base: Path, boombox: bool):
         ("20:00:37", "archiveloop: ==== archive run finished after 35.2s"),
     ]))
     (base / "dashcam-usb-headless-setup.log").write_text(
-        "setup-teslausb: configured Radxa Zero 3W (RK3566)\n"
+        "setup-dashcam-usb: configured Radxa Zero 3W (RK3566)\n"
         "configure-web.sh: nginx and fcgiwrap ready\n"
         "Setup completed successfully\n"
     )
@@ -307,7 +307,7 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
     def serve_directory_index(self, dir_path: Path, req_path: str):
         items = sorted(dir_path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
         rows = []
-        if req_path.strip("/") not in ("TeslaCam", "BMWComposed"):
+        if req_path.strip("/") not in ("recordings", "BMWComposed"):
             rows.append('<tr><td><a href="../">Parent directory/</a></td><td>-</td></tr>')
         for item in items:
             suffix = "/" if item.is_dir() else ""
@@ -598,8 +598,8 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
                 self.serve_file_with_range(target)
             return
 
-        if path.startswith("/TeslaCam/"):
-            rel = urllib.parse.unquote(path[len("/TeslaCam/"):])
+        if path.startswith("/recordings/"):
+            rel = urllib.parse.unquote(path[len("/recordings/"):])
             target = (self.state.base / "TeslaCam" / rel).resolve()
             if target.is_dir():
                 self.serve_directory_index(target, path)

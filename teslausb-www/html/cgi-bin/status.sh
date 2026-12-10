@@ -9,7 +9,7 @@ json_escape() {
   printf '%s' "$s"
 }
 
-if [[ -e /sys/kernel/config/usb_gadget/teslausb ]]
+if [[ -e /sys/kernel/config/usb_gadget/dashcam-usb ]]
 then
   drives_active=yes
 else

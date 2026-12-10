@@ -68,7 +68,7 @@ export function mapCameraRole(filename) {
   return null;
 }
 
-function makeBmwRecordingUrl(relPath, prefix = 'TeslaCam/') {
+function makeBmwRecordingUrl(relPath, prefix = 'recordings/') {
   if (relPath.startsWith('BMWComposed/')) {
     return encodePath(relPath);
   }
@@ -258,7 +258,7 @@ function buildFallbackBmwSequences(bmwRawLines, bmwComposedLines) {
     }
     cur.angles[clip.cam] = {
       role: clip.cam,
-      url: encodePath(`TeslaCam/${clip.line}`),
+      url: encodePath(`recordings/${clip.line}`),
       filename: clip.filename,
       startOffsetSec: Math.max(0, (clip.timestampMs - cur.timestampMs) / 1000),
       durationSec: null,
@@ -425,15 +425,15 @@ export function parseLegacyVideoList(videoListText) {
       }
       seg.angles[role] = {
         role,
-        url: encodePath(`TeslaCam/${line}`),
+        url: encodePath(`recordings/${line}`),
         filename,
         startOffsetSec: 0,
         durationSec: null,
       };
     } else if (lower.includes('thumb')) {
-      seq.thumbUrl = encodePath(`TeslaCam/${line}`);
+      seq.thumbUrl = encodePath(`recordings/${line}`);
     } else if (lower.endsWith('.json')) {
-      const jsonUrl = encodePath(`TeslaCam/${line}`);
+      const jsonUrl = encodePath(`recordings/${line}`);
       seq.eventJsonUrls.push(jsonUrl);
       if (group === 'SentryClips') {
         const day = seqName.slice(0, 10);

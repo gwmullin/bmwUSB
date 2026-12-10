@@ -38,8 +38,9 @@ connectionmonitor $$ &
 # rsync's temp files may be left behind if the connection is lost,
 # but rsync doesn't clean these up on subsequent runs. Putting
 # them in a temp dir allows them to be easily cleaned up.
-rsynctmp=".teslausbtmp"
+rsynctmp=".dashcam-usb-tmp"
 rm -rf "$ARCHIVE_MOUNT/${rsynctmp:?}" || true
+rm -rf "$ARCHIVE_MOUNT/.teslausbtmp" || true    # its name before the rename
 mkdir -p "$ARCHIVE_MOUNT/$rsynctmp"
 
 rm -f /tmp/archive-rsync-cmd.log /tmp/archive-error.log

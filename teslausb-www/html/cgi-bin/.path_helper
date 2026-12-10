@@ -42,7 +42,7 @@ resolve_allowed_root() {
 
   if [[ "$mode" == "ro" ]]; then
     case "$rel" in
-      fs/Music|fs/Music/*|fs/LightShow|fs/LightShow/*|fs/Boombox|fs/Boombox/*|TeslaCam|TeslaCam/*|BMWComposed|BMWComposed/*)
+      fs/Music|fs/Music/*|fs/LightShow|fs/LightShow/*|fs/Boombox|fs/Boombox/*|recordings|recordings/*|BMWComposed|BMWComposed/*)
         ;;
       *)
         return 1

@@ -167,7 +167,8 @@ function image_size_kb () {
 }
 
 function release_all_images () {
-  systemctl stop teslausb || true
+  systemctl stop dashcam-usb || true
+  systemctl stop teslausb || true     # its name before the rename
   killall archiveloop || true
   /root/bin/disable_gadget.sh || true
   umount -d /mnt/cam || true

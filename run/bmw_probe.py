@@ -179,7 +179,7 @@ def udc_state():
         except OSError:
             pass
     try:
-        bound = open("/sys/kernel/config/usb_gadget/teslausb/UDC").read().strip()
+        bound = open("/sys/kernel/config/usb_gadget/dashcam-usb/UDC").read().strip()
     except OSError:
         bound = None
     return states, bound

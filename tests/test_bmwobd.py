@@ -271,6 +271,29 @@ class LogTest(EnvTest):
         self.assertEqual(len(os.listdir(os.environ["BMW_OBD_DIR"])), 1)
 
 
+class EnvFloatTest(EnvTest):
+    def test_bad_values_fall_back(self):
+        for value, want in (("", 30), ("45", 45), ("3o", 30), ("nan", 30), ("inf", 30), ("-2", 0)):
+            os.environ["BMW_OBD_KEEP_DAYS"] = value
+            self.assertEqual(bmwobd.env_float("BMW_OBD_KEEP_DAYS", 30, minimum=0), want, value)
+        os.environ.pop("BMW_OBD_KEEP_DAYS")
+        os.environ["BMW_OBD_BRAKE_DECEL"] = "five"
+        self.assertEqual(bmwobd.brake_decel(), 5)
+
+    def test_typo_doesnt_stop_logging(self):
+        os.environ["BMW_OBD_KEEP_DAYS"] = "30d"
+        os.environ["BMW_OBD_MAX_MB"] = "500MB"
+        try:
+            w = bmwobd.SampleWriter(os.environ["BMW_OBD_DIR"], boot="bootT")
+            w.write({"speed": 1}, ["speed"])
+            w.close()
+            bmwobd.prune_logs(os.environ["BMW_OBD_DIR"])
+        finally:
+            del os.environ["BMW_OBD_KEEP_DAYS"], os.environ["BMW_OBD_MAX_MB"]
+        now = time.time()
+        self.assertEqual(len(bmwobd.TelemetryLog().samples(now - 60, now + 60)), 1)
+
+
 STAMP = "2026-10-07_08-27-18"
 
 
@@ -334,6 +357,39 @@ class SidecarTest(EnvTest):
         os.utime(js, (1, 1))
         bmwobd.write_sidecars(out, self.clipset(), 20)
         self.assertEqual(os.path.getmtime(js), 1)
+
+    def test_existing_sidecar_kept_srt_follows_settings(self):
+        self.log_drive()
+        bmwobd.save_settings({"record": ["speed", "rpm"]})
+        out = os.path.join(self.d, "c", f"{self.STAMP}_Manual_Composite.mp4")
+        bmwobd.write_sidecars(out, self.clipset(), 20)
+        js, srt = bmwobd.sidecar_paths(out)
+        recorded = read(js)
+        self.assertIn("km/h", read(srt))
+        # units changed: the .srt is rewritten, the sidecar stays as recorded
+        bmwobd.save_settings({"record": ["speed"], "units": "imperial"})
+        data = bmwobd.write_sidecars(out, self.clipset(), 20)
+        self.assertEqual(read(js), recorded)
+        self.assertEqual(data["columns"], ["t", "speed", "rpm"])
+        self.assertIn("mph", read(srt))
+        self.assertNotIn("km/h", read(srt))
+        # unchanged settings: the .srt isn't touched
+        os.utime(srt, (1, 1))
+        bmwobd.write_sidecars(out, self.clipset(), 20)
+        self.assertEqual(os.path.getmtime(srt), 1)
+        # subtitles off: the .srt goes, the sidecar stays
+        bmwobd.save_settings({"record": ["speed"], "srt": False})
+        bmwobd.write_sidecars(out, self.clipset(), 20)
+        self.assertFalse(os.path.exists(srt))
+        self.assertEqual(read(js), recorded)
+        # and back on
+        bmwobd.save_settings({"record": ["speed"], "srt": True})
+        bmwobd.write_sidecars(out, self.clipset(), 20)
+        self.assertIn("km/h", read(srt))
+        # nothing recorded any more: existing sidecars are still kept
+        bmwobd.save_settings({"record": []})
+        self.assertIsNotNone(bmwobd.write_sidecars(out, self.clipset(), 20))
+        self.assertEqual(read(js), recorded)
 
     def test_no_telemetry_no_file(self):
         out = os.path.join(self.d, "c", f"{self.STAMP}_Manual_Composite.mp4")

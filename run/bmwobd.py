@@ -800,13 +800,27 @@ class SampleWriter:
             self.f = None
 
 
+def env_float(name, default, minimum=None):
+    """A number from the environment, or default if it's unset or not a
+    number (a typo in the config shouldn't stop the logger)."""
+    raw = bmwcam.env(name, "")
+    try:
+        value = float(raw) if raw else float(default)
+    except ValueError:
+        detail(f"ignoring {name}={raw!r} (not a number), using {default}")
+        value = float(default)
+    if value != value or value in (float("inf"), float("-inf")):     # nan/inf
+        value = float(default)
+    return value if minimum is None else max(minimum, value)
+
+
 def prune_logs(directory, keep_days=None, max_mb=None, keep=None):
     """Delete log files older than BMW_OBD_KEEP_DAYS (default 30), then the
     oldest ones until the rest fit in BMW_OBD_MAX_MB (default 500)."""
     if keep_days is None:
-        keep_days = float(bmwcam.env("BMW_OBD_KEEP_DAYS", "30"))
+        keep_days = env_float("BMW_OBD_KEEP_DAYS", 30, minimum=0)
     if max_mb is None:
-        max_mb = float(bmwcam.env("BMW_OBD_MAX_MB", "500"))
+        max_mb = env_float("BMW_OBD_MAX_MB", 500, minimum=0)
     try:
         names = [n for n in os.listdir(directory) if n.startswith("obd_") and n.endswith(".jsonl")]
     except OSError:
@@ -1085,16 +1099,24 @@ def _write_atomic(path, text):
 
 def write_sidecars(composite_path, clipset, duration, settings=None, tlog=None, force=False):
     """Write the telemetry sidecar (and .srt) for a recording's composite
-    path, unless it exists already. Returns the sidecar data (read back if it
-    already existed), or None if there's no telemetry for the recording."""
+    path. Returns the sidecar data, or None if there's no telemetry for the
+    recording.
+
+    An existing _Telemetry.json is kept as it is (unless force): it holds what
+    was recorded at the time, and the raw log it came from may be gone by now.
+    The .srt is derived from it, so it's brought in line with the current
+    settings: removed if subtitles are off, rewritten if the units changed."""
     json_path, srt_path = sidecar_paths(composite_path)
+    settings = settings or load_settings()
     if not force and os.path.exists(json_path):
         try:
             with open(json_path) as f:
-                return json.load(f)
+                data = json.load(f)
         except (OSError, ValueError):
-            pass
-    settings = settings or load_settings()
+            data = None
+        if data is not None:
+            sync_srt(data, srt_path, settings)
+            return data
     if not settings["record"]:
         return None
     start = start_epoch(clipset.start)
@@ -1106,13 +1128,37 @@ def write_sidecars(composite_path, clipset, duration, settings=None, tlog=None, 
     if data is None:
         return None
     _write_atomic(json_path, json.dumps(data, separators=(",", ":")) + "\n")
-    if settings.get("srt", True):
-        text = srt_text(data, [f["key"] for f in data["fields"]], settings["units"])
-        if text:
-            _write_atomic(srt_path, text)
+    sync_srt(data, srt_path, settings)
     bmwcam.detail(f"{clipset}: telemetry sidecar with {len(data['samples'])} sample(s) of "
                   f"{', '.join(c for c in data['columns'][1:])} -> {os.path.basename(json_path)}")
     return data
+
+
+def sync_srt(data, srt_path, settings):
+    """Make the .srt next to a sidecar match the settings: written (only if
+    its content changed) when subtitles are on, removed when they're off."""
+    text = None
+    if settings.get("srt", True):
+        try:
+            text = srt_text(data, [f["key"] for f in data.get("fields", [])], settings["units"])
+        except (KeyError, TypeError, ValueError) as e:
+            detail(f"can't make subtitles from {os.path.basename(srt_path)}: {e}")
+            return
+    if text:
+        try:
+            with open(srt_path) as f:
+                if f.read() == text:
+                    return
+        except OSError:
+            pass
+        _write_atomic(srt_path, text)
+    else:
+        try:
+            os.unlink(srt_path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            detail(f"couldn't remove {srt_path}: {e}")
 
 
 def burnin_keys(settings=None):
@@ -1139,10 +1185,7 @@ def burnin_ass(sidecar, path, width, height, settings=None):
 # ---------------------------------------------------------------------------
 
 def brake_decel():
-    try:
-        return float(bmwcam.env("BMW_OBD_BRAKE_DECEL", "5"))
-    except ValueError:
-        return 5.0
+    return env_float("BMW_OBD_BRAKE_DECEL", 5)
 
 
 class BrakeEstimator:
@@ -1302,10 +1345,7 @@ class Daemon:
     def poll_loop(self, elm, device):
         brake = BrakeEstimator()
         no_data_since = None
-        try:
-            interval = max(0.0, float(bmwcam.env("BMW_OBD_INTERVAL", "0.1")))
-        except ValueError:
-            interval = 0.1
+        interval = env_float("BMW_OBD_INTERVAL", 0.1, minimum=0.0)
         round_start = 0.0
         while not self.stopping:
             wait = round_start + interval - time.monotonic()

@@ -91,6 +91,12 @@ A recording that has no composite (no encoder, or `BMW_COMPOSE=false`) still
 gets them at archive time. They're uploaded with the composites and deleted
 with them when space runs low.
 
+Changing what's recorded doesn't change sidecars that already exist: they
+keep what was recorded at the time. The `.srt` of recordings still on the
+board follows the settings, though: at the next archive run it's rewritten
+in the new units, or removed if "Subtitle file (.srt)" is off. Copies that
+were already uploaded stay as they are.
+
 The JSON format:
 
 ```json

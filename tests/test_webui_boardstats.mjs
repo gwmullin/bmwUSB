@@ -79,8 +79,9 @@ const meta = {
   iowait: { group: 'cpu' },
   temp_soc: { group: 'temp' },
   temp_gpu: { group: 'temp' },
-  mpp_rkvenc_util: { group: 'accel' },
-  ffmpeg_cpu: { group: 'accel' },
+  mpp_rkvenc_util: { group: 'encoder' },
+  ffmpeg_cpu: { group: 'encoder' },
+  dvf_dmc_load: { group: 'accel' },
   io_mmcblk0_await: { group: 'disk_await' },
   usb_host: { group: 'status' },
 };
@@ -89,6 +90,9 @@ test('groupColumns skips columns with no values', () => {
   const d = { columns: ['t', 'cpu', 'iowait', 'temp_soc'], samples: [[1, 5, null, 40], [2, 6, null, 41]] };
   assert.deepEqual(groupColumns(d, meta, 'cpu').map((x) => x.c), ['cpu']);
   assert.deepEqual(groupColumns(d, meta, 'temp').map((x) => x.i), [3]);
+  const z = { columns: ['t', 'dvf_dmc_load', 'temp_soc'], samples: [[1, 0, 40], [2, 0, 41]] };
+  assert.deepEqual(groupColumns(z, meta, 'accel'), [{ c: 'dvf_dmc_load', i: 1, idle: true }]);
+  assert.equal(groupColumns(z, meta, 'temp')[0].idle, false);
 });
 
 test('summarize picks the newest values for the tiles', () => {
@@ -107,5 +111,8 @@ test('summarize picks the newest values for the tiles', () => {
   const noMpp = { columns: ['t', 'ffmpeg_cpu'], samples: [[1, 12]] };
   assert.equal(summarize(noMpp, meta).encoder, 12);
   assert.equal(summarize(noMpp, meta).encoderIsCpu, true);
+  // an idle encoder reads 0, not ffmpeg's number
+  const idle = { columns: ['t', 'mpp_rkvenc_util', 'ffmpeg_cpu'], samples: [[1, 0, 3]] };
+  assert.equal(summarize(idle, meta).encoder, 0);
   assert.deepEqual(summarize(null, meta), {});
 });

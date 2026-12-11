@@ -142,7 +142,8 @@ GROUPS = [
     ("cpu", "CPU usage", "%"),
     ("load", "Load average", ""),
     ("temp", "Temperature", "°C"),
-    ("accel", "Video encoder & accelerators", "%"),
+    ("encoder", "Video encoder", "%"),
+    ("accel", "Other accelerators", "%"),
     ("pressure", "Time stalled waiting (PSI)", "%"),
     ("disk_util", "Disk busy (iostat %util)", "%"),
     ("disk_await", "Disk wait per request (iostat await)", "ms"),
@@ -168,7 +169,7 @@ FIXED = {
     "load5": ("load", "5 min"),
     "load15": ("load", "15 min"),
     "procs_blocked": ("load", "Tasks blocked on I/O"),
-    "ffmpeg_cpu": ("accel", "ffmpeg (share of all CPU cores)"),
+    "ffmpeg_cpu": ("encoder", "ffmpeg (share of all CPU cores)"),
     "psi_cpu": ("pressure", "CPU (some)"),
     "psi_io": ("pressure", "I/O (some)"),
     "psi_io_full": ("pressure", "I/O (full)"),
@@ -214,6 +215,13 @@ NICE = {
 }
 
 
+# Video encoders (their own chart); MPP names on Rockchip
+ENCODER = re.compile(r"(rkvenc|vepu|venc|jpege|h26\de)")
+# Video blocks whose devfreq "load" isn't real (100 % on an idle RK3566);
+# MPP's own counters cover them
+VIDEO_BLOCK = re.compile(r"(rkvenc|rkvdec|vepu|vdpu|venc|vdec|jpeg|iep)")
+
+
 def nice(name):
     return NICE.get(name, name)
 
@@ -229,6 +237,8 @@ def describe(col):
             m = re.fullmatch(pattern, col)
             if m:
                 group, label = g, fmt.format(*(nice(x) for x in m.groups()))
+                if group == "accel" and col.startswith("mpp_") and ENCODER.search(col):
+                    group = "encoder"
                 if label == "/root":
                     label = "/ (root)"
                 break
@@ -672,7 +682,8 @@ class Rga:
 
 class Devfreq:
     """Load and clock of devices with dynamic frequency scaling (GPU, memory
-    controller, NPU, sometimes the video encoder)."""
+    controller, NPU). Only the clock of video blocks: their devfreq load
+    reads 100 % while idle (Rockchip vendor kernel)."""
     name = "devfreq load (/sys/class/devfreq)"
 
     def __init__(self):
@@ -690,7 +701,7 @@ class Devfreq:
         out = {}
         for col, base in self.devs.items():
             m = re.match(r"\s*(\d+)", read(f"{base}/load") or "")
-            if m:
+            if m and not VIDEO_BLOCK.search(col):
                 out[f"dvf_{col}_load"] = float(m.group(1))
             f = read_int(f"{base}/cur_freq")
             if f:
@@ -785,7 +796,10 @@ class Vcgencmd:
         return out
 
 
-SOURCES = [Cpu, Load, Thermal, Mpp, Rga, Devfreq, Ffmpeg, Pressure, Disks, Memory,
+# The order sets the order of the columns, and so of the lines' colours in a
+# chart: RGA and devfreq ahead of MPP's mostly idle decoders, ffmpeg after
+# the MPP encoders.
+SOURCES = [Cpu, Load, Thermal, Rga, Devfreq, Mpp, Ffmpeg, Pressure, Disks, Memory,
            Space, Network, CpuFreq, Fan, Vcgencmd, Usb]
 
 
@@ -887,7 +901,8 @@ class Recorder:
                 if k not in cols:
                     cols.append(k)
         data = {"interval": self.interval, "updated": time.time(), "columns": ["t"] + cols,
-                "samples": [[t] + [v.get(c) for c in cols] for t, v in self.live]}
+                # whole seconds, as in the day files, so the two line up
+                "samples": [[int(round(t))] + [v.get(c) for c in cols] for t, v in self.live]}
         tmp = self.live_path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(data, f, separators=(",", ":"))
@@ -1146,11 +1161,13 @@ class FakeBoard:
             "load15": 0.3 + (1.4 if car else 0.2),
             "procs_blocked": r.choice((0, 0, 0, 1, 2)) if enc else 0,
             "temp_soc": temp, "temp_gpu": temp - 1.5,
-            "mpp_rkvenc_load": (52 if enc else 0) + (r.uniform(-6, 6) if enc else 0),
-            "mpp_rkvenc_util": (45 if enc else 0) + (r.uniform(-5, 5) if enc else 0),
-            "mpp_rkvdec_load": 0.0, "mpp_rkvdec_util": 0.0,
             "rga_rga2": (18 if enc else 0) + (r.uniform(-3, 3) if enc else 0),
             "dvf_gpu_load": r.uniform(0, 2), "dvf_dmc_load": (35 if enc else 8) + r.uniform(-4, 4),
+            "mpp_rkvenc_load": (52 if enc else 0) + (r.uniform(-6, 6) if enc else 0),
+            "mpp_rkvenc_util": (45 if enc else 0) + (r.uniform(-5, 5) if enc else 0),
+            "mpp_vepu_load": 0.0, "mpp_vepu_util": 0.0,
+            "mpp_rkvdec_load": 0.0, "mpp_rkvdec_util": 0.0, "mpp_vdpu_load": 0.0, "mpp_vdpu_util": 0.0,
+            "mpp_jpegd_load": 0.0, "mpp_jpegd_util": 0.0, "mpp_iep_load": 0.0, "mpp_iep_util": 0.0,
             "ffmpeg_cpu": (22 if enc else 0) + (r.uniform(-3, 3) if enc else 0),
             "psi_cpu": max(0, (8 if enc else 0.5) + r.uniform(-1, 1)),
             "psi_io": max(0, iow * 1.5 + r.uniform(-1, 1)),

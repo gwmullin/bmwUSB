@@ -2437,6 +2437,11 @@ html[data-theme="dark"] .board-shell {
   text-decoration: line-through;
 }
 
+.bs-idle-note {
+  margin: 0;
+  font-size: 0.75rem;
+}
+
 .bs-legend-value {
   color: var(--text-main);
   font-variant-numeric: tabular-nums;

@@ -123,9 +123,13 @@ class SourceTest(FakeTree):
         self.put("/sys/class/devfreq/fde60000.gpu/load", "37@400000000Hz\n")
         self.put("/sys/class/devfreq/fde60000.gpu/cur_freq", "400000000\n")
         self.put("/sys/class/devfreq/dmc/cur_freq", "1056000000\n")
+        # an idle RK3566's video blocks read 100 %: only their clock is kept
+        self.put("/sys/class/devfreq/fdf40000.rkvenc/load", "100@297000000Hz\n")
+        self.put("/sys/class/devfreq/fdf40000.rkvenc/cur_freq", "297000000\n")
         d = boardstats.Devfreq()
         self.assertTrue(d.probe())
-        self.assertEqual(d.sample(5), {"dvf_gpu_load": 37.0, "dvf_gpu_mhz": 400.0, "dvf_dmc_mhz": 1056.0})
+        self.assertEqual(d.sample(5), {"dvf_gpu_load": 37.0, "dvf_gpu_mhz": 400.0, "dvf_dmc_mhz": 1056.0,
+                                       "dvf_rkvenc_mhz": 297.0})
 
     def test_ffmpeg_cpu(self):
         stat = "{pid} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 {u} {s} 0 0 20 0 1 0 0 0 0\n"
@@ -158,7 +162,11 @@ class DescribeTest(unittest.TestCase):
     def test_groups_and_labels(self):
         d = boardstats.describe
         self.assertEqual(d("io_mmcblk0_await"), {"group": "disk_await", "label": "mmcblk0", "unit": "ms"})
-        self.assertEqual(d("mpp_rkvenc_util")["group"], "accel")
+        self.assertEqual(d("mpp_rkvenc_util")["group"], "encoder")
+        self.assertEqual(d("mpp_vepu_load")["group"], "encoder")
+        self.assertEqual(d("ffmpeg_cpu")["group"], "encoder")
+        self.assertEqual(d("mpp_rkvdec_util")["group"], "accel")
+        self.assertEqual(d("mpp_jpegd_load")["group"], "accel")
         self.assertEqual(d("temp_soc"), {"group": "temp", "label": "SoC", "unit": "°C"})
         self.assertEqual(d("mpp_rkvenc_util")["label"], "Encoder (rkvenc) busy (MPP)")
         self.assertEqual(d("dvf_dmc_load")["label"], "Memory bus (dmc) load")

@@ -16,7 +16,10 @@ export const RANGES = {
 };
 
 // Groups drawn from 0 to 100 %
-const PERCENT_FIXED = new Set(['cpu', 'accel', 'disk_util', 'mem', 'space']);
+const PERCENT_FIXED = new Set(['cpu', 'encoder', 'accel', 'disk_util', 'mem', 'space']);
+// Groups whose lines that stay at 0 are listed in a note instead of drawn
+// (a board has many video decoders etc. that are never used here)
+const HIDE_IDLE = new Set(['accel']);
 // Groups whose axis needn't start at zero
 const FLOATING = new Set(['temp', 'freq', 'power']);
 // Not drawn as charts (shown in the tiles, or as shading)
@@ -123,12 +126,14 @@ export function timeTicks(from, to, count = 6, tzOffsetMin = new Date(to * 1000)
   return { step, ticks };
 }
 
-/** Columns of one group that have at least one value. */
+/** Columns of one group that have at least one value; `idle` when every
+ * value is 0. */
 export function groupColumns(data, meta, group) {
   if (!data) return [];
   return data.columns
     .map((c, i) => ({ c, i }))
-    .filter(({ c, i }) => c !== 't' && meta[c]?.group === group && data.samples.some((r) => r[i] != null));
+    .filter(({ c, i }) => c !== 't' && meta[c]?.group === group && data.samples.some((r) => r[i] != null))
+    .map(({ c, i }) => ({ c, i, idle: !data.samples.some((r) => r[i] != null && r[i] !== 0) }));
 }
 
 /** Values for the summary tiles from the newest sample. */
@@ -152,9 +157,10 @@ export function summarize(data, meta) {
   out.iowait = val('iowait');
   out.load1 = val('load1');
   out.temp = maxOf((c, m) => m.group === 'temp');
-  out.encoder = maxOf((c) => /^mpp_.*(venc|vepu|enc)/.test(c) || /^dvf_.*(venc|vepu)/.test(c));
-  if (out.encoder == null) out.encoder = val('ffmpeg_cpu');
-  out.encoderIsCpu = out.encoder != null && out.encoder === val('ffmpeg_cpu') && !data.columns.some((c) => /^mpp_.*(venc|vepu|enc)/.test(c));
+  // hardware counters where there are some (MPP), else ffmpeg's CPU use
+  const hw = (c, m) => m.group === 'encoder' && c.startsWith('mpp_');
+  out.encoderIsCpu = !data.columns.some((c) => hw(c, meta[c] || {}));
+  out.encoder = out.encoderIsCpu ? val('ffmpeg_cpu') : maxOf(hw);
   out.await = maxOf((c, m) => m.group === 'disk_await');
   out.mem = val('mem_used');
   out.usb = val('usb_host');
@@ -226,7 +232,9 @@ class Chart {
     this.tip.hidden = true;
     this.plot.append(this.canvas, this.tip);
     this.legend = el('div', 'bs-legend');
-    this.card.append(this.plot, this.legend);
+    this.idleNote = el('p', 'bs-idle-note muted-text');
+    this.idleNote.hidden = true;
+    this.card.append(this.plot, this.legend, this.idleNote);
 
     this.plot.addEventListener('pointermove', (e) => {
       const r = this.canvas.getBoundingClientRect();
@@ -242,13 +250,21 @@ class Chart {
 
   setData(data, meta) {
     const cols = groupColumns(data, meta, this.group.id);
-    this.series = cols.map(({ c, i }, n) => ({
+    // colour by position among all of the group's columns, so a line keeps
+    // its colour when others go idle
+    const all = cols.map(({ c, i, idle }, n) => ({
       col: c,
       index: i,
+      idle,
       label: meta[c].label,
       slot: n % 8,
       dash: DASHES[Math.floor(n / 8) % DASHES.length],
     }));
+    const hideIdle = HIDE_IDLE.has(this.group.id);
+    this.series = hideIdle ? all.filter((s) => !s.idle) : all;
+    const idle = hideIdle ? all.filter((s) => s.idle).map((s) => s.label) : [];
+    this.idleNote.textContent = idle.length ? `At 0 the whole time: ${idle.join(', ')}` : '';
+    this.idleNote.hidden = !idle.length;
     this.buildLegend();
   }
 

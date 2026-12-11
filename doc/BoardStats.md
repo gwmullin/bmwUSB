@@ -13,7 +13,7 @@ and for matching those against what the car was doing.
   720 points (the status line shows how many seconds each point covers) and
   refresh every 30 s (every 2 minutes for 24 h and 7 d).
 * **Tiles** at the top show the newest values: CPU and I/O wait, load,
-  hottest sensor, video encoder, slowest disk's wait time, memory, and
+  hottest sensor, video encoder (the busier of its MPP counters), slowest disk's wait time, memory, and
   whether the car has the drive.
 * **Charts**, one per kind of value. Hover (or touch) a chart for the values
   at that moment. The line on every chart follows, and each legend shows its
@@ -32,7 +32,8 @@ the same script works on a Radxa Zero 3W, a Raspberry Pi or a PC.
 | CPU usage | total, user, system + IRQ, **I/O wait**, busiest core | `/proc/stat` |
 | Load average | 1, 5 and 15 min, tasks blocked on I/O (D state); dashed line = number of cores | `/proc/loadavg`, `/proc/stat` |
 | Temperature | every thermal zone (SoC, GPU, CPU, ...) | `/sys/class/thermal` |
-| Video encoder & accelerators | Rockchip MPP encoder/decoder load and busy time, RGA load, devfreq load (GPU, memory bus, NPU), ffmpeg's CPU use | `/proc/mpp_service/load`, `/proc/rkrga/load` or `/sys/kernel/debug/rkrga/load`, `/sys/class/devfreq/*/load`, `/proc/PID/stat` |
+| Video encoder | Rockchip MPP encoder load and busy time (`rkvenc`, `vepu`), ffmpeg's CPU use | `/proc/mpp_service/load`, `/proc/PID/stat` |
+| Other accelerators | MPP decoders, JPEG and deinterlacer, RGA load, devfreq load (GPU, memory bus, NPU). Blocks at 0 the whole time are listed under the chart instead of drawn | `/proc/mpp_service/load`, `/proc/rkrga/load` or `/sys/kernel/debug/rkrga/load`, `/sys/class/devfreq/*/load` |
 | Time stalled waiting (PSI) | share of time tasks waited for CPU, I/O (some / all tasks) and memory | `/proc/pressure/*` |
 | Disk busy, Disk wait, Disk throughput, Disk requests | iostat's `%util`, `await` (ms per request), MB/s read and written, requests per second, for each physical disk | `/proc/diskstats` |
 | Memory | RAM and swap used | `/proc/meminfo` |
@@ -50,7 +51,9 @@ the same script works on a Radxa Zero 3W, a Raspberry Pi or a PC.
   is set. The recorder sets it to 1000 ms when it starts (if it was 0) and
   puts the old value back when it stops. "load" is the share of time the
   encoder had work queued, "busy" the share it was running. `rkvenc` is the
-  H.264/H.265 encoder the composites use; RGA does the scaling.
+  H.264/H.265 encoder the composites use; RGA does the scaling. The
+  devfreq "load" of the video blocks isn't recorded: on the RK3566 it reads
+  100 % even while they're idle. Only their clock is.
 * **Raspberry Pi 4 and earlier:** there's no load counter. The H.264 block's
   clock (Clock speed chart) and ffmpeg's CPU use stand in.
 * **Anything else:** ffmpeg's CPU use (as a share of all cores), which is

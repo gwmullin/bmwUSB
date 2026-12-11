@@ -95,6 +95,15 @@ def generate_wav(dest: Path, duration_s: int = 2):
     )
 
 
+def fake_values(car, t=None):
+    """The fake car's values, with the derived ones (like hv_power) added."""
+    v = car.values(t)
+    for f in bmwobd.FIELDS:
+        if f.compute:
+            v[f.key] = f.compute(v)
+    return v
+
+
 def write_mock_telemetry(composite: Path, stamp: str, event_type: str, duration: float):
     json_path, _ = bmwobd.sidecar_paths(str(composite))
     if os.path.exists(json_path):
@@ -106,13 +115,13 @@ def write_mock_telemetry(composite: Path, stamp: str, event_type: str, duration:
     t = 0.0
     while t <= duration:
         # 8 s into the fake drive's braking phase, so BRAKE shows up
-        v = {k: round(x, 2) for k, x in car.values(t + 30).items()}
+        v = {k: round(x, 2) for k, x in fake_values(car, t + 30).items()}
         b = brake.update(t, v)
         if b is not None:
             v["braking"] = b
         samples.append((start + t, v))
         t += 0.2
-    data = bmwobd.build_sidecar(samples, start, duration, bmwobd.DEFAULT_RECORD + ["oil_temp", "voltage"],
+    data = bmwobd.build_sidecar(samples, start, duration, bmwobd.DEFAULT_RECORD + ["oil_temp", "voltage", "hv_soc", "hv_power"],
                                 stamp, event_type)
     Path(json_path).parent.mkdir(parents=True, exist_ok=True)
     Path(json_path).write_text(json.dumps(data))
@@ -355,7 +364,7 @@ class MockState:
     def obd_response(self):
         s = self.obd_settings
         state = "connected" if s["enabled"] and s["device"] else "no-device" if s["enabled"] else "disabled"
-        values = {k: round(v, 1) for k, v in self.fake_car.values().items() if k in s["record"]}
+        values = {k: round(v, 1) for k, v in fake_values(self.fake_car).items() if k in s["record"]}
         if "braking" in s["record"]:
             values["braking"] = 0
         return {

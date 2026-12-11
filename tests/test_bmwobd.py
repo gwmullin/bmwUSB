@@ -63,8 +63,52 @@ class FieldTest(unittest.TestCase):
         for f in bmwobd.FIELDS:
             if f.pid is None:
                 continue
-            got = f.decode(f.encode(car[f.key]))
+            enc = bmwobd.PID_ENCODERS.get(f.pid)
+            data = enc(car) if enc else f.encode(car[f.key])
+            self.assertEqual(len(data), f.nbytes, f.key)
+            got = f.decode(data)
             self.assertAlmostEqual(got, car[f.key], delta=1, msg=f.key)
+
+    def test_every_field_is_encodable_or_derived(self):
+        for f in bmwobd.FIELDS:
+            if f.pid is None:
+                self.assertTrue(f.needs, f.key)
+            else:
+                self.assertTrue(f.encode or f.pid in bmwobd.PID_ENCODERS, f.key)
+
+    def test_ev_known_answers(self):
+        F = bmwobd.FIELD_BY_KEY
+        self.assertAlmostEqual(F["hv_soc"].decode(bytes([0xC8])), 78.43, places=2)
+        self.assertAlmostEqual(F["odometer"].decode(bytes.fromhex("0001E240")), 12345.6)
+        self.assertAlmostEqual(F["odometer"].decode(bytes.fromhex("FFFFFFFF")), 429496729.5)
+        # 400 V, 125.5 A out of the battery
+        hv = bytes.fromhex("0700" + "6400" + "04E7")
+        self.assertEqual(F["hv_voltage"].decode(hv), 400)
+        self.assertAlmostEqual(F["hv_current"].decode(hv), 125.5)
+        # current is signed: -30.2 A (regenerating, or charging)
+        hv = bytes.fromhex("0700" + "6400" + "FED2")
+        self.assertAlmostEqual(F["hv_current"].decode(hv), -30.2)
+        power = F["hv_power"]
+        self.assertAlmostEqual(power.compute({"hv_voltage": 400, "hv_current": -30.2}), -12.08)
+        self.assertEqual(bmwobd.encode_hv({"hv_voltage": 400, "hv_current": -30.2}), hv)
+
+    def test_ev_format(self):
+        F = bmwobd.FIELD_BY_KEY
+        self.assertEqual(bmwobd.format_value(F["hv_soc"], 78.43), "SOC 78.4%")
+        self.assertEqual(bmwobd.format_value(F["hv_voltage"], 396.4), "HV 396V")
+        self.assertEqual(bmwobd.format_value(F["hv_current"], -30.25), "AMP -30.2A")
+        self.assertEqual(bmwobd.format_value(F["hv_power"], 45.06), "PWR 45.1kW")
+        self.assertEqual(bmwobd.format_value(F["odometer"], 12345.6), "ODO 12346 km")
+        self.assertEqual(bmwobd.format_value(F["odometer"], 16093.44, "imperial"),
+                         "ODO 10000 mi")
+
+    def test_is_supported(self):
+        F = bmwobd.FIELD_BY_KEY
+        self.assertTrue(bmwobd.is_supported(F["hv_power"], {0x9A}))
+        self.assertFalse(bmwobd.is_supported(F["hv_power"], {0x0D}))
+        self.assertTrue(bmwobd.is_supported(F["braking"], {0x0D}))
+        self.assertFalse(bmwobd.is_supported(F["braking"], {0x9A}))
+        self.assertTrue(bmwobd.is_supported(F["odometer"], {0xA6}))
 
     def test_known_answers(self):
         F = bmwobd.FIELD_BY_KEY
@@ -195,6 +239,37 @@ class ELMTest(unittest.TestCase):
         self.assertIsInstance(speed, int)
         self.assertIsNone(elm.read(bmwobd.FIELD_BY_KEY["throttle"]))     # NO DATA
         self.assertIn("010D1", dongle.commands)
+        dongle.transport.close()
+
+    def test_multi_frame_answers(self):
+        answers = bmwobd.ELM327._answers
+        # headers and spaces off, as bmwobd sets them
+        self.assertEqual(answers(["008", "0:419A070060C0", "1:04D80000000000"]),
+                         ["419A070060C004D80000000000"])
+        # with spaces, and a single-frame answer from another ECU after it
+        self.assertEqual(answers(["008", "0: 41 9A 07 00 60 C0", "1: 04 D8 00 00 00 00 00",
+                                  "41 0D 32"]),
+                         ["419A070060C004D80000000000", "410D32"])
+        self.assertEqual(answers(["410D32", "410D33"]), ["410D32", "410D33"])
+        self.assertEqual(bmwobd.elm_format(bytes.fromhex("410D32")), "410D32")
+        self.assertEqual(bmwobd.elm_format(bytes(range(16))),
+                         "010\r0:000102030405\r1:060708090A0B0C\r2:0D0E0F00000000")
+
+    def test_ev_values_over_the_wire(self):
+        car = bmwobd.FakeCar(supported={0x0D, 0x5B, 0x9A, 0xA6})
+        dongle = FakeDongle(car)
+        elm = bmwobd.ELM327(dongle.transport)
+        elm.init()
+        self.assertTrue({0x5B, 0x9A, 0xA6} <= elm.supported)
+        F = bmwobd.FIELD_BY_KEY
+        want = car.values()
+        cache = {}
+        self.assertAlmostEqual(elm.read(F["hv_voltage"], cache), want["hv_voltage"], delta=1)
+        self.assertAlmostEqual(elm.read(F["hv_current"], cache), want["hv_current"], delta=1)
+        self.assertEqual(dongle.commands.count("019A1"), 1)     # one request for both
+        self.assertAlmostEqual(elm.read(F["hv_soc"]), want["hv_soc"], delta=1)
+        self.assertAlmostEqual(elm.read(F["odometer"]), want["odometer"], delta=1)
+        self.assertIsNone(elm.read(F["rpm"]))
         dongle.transport.close()
 
     def test_old_clone_without_count_suffix(self):
@@ -424,6 +499,63 @@ class SidecarTest(EnvTest):
 
 
 class DaemonTest(EnvTest):
+    def run_daemon(self, car, record, seconds=2.5):
+        """Run the daemon against car over TCP; returns the commands it sent."""
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        commands = []
+
+        def serve():
+            conn, _ = srv.accept()
+            buf = b""
+            with conn:
+                while True:
+                    try:
+                        data = conn.recv(1024)
+                    except OSError:
+                        return
+                    if not data:
+                        return
+                    buf += data
+                    while b"\r" in buf:
+                        line, buf = buf.split(b"\r", 1)
+                        commands.append(line.decode())
+                        conn.sendall(car.answer(line.decode()).encode() + b"\r\r>")
+        threading.Thread(target=serve, daemon=True).start()
+        bmwobd.save_settings({"device": f"tcp:127.0.0.1:{port}", "record": record})
+        os.environ["BMW_OBD_INTERVAL"] = "0.05"
+        daemon = bmwobd.Daemon(None)
+        old_log, old_detail = bmwobd.log, bmwobd.detail
+        bmwobd.log = bmwobd.detail = lambda *a: None
+        try:
+            threading.Timer(seconds, lambda: setattr(daemon, "stopping", True)).start()
+            daemon.run()
+        finally:
+            bmwobd.log, bmwobd.detail = old_log, old_detail
+            srv.close()
+        return commands
+
+    def test_ev_values_logged(self):
+        car = bmwobd.FakeCar(supported={0x0D, 0x5B, 0x9A, 0xA6})
+        commands = self.run_daemon(car, ["speed", "hv_soc", "hv_power", "odometer", "rpm"])
+        status = bmwobd.read_status()
+        self.assertEqual(set(status["supported"]),
+                         {"speed", "braking", "hv_soc", "hv_voltage", "hv_current", "hv_power",
+                          "odometer"})
+        v = status["values"]
+        self.assertAlmostEqual(v["hv_power"], v["hv_voltage"] * v["hv_current"] / 1000, places=2)
+        now = time.time()
+        samples = bmwobd.TelemetryLog().samples(now - 30, now + 30)
+        keys = set().union(*(s.keys() for _, s in samples))
+        # voltage and current are read for the power, but only what's chosen is logged
+        self.assertEqual(keys, {"speed", "hv_soc", "hv_power", "odometer"})
+        # once a second, one request for both voltage and current
+        self.assertGreaterEqual(commands.count("019A1"), 2)
+        self.assertLessEqual(commands.count("019A1"), 4)
+        self.assertNotIn("010C1", commands)         # rpm isn't reported by this car
+
     def test_logs_from_emulator(self):
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))

@@ -59,9 +59,13 @@ then on. They're kept in `/mutable/bmw_obd.json`.
 | Timing advance | 010E | every round |
 | Fuel rate | 015E | every second |
 | Coolant / oil / intake temperature | 0105 / 015C / 010F | every 5 s |
-| Battery voltage | 0142 | every 5 s |
+| 12 V battery voltage | 0142 | every 5 s |
 | Outside temperature, fuel level | 0146 / 012F | every 10 s |
 | Barometric pressure | 0133 | every 30 s |
+| High-voltage battery voltage and current | 019A | every second |
+| High-voltage battery power | from voltage x current | every second |
+| High-voltage battery charge | 015B | every 10 s |
+| Odometer | 01A6 | every minute |
 
 A round is every value due, one request each, at most 10 per second
 (`BMW_OBD_INTERVAL`). A typical Bluetooth dongle answers 10-20 requests a
@@ -69,6 +73,28 @@ second, so with the default selection each value is updated a few times a
 second. Record fewer values for faster updates. Values the car doesn't
 report are marked "(not reported by this car)" on the settings card once
 the dongle has connected.
+
+**Electric and hybrid cars:** most of the values above are for combustion
+engines, and an electric car reports few of them (often only speed,
+accelerator pedal, 12 V voltage and outside temperature). The last rows of the
+table are the standard OBD-II values for electric and hybrid cars. They're
+optional in the standard, so whether a car reports them varies; the settings
+card shows which ones yours does once the dongle has connected.
+
+* Voltage and current come from one request (019A), so recording both costs
+  no more than one. Its answer is longer than one CAN frame; bmwobd joins the
+  frames. The layout used (voltage in 1/64 V, current in signed 0.1 A) is the
+  SAE one, but hasn't yet been checked against a real car. If the voltage
+  doesn't look like your pack's (around 350-450 V on most BMWs), it's wrong.
+* Power is voltage x current, in kW. Driving and regenerative braking (or
+  charging) have opposite signs.
+* Battery charge is the standard's "hybrid battery pack remaining life", the
+  battery management's state of charge. It can differ a little from the
+  dashboard figure.
+
+Detailed battery and drivetrain data (cell voltages and temperatures, motor
+temperatures, charging power) is only available through BMW's own
+diagnostic requests, which bmwobd doesn't send.
 
 **Brakes:** standard OBD-II has no brake pedal or brake pressure signal; on
 BMWs those are only available through manufacturer-specific diagnostics.

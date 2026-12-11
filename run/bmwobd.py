@@ -114,7 +114,8 @@ class Field:
     """One value: an OBD-II mode 01 PID, or derived from other values."""
 
     def __init__(self, key, label, short, unit, pid=None, nbytes=1, decode=None, encode=None,
-                 every=0.0, decimals=0, imperial=None, template="{s} {v}{u}", needs=(), note=""):
+                 every=0.0, decimals=0, imperial=None, template="{s} {v}{u}", needs=(), note="",
+                 compute=None):
         self.key = key
         self.label = label          # for the settings page
         self.short = short          # prefix in burn-in/subtitle text
@@ -129,6 +130,7 @@ class Field:
         self.template = template
         self.needs = needs          # other fields a derived field is computed from
         self.note = note
+        self.compute = compute      # {key: value} of the needs -> value (derived fields)
 
     def describe(self):
         d = {"key": self.key, "label": self.label, "short": self.short, "unit": self.unit,
@@ -178,6 +180,37 @@ def _u16_enc(scale):
     return enc
 
 
+def _u32(scale):
+    return lambda b: int.from_bytes(b[:4], "big") / scale
+
+
+def _u32_enc(scale):
+    def enc(v):
+        return max(0, min(0xFFFFFFFF, round(v * scale))).to_bytes(4, "big")
+    return enc
+
+
+# 019A, Hybrid/EV battery system data: A = which of the values are supported,
+# B = charging state, CD = pack voltage (1/64 V), EF = pack current (0.1 A,
+# signed). Voltage and current are separate fields read with one request.
+def _hv_voltage(b):
+    return (b[2] * 256 + b[3]) / 64
+
+
+def _hv_current(b):
+    return int.from_bytes(b[4:6], "big", signed=True) / 10
+
+
+def encode_hv(values):
+    """The 6 bytes of a 019A answer (for the emulator)."""
+    volts = max(0, min(65535, round(values.get("hv_voltage", 0) * 64)))
+    amps = max(-32768, min(32767, round(values.get("hv_current", 0) * 10)))
+    return bytes([0x07, 0x00]) + volts.to_bytes(2, "big") + amps.to_bytes(2, "big", signed=True)
+
+
+# PIDs answered with more than one field's value
+PID_ENCODERS = {0x9A: encode_hv}
+
 MPH = ("mph", 0.621371, 0.0)
 FAHRENHEIT = ("°F", 1.8, 32.0)
 PSI = ("psi", 0.145038, 0.0)
@@ -211,16 +244,39 @@ FIELDS = [
     Field("ambient_temp", "Outside temperature", "OAT", "°C", 0x46, 1, _temp, _temp_enc,
           every=10, imperial=FAHRENHEIT),
     Field("fuel_level", "Fuel level", "FUEL", "%", 0x2F, 1, _pct, _pct_enc, every=10),
-    Field("voltage", "Battery voltage", "BATT", "V", 0x42, 2, _u16(1000), _u16_enc(1000),
+    Field("voltage", "12 V battery voltage", "BATT", "V", 0x42, 2, _u16(1000), _u16_enc(1000),
           every=5, decimals=1),
     Field("baro", "Barometric pressure", "BARO", "kPa", 0x33, 1, _u8, _u8_enc, every=30,
           imperial=PSI),
+    # electric and hybrid cars
+    Field("hv_soc", "High-voltage battery charge", "SOC", "%", 0x5B, 1, _pct, _pct_enc,
+          every=10, decimals=1,
+          note="\"Hybrid battery pack remaining life\" in OBD-II, the battery's state of "
+               "charge. It can differ a little from the figure on the dashboard."),
+    Field("hv_voltage", "High-voltage battery voltage", "HV", "V", 0x9A, 6, _hv_voltage,
+          every=1, note="The standard OBD-II EV value (019A); not yet confirmed on a real car."),
+    Field("hv_current", "High-voltage battery current", "AMP", "A", 0x9A, 6, _hv_current,
+          every=1, decimals=1,
+          note="From the same OBD-II request as the voltage; not yet confirmed on a real car."),
+    Field("hv_power", "High-voltage battery power", "PWR", "kW",
+          needs=("hv_voltage", "hv_current"), decimals=1,
+          compute=lambda v: v["hv_voltage"] * v["hv_current"] / 1000,
+          note="Voltage x current. Driving and regenerative braking have opposite signs."),
+    Field("odometer", "Odometer", "ODO", "km", 0xA6, 4, _u32(10), _u32_enc(10), every=60,
+          imperial=("mi", 0.621371, 0.0), template="{s} {v} {u}"),
 ]
 FIELD_BY_KEY = {f.key: f for f in FIELDS}
 FIELD_ORDER = {f.key: i for i, f in enumerate(FIELDS)}
 
 DEFAULT_RECORD = ["speed", "rpm", "throttle", "accel_pedal", "braking", "engine_load",
                   "coolant_temp"]
+
+
+def is_supported(field, pids):
+    """Whether the car can give field, going by the PIDs it reports."""
+    if field.pid is not None:
+        return field.pid in pids
+    return all(is_supported(FIELD_BY_KEY[k], pids) for k in field.needs)
 
 
 def to_display(field, value, units):
@@ -693,6 +749,32 @@ class ELM327:
         except ObdError:
             self.protocol = None
 
+    @staticmethod
+    def _answers(lines):
+        """The hex of each answer in lines. Answers longer than one CAN frame
+        come split over lines, after their length: '008', '0:419A07001800',
+        '1:7B000000000000'; those are joined."""
+        out, cur = [], None
+        for line in lines:
+            h = re.sub(r"[^0-9A-F:]", "", line.upper())
+            m = re.fullmatch(r"([0-9A-F]):([0-9A-F]*)", h)
+            if m:
+                if m[1] == "0":
+                    if cur:
+                        out.append(cur)
+                    cur = ""
+                if cur is not None:
+                    cur += m[2]
+                continue
+            if cur:
+                out.append(cur)
+            cur = None
+            if not re.fullmatch(r"[0-9A-F]{3}", h):     # not a length line
+                out.append(h.replace(":", ""))
+        if cur:
+            out.append(cur)
+        return out
+
     def _request(self, pid, nbytes, timeout=None):
         """Raw mode 01 request: the data bytes, or None for NO DATA."""
         want = f"41{pid:02X}"
@@ -703,8 +785,7 @@ class ELM327:
             if self.count_suffix and lines and all(l.strip() == "?" for l in lines):
                 self.count_suffix = False     # an older clone that doesn't know the suffix
                 continue
-            for line in lines:
-                h = re.sub(r"[^0-9A-F]", "", line.upper())
+            for h in self._answers(lines):
                 i = h.find(want)
                 if i >= 0 and len(h) >= i + 4 + 2 * nbytes:
                     return bytes.fromhex(h[i + 4:i + 4 + 2 * nbytes])
@@ -717,8 +798,15 @@ class ELM327:
             return None
         return None
 
-    def read(self, field):
-        data = self._request(field.pid, field.nbytes)
+    def read(self, field, cache=None):
+        """field's value, or None. cache ({pid: data}) saves asking again for
+        a PID another field already read this round."""
+        if cache is not None and field.pid in cache:
+            data = cache[field.pid]
+        else:
+            data = self._request(field.pid, field.nbytes)
+            if cache is not None:
+                cache[field.pid] = data
         if data is None:
             return None
         return field.decode(data)
@@ -1336,7 +1424,7 @@ class Daemon:
             self.set_status("connected", force=True, error=None, elm=elm.version,
                             protocol=elm.protocol,
                             supported=[f.key for f in FIELDS
-                                       if f.pid is None or f.pid in elm.supported],
+                                       if is_supported(f, elm.supported)],
                             connected_at=time.time())
             self.poll_loop(elm, dev)
         finally:
@@ -1361,6 +1449,7 @@ class Daemon:
             recorded = set(self.settings["record"])
             now = time.monotonic()
             values = {}
+            cache = {}
             for f in fields:
                 if f.pid is None:
                     continue
@@ -1372,10 +1461,14 @@ class Daemon:
                 if f.every and now - self.last_read.get(f.key, -1e9) < f.every:
                     continue
                 self.last_read[f.key] = now
-                v = elm.read(f)
-                self.queries += 1
+                if f.pid not in cache:
+                    self.queries += 1
+                v = elm.read(f, cache)
                 if v is not None:
                     values[f.key] = round(v, 3)
+            for f in fields:
+                if f.compute and f.key in recorded and all(k in values for k in f.needs):
+                    values[f.key] = round(f.compute(values), 3)
             t = time.monotonic()
             if "braking" in recorded:
                 b = brake.update(t, values)
@@ -1527,7 +1620,10 @@ class FakeCar:
                 "engine_load": 20 + pedal, "map": 30 + pedal, "maf": rpm / 200,
                 "timing_advance": 10 + speed / 10, "fuel_rate": 0.5 + pedal / 10,
                 "coolant_temp": 90, "oil_temp": 95, "intake_temp": 30, "ambient_temp": 18,
-                "fuel_level": 62.7, "voltage": 14.1, "baro": 101}
+                "fuel_level": 62.7, "voltage": 14.1, "baro": 101,
+                "hv_soc": 78.4 - t / 600, "hv_voltage": 396 - pedal / 5,
+                "hv_current": (pedal - 14) * 4 if speed else 0.0,
+                "odometer": 12345.6 + t / 100}
 
     def answer(self, cmd):
         cmd = cmd.strip().upper().replace(" ", "")
@@ -1553,7 +1649,24 @@ class FakeCar:
         field = next((f for f in FIELDS if f.pid == pid), None)
         if field is None or pid not in self.supported:
             return "NO DATA"
-        return f"41{pid:02X}" + field.encode(self.values()[field.key]).hex().upper()
+        if pid in PID_ENCODERS:
+            data = PID_ENCODERS[pid](self.values())
+        else:
+            data = field.encode(self.values()[field.key])
+        return elm_format(bytes([0x41, pid]) + data)
+
+
+def elm_format(msg):
+    """msg as an ELM327 shows it (headers and spaces off): one line, or for
+    more than 7 bytes the length and then one numbered line per CAN frame."""
+    if len(msg) <= 7:
+        return msg.hex().upper()
+    lines = [f"{len(msg):03X}", "0:" + msg[:6].hex().upper()]
+    rest, n = msg[6:], 1
+    while rest:
+        lines.append(f"{n % 16:X}:" + rest[:7].ljust(7, b"\0").hex().upper())
+        rest, n = rest[7:], n + 1
+    return "\r".join(lines)
 
 
 def cmd_emulate(args):

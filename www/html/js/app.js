@@ -5,8 +5,9 @@ import { FilesController } from './files.js';
 import { LogsController } from './logs.js';
 import { TelemetrySettingsController } from './telemetry.js';
 import { SettingsController } from './settings.js';
+import { BoardStatsController } from './boardstats.js';
 
-const VIEWS = ['viewer', 'system', 'files', 'logs', 'settings'];
+const VIEWS = ['viewer', 'system', 'board', 'files', 'logs', 'settings'];
 
 // '#settings?group=network' -> 'settings'
 const hashView = () => location.hash.replace('#', '').split('?')[0];
@@ -114,6 +115,7 @@ class DashcamApp {
       promptDialog,
     });
     this.logs = new LogsController(this.panels.get('logs'));
+    this.board = new BoardStatsController(this.panels.get('board'));
     this.telemetrySettings = new TelemetrySettingsController(document.getElementById('obdCard'), {
       promptDialog,
     });
@@ -204,6 +206,7 @@ class DashcamApp {
     this.system.setActive(view === 'system');
     this.telemetrySettings.setActive(view === 'system');
     this.logs.setActive(view === 'logs');
+    this.board.setActive(view === 'board');
     this.settings.setActive(view === 'settings');
   }
 

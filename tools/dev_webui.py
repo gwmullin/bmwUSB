@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -38,6 +39,7 @@ if str(RUN_DIR) not in sys.path:
 
 import bmwcam  # noqa: E402
 import bmwobd  # noqa: E402
+import boardstats  # noqa: E402
 import dashcam_settings  # noqa: E402
 
 mimetypes.add_type("application/javascript", ".js")
@@ -378,6 +380,35 @@ class MockState:
         dashcam_settings.sync_primary_wifi = self.sync_primary_wifi
         dashcam_settings.setup_running = lambda: False
         dashcam_settings.has_network_manager = lambda: True
+        self.start_board_stats()
+
+    def start_board_stats(self):
+        """Board tab: boardstats' own Recorder fed by its FakeBoard, with the
+        last few hours of history written up front and a sample every 5 s."""
+        self.board_dir = str(self.base / "board_stats")
+        self.board_live = str(self.base / "board_stats_live.json")
+        rec = boardstats.Recorder(self.board_dir, self.board_live, 5, flush_s=60)
+        fake = boardstats.FakeBoard()
+        now = time.time()
+        if not boardstats.day_files(self.board_dir):
+            t = now - 4 * 3600
+            while t < now:
+                # a 20-minute gap: the board was off
+                if not now - 2.5 * 3600 < t < now - 2.5 * 3600 + 1200:
+                    if t < now - boardstats.LIVE_SECONDS:
+                        rec.pending.append((t, fake.sample(t)))     # quicker than add()
+                    else:
+                        rec.add(t, fake.sample(t))
+                t += 5
+            rec.flush()
+
+        def tick():
+            while True:
+                time.sleep(5)
+                t = time.time()
+                rec.add(t, fake.sample(t))
+
+        threading.Thread(target=tick, daemon=True).start()
 
     def sync_primary_wifi(self, text):
         ssid = dashcam_settings.parse_config(text).get("SSID", {}).get("value")
@@ -692,6 +723,13 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             finally:
                 sys.stdout = old_stdout
             self.send_text(buf.getvalue(), content_type="application/json")
+            return
+
+        if path == "/cgi-bin/boardstats.sh":
+            try:
+                self.send_json(boardstats.web(parsed.query, self.state.board_dir, self.state.board_live))
+            except ValueError as e:
+                self.send_json({"error": str(e)}, status=400)
             return
 
         if path == "/cgi-bin/obd.sh":

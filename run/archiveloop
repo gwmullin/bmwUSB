@@ -1144,6 +1144,31 @@ set_sys_param /sys/devices/system/cpu/cpufreq/policy0/scaling_governor CPU_GOVER
 
 /root/bin/temperature_monitor &
 
+# Record the board's own health (CPU, temperatures, encoder, disks) for the
+# web UI's Board tab (see doc/BoardStats.md). Started first, so a slow boot
+# (fsck, trimming) shows up in it too.
+function boardstats {
+  echo -n boardstatswatch > /proc/self/comm
+  while true
+  do
+    /root/bin/boardstats.py run --plain 2>&1 | while IFS= read -r line
+    do
+      log "$line"
+    done
+    local rc=${PIPESTATUS[0]}
+    if [ "$rc" = "3" ]
+    then
+      return
+    fi
+    log "boardstats exited with code $rc, restarting it in 30s"
+    sleep 30
+  done
+}
+if [ "${BOARD_STATS:-true}" = "true" ] && [ -x /root/bin/boardstats.py ]
+then
+  boardstats &
+fi
+
 if has_cam_disk
 then
   if snapshots_for_archive_only

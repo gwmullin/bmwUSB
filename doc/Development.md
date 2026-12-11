@@ -35,7 +35,11 @@ python3 tests/test_bmwobd.py
 ```
 
 ```bash
-node --test tests/test_webui_api.mjs tests/test_webui_clips.mjs tests/test_webui_telemetry.mjs
+python3 tests/test_boardstats.py
+```
+
+```bash
+node --test tests/test_webui_api.mjs tests/test_webui_clips.mjs tests/test_webui_telemetry.mjs tests/test_webui_boardstats.mjs
 ```
 
 The compose and MP4 tests run only when `ffmpeg` with `libx265` is on PATH;

@@ -538,6 +538,14 @@ export CAM_SIZE=40G
 #   hotter, making it an ideal time to capture temperature.
 export TEMPERATURE_POSTARCHIVE=true
 
+# Board stats (doc/BoardStats.md): CPU use and I/O wait, load, temperatures,
+# video encoder load, disk throughput and wait times, memory and network,
+# shown on the web UI's Board tab. Kept in /mutable/board_stats.
+#export BOARD_STATS=true              # false = don't record them
+#export BOARD_STATS_INTERVAL=5        # seconds between samples
+#export BOARD_STATS_KEEP_DAYS=7       # delete history older than this
+#export BOARD_STATS_MAX_MB=50         # and the oldest days while it's over this
+
 # Uncomment if you want to increase the size of the root
 # filesystem so there's extra space for installing additional
 # software. This only works if the backing store partition hasn't

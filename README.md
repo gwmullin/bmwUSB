@@ -26,6 +26,7 @@ used only when configured.
 | [How Dashcam USB works](doc/Architecture.md) | Architecture, storage layout, the archive loop, and a reference of every component and the program that runs it |
 | [BMW Drive Recorder support](doc/BMW.md) | BMW file naming, composites, hardware encoding, the probe experiment |
 | [Live transcoding](doc/LiveTranscoding.md) | Composing BMW recordings while the car is still recording them |
+| [Board stats](doc/BoardStats.md) | The board's own CPU, temperature, video encoder, disk (iostat) and memory figures, live and for the last week, on the web UI's Board tab |
 | [Vehicle telemetry](doc/Telemetry.md) | Recording OBD-II data (speed, RPM, throttle, ...) from a Bluetooth dongle alongside the recordings, with an overlay and optional burn-in |
 | [Installing on a Radxa Zero 3W](doc/RadxaZero3W.md) | Generic installer, pointing setup at this fork, building ffmpeg-rockchip |
 | [Development](doc/Development.md) | Repo layout, tests, trying changes on the board |

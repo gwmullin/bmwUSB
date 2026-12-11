@@ -32,6 +32,7 @@
       <nav class="desktop-nav" aria-label="Primary">
         <button type="button" class="nav-btn" data-nav-view="viewer">Viewer</button>
         <button type="button" class="nav-btn" data-nav-view="system">System</button>
+        <button type="button" class="nav-btn" data-nav-view="board">Board</button>
         <button type="button" class="nav-btn" data-nav-view="files" hidden><span class="nav-label">Files</span></button>
         <button type="button" class="nav-btn" data-nav-view="logs">Logs</button>
         <button type="button" class="nav-btn" data-nav-view="settings">Settings</button>
@@ -322,6 +323,26 @@
         </div>
       </section>
 
+      <!-- BOARD -->
+      <section id="view-board" class="view-panel board-shell" aria-label="Board health" hidden>
+        <div class="board-inner">
+          <div class="board-toolbar">
+            <div class="segmented" role="group" aria-label="Time range">
+              <button type="button" class="seg-btn" data-board-range="live" aria-pressed="true">Live</button>
+              <button type="button" class="seg-btn" data-board-range="15m" aria-pressed="false">15 min</button>
+              <button type="button" class="seg-btn" data-board-range="1h" aria-pressed="false">1 h</button>
+              <button type="button" class="seg-btn" data-board-range="3h" aria-pressed="false">3 h</button>
+              <button type="button" class="seg-btn" data-board-range="24h" aria-pressed="false">24 h</button>
+              <button type="button" class="seg-btn" data-board-range="7d" aria-pressed="false">7 d</button>
+            </div>
+            <span id="boardStatus" class="board-status muted-text" data-state="muted">Loading...</span>
+          </div>
+          <div id="boardTiles" class="bs-tiles"></div>
+          <p id="boardEmpty" class="muted-text board-empty" hidden>No samples in this time range yet.</p>
+          <div id="boardCharts" class="bs-charts"></div>
+        </div>
+      </section>
+
       <!-- FILES -->
       <section id="view-files" class="view-panel files-shell" aria-label="Drive File Manager" hidden>
         <div class="files-toolbar">
@@ -424,6 +445,7 @@
     <nav class="mobile-nav" aria-label="Primary">
       <button type="button" class="nav-btn" data-nav-view="viewer">Viewer</button>
       <button type="button" class="nav-btn" data-nav-view="system">System</button>
+      <button type="button" class="nav-btn" data-nav-view="board">Board</button>
       <button type="button" class="nav-btn" data-nav-view="files" hidden><span class="nav-label">Files</span></button>
       <button type="button" class="nav-btn" data-nav-view="logs">Logs</button>
       <button type="button" class="nav-btn" data-nav-view="settings">Settings</button>

@@ -512,7 +512,8 @@ export class BoardStatsController {
     this.meta = {};
     this.groups = [];
     this.charts = new Map();
-    this.interval = 5;
+    this.interval = 5; // seconds between the samples shown
+    this.recordInterval = 5; // between rows written to disk
     this.ncpu = 0;
     this.clockOffset = 0; // board clock - browser clock, seconds
     this.hoverT = null;
@@ -608,6 +609,7 @@ export class BoardStatsController {
 
   apply(res, append) {
     this.interval = res.interval || 5;
+    this.recordInterval = res.record_interval || this.interval;
     this.ncpu = res.ncpu || 0;
     this.meta = { ...this.meta, ...res.meta };
     this.groups = res.groups || this.groups;
@@ -632,7 +634,8 @@ export class BoardStatsController {
     const last = n ? this.data.samples[n - 1][0] : null;
     let text;
     if (this.running) {
-      text = `Recording every ${this.interval} s`;
+      text = `Recording every ${this.recordInterval} s`;
+      if (this.interval < this.recordInterval) text += ` · live every ${this.interval} s`;
       if (last) text += ` · last sample ${timeSecFmt.format(new Date(last * 1000))}`;
       this.statusEl.dataset.state = 'ok';
     } else {
@@ -728,7 +731,7 @@ export class BoardStatsController {
       from,
       to,
       dark: isDark(),
-      maxGap: Math.max(this.interval * 3, (this.step || 0) * 2.5),
+      maxGap: Math.max(this.interval * 3, 5, (this.step || 0) * 2.5),
       usbIndex: this.data ? this.data.columns.indexOf('usb_host') : -1,
       hoverIndex,
     };

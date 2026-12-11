@@ -542,7 +542,8 @@ export TEMPERATURE_POSTARCHIVE=true
 # video encoder load, disk throughput and wait times, memory and network,
 # shown on the web UI's Board tab. Kept in /mutable/board_stats.
 #export BOARD_STATS=true              # false = don't record them
-#export BOARD_STATS_INTERVAL=5        # seconds between samples
+#export BOARD_STATS_INTERVAL=5        # seconds between rows written to disk (each the average of the live samples)
+#export BOARD_STATS_LIVE_INTERVAL=1   # seconds between live samples (the Board tab's Live view)
 #export BOARD_STATS_KEEP_DAYS=7       # delete history older than this
 #export BOARD_STATS_MAX_MB=50         # and the oldest days while it's over this
 

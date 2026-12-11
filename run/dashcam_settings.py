@@ -445,8 +445,10 @@ GROUPS = [
              "help": "CPU, temperatures, video encoder, disk and memory use, recorded for the "
                      "Board tab (doc/BoardStats.md).", "fields": [
                  onoff("BOARD_STATS", "Record board stats", True),
-                 F("BOARD_STATS_INTERVAL", "Sample every (seconds)", "int", placeholder="5", min=1,
+                 F("BOARD_STATS_INTERVAL", "Record every (seconds)", "int", placeholder="5", min=1,
                    max=3600, show_if={"BOARD_STATS": ["true"]}),
+                 F("BOARD_STATS_LIVE_INTERVAL", "Live view: sample every (seconds)", "int", placeholder="1",
+                   min=1, max=3600, show_if={"BOARD_STATS": ["true"]}),
                  F("BOARD_STATS_KEEP_DAYS", "Keep history for (days)", "int", placeholder="7", min=1,
                    show_if={"BOARD_STATS": ["true"]}),
                  F("BOARD_STATS_MAX_MB", "Keep history under (MB)", "int", placeholder="50", min=1,

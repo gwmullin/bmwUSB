@@ -279,6 +279,66 @@ class StorageTest(unittest.TestCase):
         self.assertLessEqual(data["samples"][-1][0] - data["samples"][0][0], boardstats.LIVE_SECONDS)
         self.assertEqual(data["columns"], ["t", "cpu"])
 
+    def test_live_every_second_recorded_every_five(self):
+        now = time.time()
+        rec = self.recorder(live_interval=1)
+        for i in range(30):             # 30 s of 1-s samples: cpu 0..29
+            rec.add(now - 30 + i, {"cpu": float(i), "usb_host": 1 if i == 12 else 0})
+        rec.flush()
+        # 6 rows on disk, each the average of 5 samples; the car's 1 s is kept
+        with open(os.path.join(self.dir, boardstats.day_of(now) + ".csv")) as f:
+            lines = f.read().split()
+        self.assertEqual(lines[0], "t,cpu,usb_host")
+        self.assertEqual([ln.split(",")[1:] for ln in lines[1:]],
+                         [["2", "0"], ["7", "0"], ["12", "1"], ["17", "0"], ["22", "0"], ["27", "0"]])
+        # history answers have the rows (from disk and the live file, once each)
+        out = boardstats.query(self.dir, self.live, minutes=5, now=now)
+        self.assertEqual([r[1] for r in out["samples"]], [2, 7, 12, 17, 22, 27])
+        self.assertEqual((out["interval"], out["record_interval"], out["live_interval"]), (5, 5, 1))
+        # live answers have every sample, at 1 s
+        live = boardstats.query(self.dir, self.live, since=now - 4.5, now=now)
+        self.assertEqual([r[1] for r in live["samples"]], [26, 27, 28, 29])
+        self.assertEqual(live["interval"], 1)
+
+    def test_row_not_mixed_across_a_pause(self):
+        now = time.time()
+        rec = self.recorder(live_interval=1)
+        for t in (0, 1, 2, 60, 61, 62, 63, 64):
+            rec.add(now - 100 + t, {"cpu": float(t)})
+        self.assertEqual([round(v["cpu"]) for _, v in rec.pending], [1, 62])
+
+    def test_combine(self):
+        row = boardstats.combine([{"cpu": 10.0, "throttled": 1}, {"cpu": 20.0, "throttled": 4, "temp_soc": 50.0},
+                                  {"cpu": None, "throttled": 0}])
+        self.assertEqual(row, {"cpu": 15.0, "throttled": 5, "temp_soc": 50.0})
+
+
+class LiveTableTest(unittest.TestCase):
+    def test_columns_follow_the_samples(self):
+        tab = boardstats.LiveTable(10, 1)
+        tab.add(100.04, {"a": 1.234})
+        tab.add(101, {"a": 2.0, "b": 3.0})
+        self.assertEqual(tab.columns(), ["t", "a", "b"])
+        self.assertEqual(json.loads(tab.json()), [[100.0, 1.23, None], [101, 2.0, 3.0]])
+        for t in range(102, 115):           # "a" stops; once it's out of the window it goes
+            tab.add(t, {"b": 1.0})
+        self.assertEqual(tab.columns(), ["t", "b"])
+        self.assertEqual(json.loads(tab.json())[-1], [114, 1.0])
+
+
+class SlowSourceTest(unittest.TestCase):
+    def test_slow_source_repeats_between_reads(self):
+        class Slow:
+            name, slow = "slow", True
+            calls = 0
+
+            def sample(self, dt):
+                Slow.calls += 1
+                return {"core_v": float(Slow.calls)}
+        src, cache = Slow(), {}
+        values = [boardstats.take_sample([src], 1, cache, slow_due=i % 5 == 0)["core_v"] for i in range(10)]
+        self.assertEqual(values, [1, 1, 1, 1, 1, 2, 2, 2, 2, 2])
+
 
 class WebTest(unittest.TestCase):
     def test_bad_queries(self):

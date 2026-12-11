@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """boardstats - record the board's own health (doc/BoardStats.md).
 
-Every BOARD_STATS_INTERVAL seconds (default 5) it samples what the board's
-kernel exposes: CPU use and I/O wait, load average, temperatures, video
+Every BOARD_STATS_LIVE_INTERVAL seconds (default 1) it samples what the
+board's kernel exposes: CPU use and I/O wait, load average, temperatures, video
 encoder and other accelerator load, disk throughput, utilisation and wait
 time (iostat), pressure stall times, memory, dirty pages, network traffic,
 clock speeds, fan speed and whether the car has the USB drive attached.
@@ -12,21 +12,24 @@ board or kernel doesn't have it, so the same script runs on a Radxa Zero 3W
 (Rockchip vendor kernel), a Raspberry Pi or a development PC.
 
 Where it goes:
-  * /tmp/board_stats/live.json (RAM): the last 15 minutes, rewritten every
-    sample, for the web UI's realtime graph.
-  * /mutable/board_stats/YYYY-MM-DD.csv (UTC days): every sample, appended
-    once a minute (BOARD_STATS_FLUSH) to keep SD card writes down. Earlier
-    days are gzipped. Days older than BOARD_STATS_KEEP_DAYS (default 7) are
-    deleted, and the oldest ones too while the total is over
-    BOARD_STATS_MAX_MB (default 50).
+  * /tmp/board_stats/live.json (RAM), rewritten every sample: the last 10
+    minutes of samples, for the web UI's realtime graph, and the last 15
+    minutes of recorded rows.
+  * /mutable/board_stats/YYYY-MM-DD.csv (UTC days): one row every
+    BOARD_STATS_INTERVAL seconds (default 5), the average of the samples
+    taken in that time, appended once a minute (BOARD_STATS_FLUSH) to keep
+    SD card writes down. Earlier days are gzipped. Days older than
+    BOARD_STATS_KEEP_DAYS (default 7) are deleted, and the oldest ones too
+    while the total is over BOARD_STATS_MAX_MB (default 50).
 
 Usage:
     boardstats.py run [--plain]     record (archiveloop starts it)
     boardstats.py probe             list the sources found and print a sample
     boardstats.py web QUERY         JSON for cgi-bin/boardstats.sh:
         since=EPOCH                 live samples newer than EPOCH
-        minutes=N[&points=P]        the last N minutes, averaged down to at
-                                    most P points (default 720)
+        minutes=N[&points=P]        the last N minutes of recorded rows,
+                                    averaged down to at most P points
+                                    (default 720)
 
 Environment (besides the settings above, for development and tests):
     BOARD_STATS_DIR     history directory (default /mutable/board_stats)
@@ -51,7 +54,8 @@ import urllib.parse
 
 DEFAULT_DIR = "/mutable/board_stats"
 DEFAULT_LIVE = "/tmp/board_stats/live.json"
-LIVE_SECONDS = 900          # kept in the live file
+LIVE_SECONDS = 600          # live samples kept in the live file (the Live view)
+ROW_SECONDS = 900           # recorded rows kept there too (at least twice BOARD_STATS_FLUSH)
 MAX_POINTS = 720            # default most points a history answer has
 EXIT_DISABLED = 3           # archiveloop doesn't restart it after this
 
@@ -768,6 +772,7 @@ class Vcgencmd:
     """Raspberry Pi firmware values: throttling flags, H.264 block clock
     (Pi 4 and earlier have a hardware encoder), core voltage."""
     name = "Raspberry Pi firmware (vcgencmd)"
+    slow = True     # three processes: once per recorded row, not every live sample
 
     def probe(self):
         if ROOT or not shutil.which("vcgencmd"):
@@ -819,19 +824,106 @@ def find_sources(quiet=False):
     return found
 
 
-def take_sample(sources, dt):
+def take_sample(sources, dt, cache=None, slow_due=True):
+    """One sample from every source. Sources marked slow are only read when
+    slow_due; otherwise their last values (kept in cache) are repeated."""
     values = {}
     for src in sources:
+        if cache is not None and getattr(src, "slow", False) and not slow_due and src in cache:
+            values.update(cache[src])
+            continue
         try:
-            values.update(src.sample(dt))
+            got = src.sample(dt)
         except Exception as e:
             log(f"{src.name}: {e}")
+            got = {}
+        if cache is not None:
+            cache[src] = got
+        values.update(got)
     return values
+
+
+def combine(samples):
+    """One recorded row from the live samples taken in its time: each value's
+    average, but status flags (car attached, throttling) are or-ed so a
+    short event isn't averaged away."""
+    if len(samples) == 1:
+        return dict(samples[0])
+    sums, counts, flags = {}, {}, {}
+    for v in samples:
+        for k, x in v.items():
+            if k not in sums and k not in flags:
+                if describe(k)["group"] == "status":
+                    flags[k] = None
+                else:
+                    sums[k], counts[k] = 0.0, 0
+            if x is None:
+                continue
+            if k in flags:
+                flags[k] = (flags[k] or 0) | int(x)
+            else:
+                sums[k] += x
+                counts[k] += 1
+    out = {}
+    for v in samples:           # first-seen order, so the columns stay put
+        for k in v:
+            if k in out:
+                continue
+            if k in flags:
+                out[k] = flags[k]
+            else:
+                out[k] = sums[k] / counts[k] if counts[k] else None
+    return out
 
 
 # ---------------------------------------------------------------------------
 # Storage
 # ---------------------------------------------------------------------------
+
+def compact(v):
+    """A live-file value: floats to 2 decimals, as in the day files."""
+    return round(v, 2) if isinstance(v, float) else v
+
+
+class LiveTable:
+    """The last `seconds` of samples for the live file. Each is turned into
+    JSON once, not every time the file is rewritten (every second), unless
+    the columns change."""
+
+    def __init__(self, seconds, time_digits):
+        self.seconds = seconds
+        self.digits = time_digits
+        self.items = []         # [t, {col: v}, json text]
+        self.cols = []
+        self.seen = {}          # col -> when a sample last had it
+
+    def add(self, t, values):
+        self.items.append([t, values, None])
+        cutoff = t - self.seconds
+        while self.items and self.items[0][0] < cutoff:
+            self.items.pop(0)
+        for k in values:
+            self.seen[k] = t
+        new = [k for k in values if k not in self.cols]
+        gone = [k for k in self.cols if self.seen[k] < cutoff]
+        if new or gone:
+            for k in gone:
+                del self.seen[k]
+            self.cols = [k for k in self.cols if k not in gone] + new
+            for it in self.items:
+                it[2] = None
+
+    def columns(self):
+        return ["t"] + self.cols
+
+    def json(self):
+        for it in self.items:
+            if it[2] is None:
+                t = round(it[0], self.digits) if self.digits else int(round(it[0]))
+                it[2] = json.dumps([t] + [compact(it[1].get(c)) for c in self.cols],
+                                   separators=(",", ":"))
+        return "[" + ",".join(it[2] for it in self.items) + "]"
+
 
 def fmt(v):
     if v is None:
@@ -864,18 +956,26 @@ def day_files(directory):
 
 
 class Recorder:
-    """Keeps samples in memory, the last LIVE_SECONDS in the live file, and
-    appends them to the day's CSV every flush_s seconds."""
+    """Takes a live sample every live_interval seconds. The last LIVE_SECONDS
+    of them go in the live file; every interval seconds their average becomes
+    a recorded row, kept in the live file for ROW_SECONDS and appended to the
+    day's CSV every flush_s seconds."""
 
-    def __init__(self, directory, live_path, interval, flush_s=60, keep_days=7, max_mb=50):
+    def __init__(self, directory, live_path, interval, live_interval=None, flush_s=60,
+                 keep_days=7, max_mb=50):
         self.directory = directory
         self.live_path = live_path
         self.interval = interval
+        self.live_interval = min(live_interval or interval, interval)
+        self.per_row = max(1, int(round(interval / self.live_interval)))
         self.flush_s = flush_s
         self.keep_days = keep_days
         self.max_mb = max_mb
-        self.live = []          # [(t, {col: v})]
-        self.pending = []       # not yet on disk
+        self.live = LiveTable(LIVE_SECONDS, 1)      # live samples
+        self.window = []        # [(t, {col: v})] live samples toward the next row
+        # recorded rows, whole seconds as on disk, until they're surely there
+        self.rows = LiveTable(max(ROW_SECONDS, 2 * flush_s), 0)
+        self.pending = []       # recorded rows not yet on disk
         self.columns = {}       # day -> columns of the header last written
         self.last_flush = time.monotonic()
         os.makedirs(directory, exist_ok=True)
@@ -885,27 +985,34 @@ class Recorder:
         self.prune()
 
     def add(self, t, values):
-        self.live.append((t, values))
-        cutoff = t - LIVE_SECONDS
-        while self.live and self.live[0][0] < cutoff:
-            self.live.pop(0)
-        self.pending.append((t, values))
+        """A live sample, taken at t."""
+        if self.window and t - self.window[-1][0] > 2.5 * self.live_interval:
+            self.end_row()      # suspended or very late: don't mix it in
+        self.live.add(t, values)
+        self.window.append((t, values))
+        if len(self.window) >= self.per_row:
+            self.end_row()
         self.write_live()
         if time.monotonic() - self.last_flush >= self.flush_s:
             self.flush()
 
+    def end_row(self):
+        if not self.window:
+            return
+        t = self.window[-1][0]
+        row = combine([v for _, v in self.window])
+        self.window = []
+        self.rows.add(t, row)
+        self.pending.append((t, row))
+
     def write_live(self):
-        cols = []
-        for _, v in self.live:
-            for k in v:
-                if k not in cols:
-                    cols.append(k)
-        data = {"interval": self.interval, "updated": time.time(), "columns": ["t"] + cols,
-                # whole seconds, as in the day files, so the two line up
-                "samples": [[int(round(t))] + [v.get(c) for c in cols] for t, v in self.live]}
+        head = json.dumps({"interval": self.interval, "live_interval": self.live_interval,
+                           "updated": time.time(), "columns": self.live.columns(),
+                           "row_columns": self.rows.columns()}, separators=(",", ":"))
+        text = f'{head[:-1]},"samples":{self.live.json()},"rows":{self.rows.json()}}}'
         tmp = self.live_path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump(data, f, separators=(",", ":"))
+            f.write(text)
         os.chmod(tmp, 0o644)
         os.replace(tmp, self.live_path)
 
@@ -974,6 +1081,7 @@ class Recorder:
                     pass
 
     def close(self):
+        self.end_row()
         self.flush()
 
 
@@ -1065,6 +1173,7 @@ def query(directory, live_path, since=None, minutes=None, points=MAX_POINTS, now
     now = time.time() if now is None else now
     live = read_live(live_path)
     interval = (live or {}).get("interval") or env_number("BOARD_STATS_INTERVAL", 5, 1)
+    live_interval = (live or {}).get("live_interval") or interval
     running = bool(live) and now - live.get("updated", 0) < max(30, 3 * interval)
 
     if minutes is not None:
@@ -1075,14 +1184,15 @@ def query(directory, live_path, since=None, minutes=None, points=MAX_POINTS, now
         step = 0
     acc = Collect(start, step)
 
+    # history: the day files and the recorded rows not yet in them; live:
+    # the live samples
+    lc = (live or {}).get("row_columns" if minutes is not None else "columns") or []
     live_ts = set()
     live_rows = []
-    if live:
-        lc = live.get("columns") or []
-        for row in live.get("samples") or []:
-            if len(row) == len(lc) and row[0] > start:
-                live_ts.add(int(round(row[0])))
-                live_rows.append(row)
+    for row in (live or {}).get("rows" if minutes is not None else "samples") or []:
+        if len(row) == len(lc) and row[0] > start:
+            live_ts.add(int(round(row[0])))
+            live_rows.append(row)
 
     if minutes is not None:
         first, last = day_of(start), day_of(now)
@@ -1093,11 +1203,13 @@ def query(directory, live_path, since=None, minutes=None, points=MAX_POINTS, now
                 if start < vals[0] <= now + 60 and int(vals[0]) not in live_ts:
                     acc.add(cols, vals)
     for row in live_rows:
-        acc.add(live["columns"], row)
+        acc.add(lc, row)
 
     return {
         "now": now,
-        "interval": interval,
+        "interval": interval if minutes is not None else live_interval,   # of these samples
+        "record_interval": interval,
+        "live_interval": live_interval,
         "step": step,
         "ncpu": NCPU,
         "running": running,
@@ -1197,11 +1309,13 @@ def run():
     interval = env_number("BOARD_STATS_INTERVAL", 5, 1, 3600)
     rec = Recorder(os.environ.get("BOARD_STATS_DIR", DEFAULT_DIR),
                    os.environ.get("BOARD_STATS_LIVE", DEFAULT_LIVE), interval,
+                   live_interval=env_number("BOARD_STATS_LIVE_INTERVAL", 1, 1, 3600),
                    flush_s=env_number("BOARD_STATS_FLUSH", 60, 5, 3600),
                    keep_days=env_number("BOARD_STATS_KEEP_DAYS", 7, 1),
                    max_mb=env_number("BOARD_STATS_MAX_MB", 50, 1))
     sources = find_sources()
-    log(f"recording every {interval:g}s to {rec.directory}: " + ", ".join(s.name for s in sources))
+    log(f"sampling every {rec.live_interval:g}s, recording every {interval:g}s to {rec.directory}: "
+        + ", ".join(s.name for s in sources))
 
     stop = []
 
@@ -1210,20 +1324,24 @@ def run():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 
-    take_sample(sources, None)      # counters' starting point
+    step = rec.live_interval
+    cache = {}
+    take_sample(sources, None, cache)      # counters' starting point
     last = time.monotonic()
-    next_at = last + interval
+    next_at = last + step
+    ticks = 0
     try:
         while not stop:
             time.sleep(max(0.0, next_at - time.monotonic()))
             if stop:
                 break
             now = time.monotonic()
-            values = take_sample(sources, now - last)
+            ticks += 1
+            values = take_sample(sources, now - last, cache, slow_due=ticks % rec.per_row == 0)
             last = now
-            next_at += interval
+            next_at += step
             if next_at < now:       # suspended or very late: don't catch up
-                next_at = now + interval
+                next_at = now + step
             if values:
                 rec.add(time.time(), values)
     finally:

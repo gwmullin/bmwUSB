@@ -124,7 +124,7 @@ runs, reads the config through `envsetup.sh`, and starts background helpers:
 | `logrotator` | Rotates the nginx logs every 30 minutes. |
 | `wifichecker` | Watches `dmesg` for a Broadcom Wi-Fi firmware failure and reloads the driver. |
 | `temperature_monitor` | Optional CPU temperature logging and alerts. |
-| `boardstats.py run` | Records CPU, temperatures, encoder load, iostat, memory and network every 5 s for the Board tab (`BOARD_STATS`, on by default). See [BoardStats.md](BoardStats.md). |
+| `boardstats.py run` | Samples CPU, temperatures, encoder load, iostat, memory and network every second for the Board tab's Live view and records their 5 s averages (`BOARD_STATS`, on by default). See [BoardStats.md](BoardStats.md). |
 | `bmwlive.py run` | Composes BMW recordings while the car records them (`BMW_LIVE`, on by default with a hardware encoder). See [LiveTranscoding.md](LiveTranscoding.md). |
 | `bmwobd.py run` | Logs OBD-II data from a dongle for the telemetry sidecars (`BMW_OBD`, on by default; idle until a dongle is set). See [Telemetry.md](Telemetry.md). |
 | `bmw_probe.py run` | Optional (`BMW_PROBE=true`), see [BMW.md](BMW.md). |
@@ -275,7 +275,7 @@ calls it any more.
 | Dispatcher | `run/send-push-message` | Called by archiveloop and the temperature monitor with title, message and type (`start`, `finish`, ...). Sends to each enabled service: Signal, Pushover, Gotify, Discord, IFTTT, AWS SNS, webhook, Telegram, Matrix, Slack, ntfy, or a custom shell command. |
 | SNS helper | `run/send_sns.py` | AWS SNS publish (boto3). |
 | Matrix helper | `run/send_matrix.py` | Matrix room message (matrix-nio). |
-| Board stats | `run/boardstats.py` | Samples the board's health every `BOARD_STATS_INTERVAL` seconds into `/mutable/board_stats` and `/tmp/board_stats/live.json`; `cgi-bin/boardstats.sh` serves it to the Board tab. See [BoardStats.md](BoardStats.md). |
+| Board stats | `run/boardstats.py` | Samples the board's health every `BOARD_STATS_LIVE_INTERVAL` seconds into `/tmp/board_stats/live.json` and records their averages every `BOARD_STATS_INTERVAL` seconds into `/mutable/board_stats`; `cgi-bin/boardstats.sh` serves it to the Board tab. See [BoardStats.md](BoardStats.md). |
 | Temperature monitor | `run/temperature_monitor` | Logs CPU temperature and sends a warning/caution when it crosses `TEMPERATURE_WARNING`/`TEMPERATURE_CAUTION`. |
 
 Set-up: [ConfigureNotificationsForArchive.md](ConfigureNotificationsForArchive.md).

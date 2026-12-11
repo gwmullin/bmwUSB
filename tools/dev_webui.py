@@ -394,27 +394,29 @@ class MockState:
 
     def start_board_stats(self):
         """Board tab: boardstats' own Recorder fed by its FakeBoard, with the
-        last few hours of history written up front and a sample every 5 s."""
+        last few hours of history written up front, then a live sample every
+        second and a recorded row every 5 s, as on the board."""
         self.board_dir = str(self.base / "board_stats")
         self.board_live = str(self.base / "board_stats_live.json")
-        rec = boardstats.Recorder(self.board_dir, self.board_live, 5, flush_s=60)
+        rec = boardstats.Recorder(self.board_dir, self.board_live, 5, live_interval=1, flush_s=60)
         fake = boardstats.FakeBoard()
         now = time.time()
         if not boardstats.day_files(self.board_dir):
             t = now - 4 * 3600
             while t < now:
-                # a 20-minute gap: the board was off
-                if not now - 2.5 * 3600 < t < now - 2.5 * 3600 + 1200:
-                    if t < now - boardstats.LIVE_SECONDS:
-                        rec.pending.append((t, fake.sample(t)))     # quicker than add()
+                live = t >= now - boardstats.LIVE_SECONDS
+                off = now - 2.5 * 3600 < t < now - 2.5 * 3600 + 1200    # a 20-minute gap
+                if not off:
+                    if live:
+                        rec.add(t, fake.sample(t))                  # live samples, every second
                     else:
-                        rec.add(t, fake.sample(t))
-                t += 5
+                        rec.pending.append((t, fake.sample(t)))     # recorded rows, quicker than add()
+                t += 1 if live else 5
             rec.flush()
 
         def tick():
             while True:
-                time.sleep(5)
+                time.sleep(1)
                 t = time.time()
                 rec.add(t, fake.sample(t))
 

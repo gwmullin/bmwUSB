@@ -8,9 +8,9 @@ and for matching those against what the car was doing.
 
 ## The Board tab
 
-* **Time range:** Live (the last 10 minutes, updated with every sample),
-  15 min, 1 h, 3 h, 24 h or 7 d. Longer ranges are averaged down to at most
-  720 points (the status line shows how many seconds each point covers) and
+* **Time range:** Live (the last 10 minutes, a sample every second, updated
+  every second), 15 min, 1 h, 3 h, 24 h or 7 d. These use the recorded rows,
+  one every 5 s; the longer ones are averaged down to at most 720 points (the status line shows how many seconds each point covers) and
   refresh every 30 s (every 2 minutes for 24 h and 7 d).
 * **Tiles** at the top show the newest values: CPU and I/O wait, load,
   hottest sensor, video encoder (the busier of its MPP counters), slowest disk's wait time, memory, and
@@ -76,13 +76,21 @@ ls /proc/mpp_service /sys/class/devfreq /sys/class/thermal; cat /proc/mpp_servic
 
 ## Where it's kept
 
+The recorder takes a sample every second (`BOARD_STATS_LIVE_INTERVAL`) for
+the Live view. Every 5 s (`BOARD_STATS_INTERVAL`) the samples since the last
+row become one recorded row: each value is their average, except the
+status flags (car attached, Pi throttling), which count if they were set in
+any of them. Only the rows go to the SD card. The Pi's `vcgencmd` values are
+read once per row rather than every second, since each read starts three
+processes.
+
 | File | What |
 |---|---|
-| `/tmp/board_stats/live.json` | The last 15 minutes, rewritten every sample (RAM, so no SD card writes) |
-| `/mutable/board_stats/YYYY-MM-DD.csv` | Every sample of a day (UTC), appended once a minute |
+| `/tmp/board_stats/live.json` | The last 10 minutes of samples and 15 minutes of rows, rewritten every second (RAM, so no SD card writes) |
+| `/mutable/board_stats/YYYY-MM-DD.csv` | Every row of a day (UTC), appended once a minute |
 | `/mutable/board_stats/YYYY-MM-DD.csv.gz` | Earlier days, gzipped |
 
-Samples are written once a minute rather than every 5 s to keep SD card
+Rows are written once a minute rather than every 5 s to keep SD card
 writes down. A power cut loses at most the last minute. Each file starts
 with a header line (`t,cpu,iowait,...`; `t` is Unix time). A new header
 appears whenever the set of values changes (after a restart, say), so the
@@ -103,7 +111,8 @@ Settings tab → System → Board stats, or in the config file:
 | Variable | Default | Meaning |
 |---|---|---|
 | `BOARD_STATS` | `true` | Record board stats |
-| `BOARD_STATS_INTERVAL` | `5` | Seconds between samples |
+| `BOARD_STATS_INTERVAL` | `5` | Seconds between recorded rows (what's kept on the SD card) |
+| `BOARD_STATS_LIVE_INTERVAL` | `1` | Seconds between samples for the Live view (at most `BOARD_STATS_INTERVAL`) |
 | `BOARD_STATS_KEEP_DAYS` | `7` | Delete history older than this |
 | `BOARD_STATS_MAX_MB` | `50` | Then delete the oldest days while the history is bigger than this |
 
@@ -116,7 +125,9 @@ tab offers it) after changing them.
   it stops, unless `BOARD_STATS=false`). Its messages go to `archiveloop.log`.
 * `www/html/cgi-bin/boardstats.sh` runs `boardstats.py web` through sudo:
   `?since=EPOCH` gives live samples newer than EPOCH, and
-  `?minutes=N&points=P` gives history averaged to at most P points. Both
+  `?minutes=N&points=P` gives recorded rows averaged to at most P points.
+  The Live view asks every second, so while it's open the board starts
+  Python once a second to answer. Both
   answer with the columns, each column's label, unit and chart, and the
   samples.
 * `www/html/js/boardstats.js` draws the tab. `tools/dev_webui.py` serves it

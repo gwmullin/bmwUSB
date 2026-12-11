@@ -4,8 +4,12 @@ import { SystemController } from './system.js';
 import { FilesController } from './files.js';
 import { LogsController } from './logs.js';
 import { TelemetrySettingsController } from './telemetry.js';
+import { SettingsController } from './settings.js';
 
-const VIEWS = ['viewer', 'system', 'files', 'logs'];
+const VIEWS = ['viewer', 'system', 'files', 'logs', 'settings'];
+
+// '#settings?group=network' -> 'settings'
+const hashView = () => location.hash.replace('#', '').split('?')[0];
 
 function setupLightDismissFallback(dialog) {
   if ('closedBy' in HTMLDialogElement.prototype) return;
@@ -113,6 +117,10 @@ class DashcamApp {
     this.telemetrySettings = new TelemetrySettingsController(document.getElementById('obdCard'), {
       promptDialog,
     });
+    this.settings = new SettingsController(this.panels.get('settings'), {
+      confirmDialog,
+      promptDialog,
+    });
 
     this.initTheme();
     this.bindNav();
@@ -148,9 +156,9 @@ class DashcamApp {
       btn.addEventListener('click', () => this.switchView(btn.dataset.navView));
     }
     window.addEventListener('hashchange', () => {
-      const hashView = location.hash.replace('#', '');
-      if (VIEWS.includes(hashView) && this.isViewAvailable(hashView)) {
-        this.switchView(hashView, false);
+      const view = hashView();
+      if (VIEWS.includes(view) && this.isViewAvailable(view)) {
+        this.switchView(view, false);
       }
     });
   }
@@ -177,7 +185,7 @@ class DashcamApp {
     }
 
     this.activeView = view;
-    if (updateHash && location.hash !== `#${view}`) {
+    if (updateHash && hashView() !== view) {
       history.replaceState(null, '', `#${view}`);
     }
 
@@ -196,6 +204,7 @@ class DashcamApp {
     this.system.setActive(view === 'system');
     this.telemetrySettings.setActive(view === 'system');
     this.logs.setActive(view === 'logs');
+    this.settings.setActive(view === 'settings');
   }
 
   updateHeaderPill(s) {
@@ -241,9 +250,9 @@ class DashcamApp {
     if (hasCam) this.viewer.loadCatalog();
     this.system.startPolling();
 
-    const hashView = location.hash.replace('#', '');
-    const initial = VIEWS.includes(hashView) && this.isViewAvailable(hashView)
-      ? hashView
+    const fromHash = hashView();
+    const initial = VIEWS.includes(fromHash) && this.isViewAvailable(fromHash)
+      ? fromHash
       : hasCam
         ? 'viewer'
         : hasFiles

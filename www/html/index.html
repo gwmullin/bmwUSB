@@ -34,6 +34,7 @@
         <button type="button" class="nav-btn" data-nav-view="system">System</button>
         <button type="button" class="nav-btn" data-nav-view="files" hidden><span class="nav-label">Files</span></button>
         <button type="button" class="nav-btn" data-nav-view="logs">Logs</button>
+        <button type="button" class="nav-btn" data-nav-view="settings">Settings</button>
       </nav>
 
       <div class="header-actions">
@@ -348,6 +349,32 @@
           <iframe id="logsRawFrame" class="raw-frame" title="Raw recordings directory listing"></iframe>
         </div>
       </section>
+
+      <!-- SETTINGS -->
+      <section id="view-settings" class="view-panel settings-shell" aria-label="Device settings" hidden>
+        <div class="settings-layout">
+          <aside class="settings-nav" aria-label="Settings categories">
+            <input id="settingsSearch" type="search" class="input-field" placeholder="Search all settings..." aria-label="Search all settings">
+            <select id="settingsGroupSelect" class="select-sm settings-group-select" aria-label="Settings category"></select>
+            <nav id="settingsGroupList" class="settings-group-list"></nav>
+            <label class="obd-check settings-adv-toggle"><input id="settingsShowAdvanced" type="checkbox"> Show advanced settings</label>
+            <p id="settingsFileInfo" class="muted-text settings-file-info"></p>
+          </aside>
+          <div class="settings-main">
+            <div id="settingsBanner" class="settings-banner" role="status" hidden></div>
+            <header class="settings-group-head">
+              <h2 id="settingsGroupTitle">Settings</h2>
+              <p id="settingsGroupHelp" class="muted-text" hidden></p>
+            </header>
+            <div id="settingsSections" class="settings-sections"></div>
+            <div id="settingsSaveBar" class="settings-savebar" hidden>
+              <span id="settingsDirtyCount" class="settings-dirty-count"></span>
+              <button type="button" id="settingsDiscardBtn" class="btn btn-sm">Discard</button>
+              <button type="button" id="settingsSaveBtn" class="btn btn-sm btn-primary">Save</button>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
 
     <nav class="mobile-nav" aria-label="Primary">
@@ -355,6 +382,7 @@
       <button type="button" class="nav-btn" data-nav-view="system">System</button>
       <button type="button" class="nav-btn" data-nav-view="files" hidden><span class="nav-label">Files</span></button>
       <button type="button" class="nav-btn" data-nav-view="logs">Logs</button>
+      <button type="button" class="nav-btn" data-nav-view="settings">Settings</button>
     </nav>
   </div>
 

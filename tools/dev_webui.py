@@ -36,6 +36,7 @@ if str(RUN_DIR) not in sys.path:
 
 import bmwcam  # noqa: E402
 import bmwobd  # noqa: E402
+import dashcam_settings  # noqa: E402
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
@@ -253,6 +254,103 @@ class MockState:
         self.obd_settings = bmwobd.validate_settings({"device": "bt:00:1D:A5:68:98:8B",
                                                       "burnin": ["speed", "braking"]})
         self.fake_car = bmwobd.FakeCar()
+        # Settings tab: the real dashcam_settings.py on a copy of the sample
+        # config; Wi-Fi, Bluetooth and service actions are faked below.
+        conf = base / "dashcam-usb_setup_variables.conf"
+        if not conf.exists():
+            shutil.copy(REPO_ROOT / "pi-gen-sources" / "00-dashcam-usb-tweaks" / "files" /
+                        "dashcam-usb_setup_variables.conf.sample", conf)
+        os.environ["DASHCAM_SETTINGS_FILE"] = str(conf)
+        os.environ["DASHCAM_SETTINGS_BACKUPS"] = str(base / "settings-backups")
+        os.environ["DASHCAM_SETTINGS_NO_REMOUNT"] = "1"
+        self.wifi_saved = [
+            {"id": "uuid-home", "name": "HomeNet", "ssid": "HomeNet", "active": True, "access_point": False},
+            {"id": "uuid-ap", "name": "DASHCAM USB WIFI", "ssid": "DASHCAM USB WIFI", "active": False,
+             "access_point": True},
+        ]
+        self.bt_paired = {"00:1D:A5:68:98:8B"}
+        dashcam_settings.sync_primary_wifi = self.sync_primary_wifi
+        dashcam_settings.setup_running = lambda: False
+        dashcam_settings.has_network_manager = lambda: True
+
+    def sync_primary_wifi(self, text):
+        ssid = dashcam_settings.parse_config(text).get("SSID", {}).get("value")
+        if ssid:
+            self.wifi_add({"ssid": ssid})
+            return [f"Saved Wi-Fi network '{ssid}'; the board joins it when it's in range."]
+        return []
+
+    def wifi_add(self, body):
+        ssid = body.get("ssid")
+        if not ssid:
+            raise ValueError("a network name of 1-32 bytes is needed")
+        pw = body.get("password") or ""
+        if pw and not 8 <= len(pw) <= 63:
+            raise ValueError("Wi-Fi passwords are 8-63 characters")
+        if not any(n["ssid"] == ssid for n in self.wifi_saved):
+            self.wifi_saved.append({"id": f"uuid-{len(self.wifi_saved)}-{ssid}", "name": ssid,
+                                    "ssid": ssid, "active": False, "access_point": False})
+        return {"ok": True, "notes": [], "saved": self.wifi_saved}
+
+    def settings_web(self, action, body):
+        ds = dashcam_settings
+        if action == "get":
+            return ds.web_get()
+        if action == "set":
+            out = ds.save(body.get("values", {}))
+            out["settings"] = ds.web_get()
+            return out
+        if action == "wifi-scan":
+            time.sleep(1.2)
+            saved = {n["ssid"] for n in self.wifi_saved}
+            nets = [("HomeNet", 82, "WPA2", True, 5180), ("Garage-2G", 64, "WPA2", False, 2437),
+                    ("Neighbor's Wi-Fi", 41, "WPA1 WPA2", False, 2412), ("xfinitywifi", 30, "", False, 2462),
+                    ("CoffeeShop", 18, "WPA3", False, 5745)]
+            return {"networks": [{"ssid": n, "signal": sig, "security": sec, "in_use": use, "freq": f,
+                                  "saved": n in saved} for n, sig, sec, use, f in nets]}
+        if action == "wifi-saved":
+            return {"saved": self.wifi_saved}
+        if action == "wifi-add":
+            return self.wifi_add(body)
+        if action == "wifi-remove":
+            hit = [n for n in self.wifi_saved if n["id"] == body.get("id")]
+            if not hit:
+                raise ValueError("no such saved network")
+            if hit[0]["access_point"]:
+                raise ValueError("that's the board's own access point; change it under Access point")
+            self.wifi_saved.remove(hit[0])
+            return {"ok": True, "notes": [], "saved": self.wifi_saved}
+        if action == "bt-scan":
+            time.sleep(1.5)
+            devs = [
+                {"address": "00:1D:A5:68:98:8B", "name": "OBDII", "likely_obd": True, "ble": False},
+                {"address": "8C:DE:52:11:22:33", "name": "Vgate iCar2", "likely_obd": True, "ble": False},
+                {"address": "00:04:3E:9A:BC:DE", "name": "OBDLink CX", "likely_obd": True, "ble": True},
+                {"address": "F0:99:B6:44:55:66", "name": "Someone's phone", "likely_obd": False, "ble": False},
+                {"address": "D4:11:22:33:44:55", "name": "", "likely_obd": False, "ble": True},
+            ]
+            for d in devs:
+                d["paired"] = d["address"] in self.bt_paired
+            return {"devices": devs}
+        if action == "bt-pair":
+            time.sleep(1)
+            self.bt_paired.add(str(body.get("address", "")).upper())
+            return {"ok": True, "output": "Pairing successful"}
+        if action == "bt-remove":
+            self.bt_paired.discard(str(body.get("address", "")).upper())
+            return {"ok": True, "output": "Device has been removed"}
+        if action == "apply":
+            # the real apply() starts systemd units; answer as it would
+            if body.get("action") == "restart":
+                return {"ok": True, "message": "The Dashcam USB service is restarting with the new "
+                                               "settings. The car gets its drives back once they've "
+                                               "been checked."}
+            if body.get("action") == "setup":
+                return {"ok": True, "message": "Setup is running (it fetches the latest scripts "
+                                               "first). The board reboots when it's done; follow it "
+                                               "in Logs › Setup Log."}
+            raise ValueError(f"unknown action {body.get('action')}")
+        raise ValueError("unknown request")
 
     def obd_response(self):
         s = self.obd_settings
@@ -475,6 +573,10 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
                 ]})
                 return
             self.send_json(self.state.obd_response())
+            return
+
+        if path == "/cgi-bin/settings.sh":
+            self.handle_settings(parsed.query or "get", {})
             return
 
         if path == "/cgi-bin/videolist.sh":
@@ -704,8 +806,23 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_error(404)
 
+    def handle_settings(self, action, body):
+        try:
+            self.send_json(self.state.settings_web(action, body))
+        except (ValueError, OSError) as e:
+            self.send_json({"error": str(e)}, status=400)
+
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/cgi-bin/settings.sh":
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                self.send_json({"error": "bad request body"}, status=400)
+                return
+            self.handle_settings(parsed.query or "set", body)
+            return
         if parsed.path == "/cgi-bin/obd.sh":
             body = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
             try:

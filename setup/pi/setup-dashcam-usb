@@ -263,6 +263,7 @@ function verify_configuration () {
 function get_common_scripts () {
   setup_progress "Downloading common runtime scripts."
   copy_script run/remountfs_rw /root/bin
+  copy_script run/dashcam_settings.py /root/bin
   copy_script run/make_snapshot.sh /root/bin
   copy_script run/bmwlog.sh /root/bin
   copy_script run/release_snapshot.sh /root/bin

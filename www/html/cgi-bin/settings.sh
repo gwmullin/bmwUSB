@@ -10,7 +10,9 @@
 #   GET  settings.sh?bt-scan         nearby Bluetooth devices (~10 s)
 #   POST settings.sh?bt-pair         {"address", "pin"}
 #   POST settings.sh?bt-remove       {"address"}
-#   POST settings.sh?apply           {"action": "restart" | "setup"}
+#   POST settings.sh?apply           {"action": "restart" | "setup" | "update"}
+#   GET  settings.sh?version         what setup installed, and where updates come from
+#   GET  settings.sh?update-check    compare that with GitHub
 # The settings file is root's and on the read-only root filesystem, so the
 # helper runs through sudo and remounts as needed.
 
@@ -20,7 +22,7 @@ case "$action" in
   "")
     if [ "$method" = "POST" ]; then action=set; else action=get; fi
     ;;
-  wifi-scan|wifi-saved|bt-scan)
+  wifi-scan|wifi-saved|bt-scan|version|update-check)
     ;;
   wifi-add|wifi-remove|bt-pair|bt-remove|apply)
     if [ "$method" != "POST" ]

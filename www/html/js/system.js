@@ -7,6 +7,7 @@ import {
   formatUptime,
   parseFraction,
 } from './api.js';
+import { UpdateController } from './update.js';
 
 const THROTTLED_FLAGS = [
   [0, 'Undervoltage detected'],
@@ -42,6 +43,7 @@ export class SystemController {
 
     this.bindElements();
     this.bindEvents();
+    this.updates = new UpdateController(root.querySelector('#updateCard'), { confirmDialog });
   }
 
   bindElements() {
@@ -100,6 +102,7 @@ export class SystemController {
     this.active = active;
     if (active) {
       this.refreshStatus();
+      this.updates.activate();
     } else {
       this.stopSpeedTest();
     }

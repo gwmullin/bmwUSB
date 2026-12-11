@@ -727,6 +727,136 @@ class ApplyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown action"):
             ds.apply(None)
 
+    def test_update_upgrades_a_finished_board(self):
+        out = ds.apply("update")
+        self.assertIn("reboot", out["message"])
+        (call,) = self.run.called("systemd-run")
+        self.assertEqual(call[-3:], ["/bin/bash", ds.SETUP_SCRIPT, "upgrade"])
+
+    def test_update_refused_on_unfinished_or_busy_board(self):
+        self.finished.return_value = False
+        with self.assertRaisesRegex(ValueError, "hasn't finished"):
+            ds.apply("update")
+        self.finished.return_value = True
+        self.active.side_effect = lambda unit: unit == ds.SETUP_UNIT
+        with self.assertRaisesRegex(ValueError, "already running"):
+            ds.apply("update")
+        self.assertEqual(self.run.calls, [])
+
+
+# ---------------------------------------------------------------------------
+# Software update
+# ---------------------------------------------------------------------------
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+
+
+def gh_commit(sha, message, date="2026-12-01T10:00:00Z"):
+    return {"sha": sha, "commit": {"message": message, "committer": {"date": date}}}
+
+
+class UpdateCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.version = os.path.join(self.tmp.name, "dashcam-usb.version")
+        self.conf = os.path.join(self.tmp.name, "conf")
+        with open(self.conf, "w") as fh:
+            fh.write("export ARCHIVE_SYSTEM=none\n")
+        self.github = {}
+        self.patches = [
+            mock.patch.object(ds, "VERSION_FILE", self.version),
+            mock.patch.dict(os.environ, {"DASHCAM_SETTINGS_FILE": self.conf}),
+            mock.patch.object(ds, "setup_finished", return_value=True),
+            mock.patch.object(ds, "setup_running", return_value=False),
+            mock.patch.object(ds, "github_get", side_effect=self.fake_github),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def fake_github(self, path):
+        self.github.setdefault("calls", []).append(path)
+        return self.github[path]
+
+    def write_version(self, commit=SHA_A, repo="gwmullin"):
+        with open(self.version, "w") as fh:
+            fh.write(f"REPO={repo}\nREPO_NAME=bmwUSB\nBRANCH=main-dev\nCOMMIT={commit}\n"
+                     "INSTALLED=1765400000\n")
+
+    def test_version_file(self):
+        self.assertIsNone(ds.read_version_file())
+        self.write_version()
+        v = ds.read_version_file()
+        self.assertEqual(v, {"repo": "gwmullin", "repo_name": "bmwUSB", "branch": "main-dev",
+                             "commit": SHA_A, "installed": 1765400000})
+        self.write_version(commit="not-a-sha")
+        self.assertEqual(ds.read_version_file()["commit"], "")
+
+    def test_update_source_follows_setup(self):
+        self.assertEqual(ds.update_source(), {"repo": "gwmullin", "repo_name": "bmwUSB",
+                                              "branch": "main-dev"})
+        parsed = ds.parse_config("export REPO=me\nexport BRANCH=dev\n")
+        self.assertEqual(ds.update_source(parsed)["branch"], "dev")
+        self.assertEqual(ds.update_source(parsed)["repo"], "me")
+        parsed = ds.parse_config("export BRANCH=dev\nexport SNAPSHOTS_ENABLED=false\n")
+        self.assertEqual(ds.update_source(parsed)["branch"], "no-snapshots")
+
+    def test_up_to_date(self):
+        self.write_version(SHA_A)
+        self.github["/repos/gwmullin/bmwUSB/commits/main-dev"] = gh_commit(SHA_A, "latest\n\nbody")
+        out = ds.update_check()
+        self.assertEqual(out["status"], "up-to-date")
+        self.assertEqual(out["latest"]["message"], "latest")
+        self.assertEqual(len(self.github["calls"]), 1)
+
+    def test_updates_available_lists_newest_first(self):
+        self.write_version(SHA_A)
+        self.github["/repos/gwmullin/bmwUSB/commits/main-dev"] = gh_commit(SHA_B, "two")
+        self.github[f"/repos/gwmullin/bmwUSB/compare/{SHA_A}...{SHA_B}"] = {
+            "ahead_by": 2, "behind_by": 0,
+            "commits": [gh_commit("c" * 40, "one"), gh_commit(SHA_B, "two")]}
+        out = ds.update_check()
+        self.assertEqual(out["status"], "available")
+        self.assertEqual(out["ahead_by"], 2)
+        self.assertEqual([c["message"] for c in out["commits"]], ["two", "one"])
+
+    def test_unknown_without_a_recorded_commit_or_from_another_repo(self):
+        self.github["/repos/gwmullin/bmwUSB/commits/main-dev"] = gh_commit(SHA_B, "two")
+        self.assertEqual(ds.update_check()["status"], "unknown")   # no version file
+        self.write_version(commit="")
+        self.assertEqual(ds.update_check()["status"], "unknown")
+        self.write_version(repo="someone-else")
+        self.assertEqual(ds.update_check()["status"], "unknown")
+
+    def test_web_actions(self):
+        self.write_version(SHA_A)
+        self.github["/repos/gwmullin/bmwUSB/commits/main-dev"] = gh_commit(SHA_A, "latest")
+        for action, key in (("version", "installed"), ("update-check", "status")):
+            buf = io.StringIO()
+            with redirect_stdout(buf), mock.patch.object(sys, "stdin", io.StringIO("")):
+                self.assertEqual(ds.main(["web", action]), 0)
+            self.assertIn(key, json.loads(buf.getvalue()))
+
+    def test_github_errors_are_readable(self):
+        import urllib.error
+        # setUp swaps github_get out, so call the real one kept below
+        err = urllib.error.HTTPError("u", 403, "rate limited", {}, None)
+        with mock.patch.object(ds.urllib.request, "urlopen", side_effect=err):
+            with self.assertRaisesRegex(ValueError, "rate limit"):
+                self.real_github_get("/x")
+        err.close()
+        with mock.patch.object(ds.urllib.request, "urlopen",
+                               side_effect=urllib.error.URLError("no route")):
+            with self.assertRaisesRegex(OSError, "couldn't reach GitHub"):
+                self.real_github_get("/x")
+
+    real_github_get = staticmethod(ds.github_get)
+
 
 class SetupFinishedTest(unittest.TestCase):
     def test_markers(self):

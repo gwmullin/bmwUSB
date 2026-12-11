@@ -77,7 +77,13 @@ function copy_script () {
       mount -t tmpfs none "$SOURCE_DIR"
       (
         cd "$SOURCE_DIR"
-        curlwrapper -L "https://github.com/${REPO}/${REPO_NAME:-bmwUSB}/archive/${BRANCH}.tar.gz" | tar zxf - --strip-components=1
+        curlwrapper -L -o "$SOURCE_DIR.tar.gz" "https://github.com/${REPO}/${REPO_NAME:-bmwUSB}/archive/${BRANCH}.tar.gz"
+        tar zxf "$SOURCE_DIR.tar.gz" --strip-components=1
+        # GitHub's tarballs carry the commit they were made from in their
+        # first (pax) header, as "52 comment=<sha>"; keep it for the version file
+        gzip -dc "$SOURCE_DIR.tar.gz" | head -c 1024 | tr '\0' '\n' |
+          sed -n 's/^52 comment=\([0-9a-f]\{40\}\)$/\1/p' > "$SOURCE_DIR/.commit" || true
+        rm -f "$SOURCE_DIR.tar.gz"
       )
     fi
   fi
@@ -178,6 +184,23 @@ then
     exit
   fi
 fi
+
+# What setup installed, for the web UI's System › Software update. COMMIT is
+# empty when the sources didn't come from a GitHub tarball (download_sources).
+function write_version_file () {
+  local commit=""
+  if [ -s "${SOURCE_DIR:-}/.commit" ]
+  then
+    commit=$(head -c 40 "$SOURCE_DIR/.commit")
+  fi
+  {
+    echo "REPO=${REPO}"
+    echo "REPO_NAME=${REPO_NAME:-bmwUSB}"
+    echo "BRANCH=${BRANCH}"
+    echo "COMMIT=${commit}"
+    echo "INSTALLED=$(date +%s)"
+  } > /root/dashcam-usb.version || setup_progress "couldn't write /root/dashcam-usb.version"
+}
 
 function headless_setup_mark_setup_success () {
   rm -f /dashcam-usb/DASHCAM_USB_SETUP_FAILED /dashcam-usb/TESLAUSB_SETUP_FAILED
@@ -1161,6 +1184,8 @@ setup_progress "Running post-setup tasks"
     fi
   done
 )
+
+write_version_file
 
 headless_setup_mark_setup_success
 

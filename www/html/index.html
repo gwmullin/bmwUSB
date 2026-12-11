@@ -282,6 +282,24 @@
             </div>
           </article>
 
+          <article id="updateCard" class="card card-wide">
+            <div class="card-header">
+              <h2>Software Update</h2>
+              <span id="updateBadge" class="status-badge" hidden></span>
+            </div>
+            <dl class="kv-list">
+              <div><dt>Installed</dt><dd id="updateInstalled">Loading…</dd></div>
+              <div><dt>Updates from</dt><dd id="updateSource">—</dd></div>
+            </dl>
+            <p id="updateSummary" class="muted-text" hidden></p>
+            <ul id="updateCommits" class="update-commits" hidden></ul>
+            <div class="action-row">
+              <button type="button" id="updateCheckBtn" class="btn">Check for Updates</button>
+              <button type="button" id="updateNowBtn" class="btn btn-primary">Update Now…</button>
+              <span id="updateMsg" class="muted-text" role="status"></span>
+            </div>
+          </article>
+
           <article class="card card-wide">
             <div class="card-header">
               <h2>Device Actions</h2>

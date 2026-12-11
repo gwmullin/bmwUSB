@@ -33,7 +33,7 @@ Usage (as root; cgi-bin/settings.sh runs it through sudo):
     dashcam_settings.py set KEY=VALUE...  change settings from the command line
 
 ACTION is one of get, set, wifi-scan, wifi-saved, wifi-add, wifi-remove,
-bt-scan, bt-pair, bt-remove, apply.
+bt-scan, bt-pair, bt-remove, apply, version, update-check.
 
 Environment (for development and tests):
     DASHCAM_SETTINGS_FILE      config file to use
@@ -52,6 +52,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -67,6 +70,8 @@ SETUP_UNIT = "dashcam-usb-websetup"
 RESTART_UNIT = "dashcam-usb-webrestart"
 BOOT_DIR = "/dashcam-usb"
 UI_MARKER = "# Set from the web UI"
+VERSION_FILE = "/root/dashcam-usb.version"   # written by setup when it finishes
+GITHUB_API = "https://api.github.com"
 
 # ---------------------------------------------------------------------------
 # The options
@@ -1073,6 +1078,17 @@ def apply(action):
         return {"ok": True, "message": "The Dashcam USB service is restarting with the new "
                                        "settings. The car gets its drives back once they've "
                                        "been checked."}
+    if action == "update":
+        if setup_running():
+            raise ValueError("setup is already running")
+        if not setup_finished():
+            raise ValueError("setup hasn't finished on this board; finish it before updating")
+        if not os.path.exists(SETUP_SCRIPT):
+            raise OSError(f"{SETUP_SCRIPT} not found")
+        run_unit(SETUP_UNIT, ["/bin/bash", SETUP_SCRIPT, "upgrade"])
+        return {"ok": True, "message": "Updating: setup is fetching the latest version and will "
+                                       "reboot the board when it's done. Follow it in Logs › "
+                                       "Setup Log."}
     if action == "setup":
         if setup_running():
             raise ValueError("setup is already running")
@@ -1088,6 +1104,105 @@ def apply(action):
         run_unit(SETUP_UNIT, ["/bin/bash", SETUP_SCRIPT], env=["NO_REBOOT_PROMPT=1"])
         return {"ok": True, "message": "Setup is running; follow it in Logs › Setup Log."}
     raise ValueError(f"unknown action {action}")
+
+
+# ---------------------------------------------------------------------------
+# Software update
+# ---------------------------------------------------------------------------
+
+def read_version_file(path=None):
+    """What setup last installed ({"repo", "repo_name", "branch", "commit",
+    "installed"}), or None on a board set up before setup wrote it."""
+    text = read_text(path or VERSION_FILE)
+    if not text:
+        return None
+    raw = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            raw[k.strip()] = v.strip()
+    commit = raw.get("COMMIT", "")
+    try:
+        installed = int(raw.get("INSTALLED", ""))
+    except ValueError:
+        installed = None
+    return {"repo": raw.get("REPO", ""), "repo_name": raw.get("REPO_NAME", "") or "bmwUSB",
+            "branch": raw.get("BRANCH", ""),
+            "commit": commit if re.fullmatch(r"[0-9a-f]{40}", commit) else "",
+            "installed": installed}
+
+
+def update_source(parsed=None):
+    """Where an update would come from, as setup works it out (envsetup.sh):
+    {"repo", "repo_name", "branch"}."""
+    if parsed is None:
+        parsed = parse_config(read_text(config_path()))
+
+    def val(key, default):
+        e = parsed.get(key)
+        v = e["value"] if e else ""
+        if isinstance(v, list):
+            v = " ".join(v)
+        return v or default
+
+    branch = val("BRANCH", "main-dev")
+    if val("SNAPSHOTS_ENABLED", "true") != "true":
+        branch = "no-snapshots"
+    return {"repo": val("REPO", "gwmullin"), "repo_name": val("REPO_NAME", "bmwUSB"),
+            "branch": branch}
+
+
+def version_info():
+    return {"installed": read_version_file(), "source": update_source(),
+            "setup_finished": setup_finished(), "setup_running": setup_running()}
+
+
+def github_get(path):
+    req = urllib.request.Request(GITHUB_API + path, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": "dashcam-usb"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise ValueError(f"GitHub doesn't know that repository, branch or commit ({path})")
+        if e.code in (403, 429):
+            raise ValueError("GitHub's rate limit for this network was reached; try again later")
+        raise OSError(f"GitHub answered HTTP {e.code}")
+    except urllib.error.URLError as e:
+        raise OSError(f"couldn't reach GitHub (is the board online?): {e.reason}")
+
+
+def commit_summary(c):
+    commit = c.get("commit") or {}
+    who = commit.get("committer") or commit.get("author") or {}
+    return {"sha": c.get("sha", ""), "message": (commit.get("message") or "").split("\n")[0],
+            "date": who.get("date", "")}
+
+
+def update_check():
+    """Compare what's installed with the update source's branch on GitHub."""
+    info = version_info()
+    src, inst = info["source"], info["installed"]
+    q = urllib.parse.quote
+    base = f"/repos/{q(src['repo'])}/{q(src['repo_name'])}"
+    latest = commit_summary(github_get(f"{base}/commits/{q(src['branch'], safe='')}"))
+    out = dict(info, latest=latest, ahead_by=None, behind_by=None, commits=[])
+    same_repo = inst and (inst["repo"], inst["repo_name"]) == (src["repo"], src["repo_name"])
+    if inst and inst["commit"] and same_repo:
+        if inst["commit"] == latest["sha"]:
+            out.update(ahead_by=0, behind_by=0, status="up-to-date")
+            return out
+        cmp = github_get(f"{base}/compare/{inst['commit']}...{latest['sha']}")
+        out["ahead_by"] = cmp.get("ahead_by")
+        out["behind_by"] = cmp.get("behind_by")
+        # newest first, at most 30
+        out["commits"] = [commit_summary(c) for c in reversed(cmp.get("commits") or [])][:30]
+        out["status"] = "available" if out["ahead_by"] else "up-to-date"
+    else:
+        # installed before setup recorded its version, or from somewhere else
+        out["status"] = "unknown"
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1449,6 +1564,10 @@ def cmd_web(args):
             out = bt_remove(read_body())
         elif a == "apply":
             out = apply(read_body().get("action"))
+        elif a == "version":
+            out = version_info()
+        elif a == "update-check":
+            out = update_check()
         else:
             raise ValueError(f"unknown action {a}")
     except (ValueError, OSError, subprocess.SubprocessError) as e:
@@ -1494,7 +1613,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("web", help="JSON interface for cgi-bin/settings.sh")
     p.add_argument("action", choices=["get", "set", "wifi-scan", "wifi-saved", "wifi-add",
-                                      "wifi-remove", "bt-scan", "bt-pair", "bt-remove", "apply"])
+                                      "wifi-remove", "bt-scan", "bt-pair", "bt-remove", "apply",
+                                      "version", "update-check"])
     p.add_argument("--seconds", type=float, default=8, help="Bluetooth scan time")
     p.set_defaults(func=cmd_web)
     p = sub.add_parser("get", help="print one setting")

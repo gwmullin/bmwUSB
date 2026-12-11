@@ -2395,3 +2395,38 @@ dialog::backdrop {
     font-size: 0.75rem;
   }
 }
+
+/* SYSTEM: software update card */
+.update-commits {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 0.3rem;
+  max-block-size: 14rem;
+  overflow-y: auto;
+  font-size: 0.85rem;
+}
+
+.update-commits li {
+  display: flex;
+  gap: 0.6rem;
+  align-items: baseline;
+}
+
+.update-commits code {
+  color: var(--text-muted);
+  flex: none;
+}
+
+.update-commits .update-commit-msg {
+  flex: 1;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.update-commits time {
+  color: var(--text-muted);
+  flex: none;
+  font-size: 0.78rem;
+}

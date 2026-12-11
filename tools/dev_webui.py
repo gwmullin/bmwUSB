@@ -398,6 +398,13 @@ class MockState:
                                     "ssid": ssid, "active": False, "access_point": False})
         return {"ok": True, "notes": [], "saved": self.wifi_saved}
 
+    def version_info(self):
+        return {"installed": {"repo": "gwmullin", "repo_name": "bmwUSB", "branch": "main-dev",
+                              "commit": "c4078b55bcab946eca2aa108d3e17456416a6720",
+                              "installed": int(time.time()) - 9 * 86400},
+                "source": dashcam_settings.update_source(),
+                "setup_finished": True, "setup_running": getattr(self, "update_started", False)}
+
     def settings_web(self, action, body):
         ds = dashcam_settings
         if action == "get":
@@ -445,12 +452,31 @@ class MockState:
         if action == "bt-remove":
             self.bt_paired.discard(str(body.get("address", "")).upper())
             return {"ok": True, "output": "Device has been removed"}
+        if action == "version":
+            return self.version_info()
+        if action == "update-check":
+            time.sleep(0.8)
+            commits = [
+                {"sha": "9f1c2e7d" + "0" * 32, "message": "Web UI: trigger an update from System",
+                 "date": "2026-12-10T18:22:04Z"},
+                {"sha": "4ab8d913" + "0" * 32, "message": "bmwobd: record the standard OBD-II EV values",
+                 "date": "2026-12-08T09:51:40Z"},
+                {"sha": "e03f55aa" + "0" * 32, "message": "Settings tab: change every setting from the web UI",
+                 "date": "2026-12-05T21:13:19Z"},
+            ]
+            return dict(self.version_info(), latest=commits[0], ahead_by=len(commits), behind_by=0,
+                        commits=commits, status="available")
         if action == "apply":
             # the real apply() starts systemd units; answer as it would
             if body.get("action") == "restart":
                 return {"ok": True, "message": "The Dashcam USB service is restarting with the new "
                                                "settings. The car gets its drives back once they've "
                                                "been checked."}
+            if body.get("action") == "update":
+                self.update_started = True
+                return {"ok": True, "message": "Updating: setup is fetching the latest version and "
+                                               "will reboot the board when it's done. Follow it in "
+                                               "Logs › Setup Log."}
             if body.get("action") == "setup":
                 return {"ok": True, "message": "Setup is running (it fetches the latest scripts "
                                                "first). The board reboots when it's done; follow it "

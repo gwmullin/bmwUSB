@@ -68,6 +68,17 @@ usually within a minute, and an archive run in progress starts over.
 it stops archiving, makes `/` writable, fetches the latest scripts, runs
 setup and reboots the board. Follow it in Logs › Setup Log.
 
+## Software update
+
+**System › Software Update** shows the version setup installed (the commit
+it downloaded, recorded in `/root/dashcam-usb.version`) and where updates
+come from (`REPO`, `REPO_NAME` and `BRANCH`, as setup works them out).
+**Check for Updates** asks GitHub, from the board, which commits the branch
+has that the board doesn't. **Update Now** runs `setup-dashcam-usb upgrade`,
+exactly as Re-run setup does: archiving stops, the board downloads the
+latest scripts, re-runs setup and reboots. Boards set up before the version
+file existed show "Unknown" until their first update.
+
 Some settings ask before saving, because setup acts on them destructively:
 
 - **Drive sizes**: when setup runs, a drive whose size has changed is created
@@ -105,6 +116,7 @@ installs when archiving and telemetry are configured.
 ```
 python3 tests/test_dashcam_settings.py
 node --test tests/test_webui_settings.mjs
+node --test tests/test_webui_update.mjs
 ```
 
 The Python tests cover reading and editing the file (checked against bash

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.parse
 import zipfile
 import zlib
@@ -41,6 +42,10 @@ import bmwcam  # noqa: E402
 import bmwobd  # noqa: E402
 import boardstats  # noqa: E402
 import dashcam_settings  # noqa: E402
+import netcaps  # noqa: E402
+
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+import netcaps_fake  # noqa: E402
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
@@ -353,10 +358,12 @@ def seed_mock_workspace(base: Path, boombox: bool):
 
 
 class MockState:
-    def __init__(self, base: Path, boombox: bool, ble: bool):
+    def __init__(self, base: Path, boombox: bool, ble: bool, netstack: str = "netplan"):
         self.base = base
         self.boombox = boombox
         self.ble = ble
+        # Settings › Network: the real netcaps.py on a pretend board
+        self.net_system = netcaps_fake.FakeSystem(netcaps_fake.SCENARIOS[netstack])
         self.drives_active = True
         self.start_time = time.time() - 4520
         self.obd_settings = bmwobd.validate_settings({"device": "bt:00:1D:A5:68:98:8B",
@@ -379,7 +386,10 @@ class MockState:
         self.bt_paired = {"00:1D:A5:68:98:8B"}
         dashcam_settings.sync_primary_wifi = self.sync_primary_wifi
         dashcam_settings.setup_running = lambda: False
-        dashcam_settings.has_network_manager = lambda: True
+        dashcam_settings.has_network_manager = lambda: netstack == "networkmanager"
+        dashcam_settings.netcaps = types.SimpleNamespace(
+            wifi_backend=lambda: netcaps.wifi_backend(self.net_system),
+            detect=lambda: netcaps.detect(self.net_system))
         self.start_board_stats()
 
     def start_board_stats(self):
@@ -452,6 +462,9 @@ class MockState:
                     ("CoffeeShop", 18, "WPA3", False, 5745)]
             return {"networks": [{"ssid": n, "signal": sig, "security": sec, "in_use": use, "freq": f,
                                   "saved": n in saved} for n, sig, sec, use, f in nets]}
+        if action == "network":
+            time.sleep(0.4)
+            return ds.network_info()
         if action == "wifi-saved":
             return {"saved": self.wifi_saved}
         if action == "wifi-add":
@@ -1045,6 +1058,8 @@ def main():
     ap.add_argument("--dir", help="Persistent mock workspace directory (default: temp dir)")
     ap.add_argument("--boombox", action="store_true", help="Enable Boombox drive + LockChime option")
     ap.add_argument("--ble", action="store_true", help="Enable BLE key pairing action")
+    ap.add_argument("--netstack", default="netplan", choices=sorted(netcaps_fake.SCENARIOS),
+                    help="Pretend board for Settings › Network (default: netplan, a Radxa on Armbian)")
     args = ap.parse_args()
 
     cleanup_dir = None
@@ -1056,7 +1071,7 @@ def main():
         base = Path(cleanup_dir.name)
 
     seed_mock_workspace(base, boombox=args.boombox)
-    state = MockState(base, boombox=args.boombox, ble=args.ble)
+    state = MockState(base, boombox=args.boombox, ble=args.ble, netstack=args.netstack)
     handler = functools.partial(DevHandler, state=state)
     server = ReusableThreadingServer((args.host, args.port), handler)
     print(f"Dashcam USB dev server listening on http://{args.host}:{args.port}/ (workspace: {base})", flush=True)

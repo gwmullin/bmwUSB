@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  APPLY_INFO, conditionMet, dongleAddress, fieldMatches, groupFromHash, isRiskyEdit, isUnchanged,
+  APPLY_INFO, apStatus, channelText, conditionMet, dongleAddress, fieldMatches, groupFromHash, isRiskyEdit,
+  isUnchanged, networkRows,
 } from '../www/html/js/settings.js';
 
 test('conditionMet checks every key of a show_if', () => {
@@ -77,4 +78,63 @@ test('groupFromHash reads the group of a settings link', () => {
   assert.equal(groupFromHash('#settings'), null);
   assert.equal(groupFromHash(''), null);
   assert.equal(groupFromHash('#settings?other=1'), null);
+});
+
+const RADXA = {
+  stack: 'netplan-networkd',
+  stack_label: 'netplan with systemd-networkd',
+  iface: 'wlan0',
+  driver: 'aic8800_fdrv',
+  bands: ['2.4 GHz', '5 GHz'],
+  concurrent: { supported: true, channels: 3 },
+  link: { ssid: 'adrift', freq: 5240, channel: 48, band: '5 GHz' },
+  wifi: { kind: 'netplan', store: '/etc/netplan/60-dashcam-usb-wifi.yaml', reason: '' },
+  packages: { iw: true, wpa_supplicant: true, netplan: true, hostapd: false },
+  ap: {
+    method: 'hostapd-networkd', method_label: 'hostapd on ap0, addresses from systemd-networkd',
+    supported: true, reason: '', configured: false, running: false, iface: 'ap0',
+    ssid: null, channel: null, freq: null, missing_packages: ['hostapd'], notes: [],
+  },
+};
+
+test('channelText names the band', () => {
+  assert.equal(channelText(48, 5240), 'channel 48 (5 GHz)');
+  assert.equal(channelText(6, 2437), 'channel 6 (2.4 GHz)');
+  assert.equal(channelText(5, null), 'channel 5');
+  assert.equal(channelText(null, 2437), '');
+});
+
+test('networkRows describes the board', () => {
+  const rows = Object.fromEntries(networkRows(RADXA));
+  assert.equal(rows['Network software'], 'netplan with systemd-networkd');
+  assert.equal(rows['Wi-Fi interface'], 'wlan0 (aic8800_fdrv)');
+  assert.equal(rows['Connected to'], 'adrift, channel 48 (5 GHz)');
+  assert.equal(rows['Saved networks kept in'], '/etc/netplan/60-dashcam-usb-wifi.yaml');
+  assert.equal(rows['Access point alongside Wi-Fi'], 'Yes, on up to 3 channels');
+  assert.equal(rows['Tools installed'], 'iw, wpa_supplicant, netplan');
+  const none = Object.fromEntries(networkRows({
+    stack: 'connman', stack_label: 'ConnMan', iface: null, wifi: { kind: 'none', reason: 'ConnMan manages Wi-Fi here' },
+    concurrent: {}, ap: { supported: false }, packages: {},
+  }));
+  assert.equal(none['Wi-Fi interface'], 'None found');
+  assert.match(none['Saved networks kept in'], /ConnMan/);
+  assert.equal(none['Access point built with'], 'Not available');
+  assert.equal('Connected to' in none, false);
+});
+
+test('apStatus covers each state', () => {
+  const off = apStatus(RADXA, '');
+  assert.equal(off.label, 'Off');
+  assert.match(off.detail, /re-run setup.*hostapd on ap0.*Setup installs hostapd/);
+  const pending = apStatus(RADXA, 'dashcam');
+  assert.deepEqual([pending.state, pending.label], ['warn', 'Not set up yet']);
+  const stopped = apStatus({ ...RADXA, ap: { ...RADXA.ap, configured: true } }, 'dashcam');
+  assert.deepEqual([stopped.state, stopped.label], ['warn', 'Set up, not running']);
+  assert.match(stopped.detail, /journalctl -u dashcam-usb-ap/);
+  const up = apStatus({ ...RADXA, ap: { ...RADXA.ap, configured: true, running: true, ssid: 'dashcam', channel: 48, freq: 5240 } }, 'dashcam');
+  assert.deepEqual([up.state, up.label], ['ok', 'Running']);
+  assert.equal(up.detail, '“dashcam”, on ap0, channel 48 (5 GHz).');
+  const no = apStatus({ ...RADXA, ap: { supported: false, reason: 'iwd manages the Wi-Fi chip' } }, 'dashcam');
+  assert.deepEqual([no.state, no.label, no.detail], ['danger', 'Not available on this board', 'iwd manages the Wi-Fi chip']);
+  assert.equal(apStatus(null, '').label, 'Unknown');
 });

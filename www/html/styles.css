@@ -2672,3 +2672,27 @@ html[data-theme="dark"] .board-shell {
   flex: none;
   font-size: 0.78rem;
 }
+
+/* SETTINGS: the board's network findings and access point status */
+.netcaps {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.netcaps-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.ap-status-detail,
+.settings-store-note {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.ap-status-notes {
+  margin: 0;
+  padding-inline-start: 1.1rem;
+  font-size: 0.82rem;
+}

@@ -94,6 +94,70 @@ export function dongleAddress(dev) {
   return `${dev.ble ? 'ble' : 'bt'}:${dev.address}`;
 }
 
+/** One line for a Wi-Fi channel: "channel 48 (5 GHz)". */
+export function channelText(channel, freq) {
+  if (!channel) return '';
+  let band = '';
+  if (freq >= 2400 && freq < 2500) band = '2.4 GHz';
+  else if (freq >= 4900 && freq < 5925) band = '5 GHz';
+  else if (freq >= 5925) band = '6 GHz';
+  return band ? `channel ${channel} (${band})` : `channel ${channel}`;
+}
+
+/**
+ * The access point's state, from the network findings (settings.sh?network)
+ * and the saved AP_SSID: { state: ok|warn|danger|'', label, detail }.
+ */
+export function apStatus(net, apSsid) {
+  const ap = net?.ap;
+  if (!ap) return { state: '', label: 'Unknown', detail: '' };
+  const missing = ap.missing_packages?.length ? ` Setup installs ${ap.missing_packages.join(' and ')}.` : '';
+  if (!ap.supported) {
+    return { state: 'danger', label: 'Not available on this board', detail: ap.reason || '' };
+  }
+  if (ap.running) {
+    const where = [ap.ssid ? `“${ap.ssid}”` : null, `on ${ap.iface}`, channelText(ap.channel, ap.freq)].filter(Boolean).join(', ');
+    return { state: 'ok', label: 'Running', detail: `${where}.` };
+  }
+  if (ap.configured) {
+    const why = {
+      'hostapd-networkd': 'Its service (dashcam-usb-ap) isn\'t running; Logs or “journalctl -u dashcam-usb-ap” on the board say why.',
+      networkmanager: 'NetworkManager brings it up with the Wi-Fi connection; restarting the board usually does it.',
+      'hostapd-dnsmasq': 'hostapd isn\'t running on ap0; restarting the board usually does it.',
+    }[ap.method] || '';
+    return { state: 'warn', label: 'Set up, not running', detail: why };
+  }
+  if (apSsid) {
+    return { state: 'warn', label: 'Not set up yet', detail: `Re-run setup to create it. Setup builds it with ${ap.method_label}.${missing}` };
+  }
+  return { state: '', label: 'Off', detail: `Give it a name and password, then re-run setup, which builds it with ${ap.method_label}.${missing}` };
+}
+
+/** [label, value] rows describing the board's network (settings.sh?network). */
+export function networkRows(net) {
+  const rows = [['Network software', net.stack_label || net.stack]];
+  rows.push(['Wi-Fi interface', net.iface ? `${net.iface}${net.driver ? ` (${net.driver})` : ''}` : 'None found']);
+  if (net.bands?.length) rows.push(['Wi-Fi bands', net.bands.join(', ')]);
+  if (net.iface) {
+    const link = net.link;
+    rows.push(['Connected to', link ? [link.ssid, channelText(link.channel, link.freq)].filter(Boolean).join(', ') : 'Not connected']);
+  }
+  const wifi = net.wifi || {};
+  rows.push(['Saved networks kept in', wifi.kind === 'none' ? `Can't manage them here: ${wifi.reason}` : (wifi.store || wifi.kind)]);
+  const c = net.concurrent || {};
+  let both = 'Unknown (the driver doesn\'t say)';
+  if (c.supported === false) both = 'No';
+  else if (c.supported && c.channels > 1) both = `Yes, on up to ${c.channels} channels`;
+  else if (c.supported) both = 'Yes, on the same channel';
+  if (net.iface) rows.push(['Access point alongside Wi-Fi', both]);
+  rows.push(['Access point built with', net.ap?.supported ? net.ap.method_label : 'Not available']);
+  const pk = net.packages || {};
+  const tools = ['iw', 'wpa_supplicant', 'hostapd', 'dnsmasq', 'nmcli', 'netplan', 'iwctl', 'dhcpcd'];
+  const have = tools.filter((t) => pk[t]);
+  if (have.length) rows.push(['Tools installed', have.join(', ')]);
+  return rows;
+}
+
 function signalBars(pct) {
   const bars = pct >= 75 ? 4 : pct >= 50 ? 3 : pct >= 25 ? 2 : pct > 0 ? 1 : 0;
   const w = el('div', { className: 'wifi-bars', 'data-bars': String(bars), 'aria-hidden': 'true' });
@@ -348,7 +412,9 @@ export class SettingsController {
       if (f.advanced && !this.showAdvanced && !this.edits.has(f.key) && !this.isSet(f.key) && !ignoreConditions) continue;
       list.append(this.renderField(f));
     }
-    card.append(list);
+    if (list.childElementCount) card.append(list);
+    if (section.widget === 'network-caps') card.append(this.renderNetworkCaps());
+    if (section.widget === 'ap-status') card.append(this.renderApStatus());
     if (section.widget === 'wifi-saved') card.append(this.renderWifiSaved());
     if (section.widget === 'bluetooth') card.append(this.renderBluetooth());
     return card;
@@ -678,15 +744,73 @@ export class SettingsController {
     this.bannerEl.scrollIntoView({ block: 'nearest' });
   }
 
+  // -- Network findings ----------------------------------------------------
+
+  /** settings.sh?network, fetched once per page load (force: again). */
+  loadNetwork(force = false) {
+    if (!this.network || force) {
+      this.network = api('network');
+      this.network.catch(() => { this.network = null; });
+    }
+    return this.network;
+  }
+
+  renderNetworkCaps() {
+    const box = el('div', { className: 'netcaps' });
+    const body = el('div', {}, el('p', { className: 'muted-text', text: 'Checking the board…' }));
+    const refresh = el('button', {
+      type: 'button', className: 'btn btn-ghost btn-sm', text: 'Check again',
+      onclick: () => { this.loadNetwork(true); this.render(); },
+    });
+    box.append(body, el('div', { className: 'netcaps-actions' }, refresh));
+    this.loadNetwork().then((net) => {
+      body.replaceChildren(el('dl', { className: 'kv-list netcaps-list' },
+        ...networkRows(net).map(([k, v]) => el('div', {}, el('dt', { text: k }), el('dd', { text: v })))));
+    }).catch((err) => {
+      body.replaceChildren(el('p', { className: 'muted-text', text: `Couldn't check the board's network: ${err.message}` }));
+    });
+    return box;
+  }
+
+  renderApStatus() {
+    const badge = el('span', { className: 'status-badge', text: 'Checking…' });
+    const detail = el('p', { className: 'muted-text ap-status-detail' });
+    const notes = el('ul', { className: 'ap-status-notes muted-text' });
+    const box = el('div', { className: 'settings-subpanel ap-status' },
+      el('div', { className: 'subpanel-head' }, el('h4', { text: 'Status' }), badge), detail, notes);
+    this.loadNetwork().then((net) => {
+      const saved = this.data?.values?.AP_SSID?.value || '';
+      const st = apStatus(net, saved);
+      badge.textContent = st.label;
+      if (st.state) badge.dataset.state = st.state;
+      detail.textContent = st.detail;
+      detail.hidden = !st.detail;
+      notes.replaceChildren(...(net.ap?.supported ? net.ap.notes || [] : []).map((n) => el('li', { text: n })));
+      notes.hidden = !notes.childElementCount;
+    }).catch((err) => {
+      badge.textContent = 'Unknown';
+      detail.textContent = `Couldn't check: ${err.message}`;
+    });
+    return box;
+  }
+
   // -- Wi-Fi ---------------------------------------------------------------
 
   renderWifiSaved() {
+    const backend = this.data?.wifi_backend || {};
+    const unmanaged = backend.kind === 'none';
     const box = el('div', { className: 'settings-subpanel' },
       el('div', { className: 'subpanel-head' }, el('h4', { text: 'Saved networks' }),
         el('button', {
-          type: 'button', className: 'btn btn-sm', text: 'Add network…',
+          type: 'button', className: 'btn btn-sm', text: 'Add network…', disabled: unmanaged,
+          title: unmanaged ? backend.reason : null,
           onclick: () => this.openWifiPicker({ add: true, onDone: () => this.loadWifiSaved(list) }),
         })));
+    if (unmanaged) {
+      box.append(el('p', { className: 'muted-text', text: backend.reason || 'Saved networks can\'t be managed on this board.' }));
+    } else if (backend.store && backend.kind !== 'networkmanager') {
+      box.append(el('p', { className: 'muted-text settings-store-note' }, 'Kept in ', el('code', { text: backend.store }), '.'));
+    }
     const list = el('ul', { className: 'device-list' }, el('li', { className: 'muted-text', text: 'Loading…' }));
     box.append(list);
     this.loadWifiSaved(list);

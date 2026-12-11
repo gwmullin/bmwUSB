@@ -7,6 +7,7 @@
 #   GET  settings.sh?wifi-saved      the board's saved Wi-Fi networks
 #   POST settings.sh?wifi-add        {"ssid", "password", "hidden", "connect"}
 #   POST settings.sh?wifi-remove     {"id"}
+#   GET  settings.sh?network         the board's network software, Wi-Fi chip and access point
 #   GET  settings.sh?bt-scan         nearby Bluetooth devices (~10 s)
 #   POST settings.sh?bt-pair         {"address", "pin"}
 #   POST settings.sh?bt-remove       {"address"}
@@ -22,7 +23,7 @@ case "$action" in
   "")
     if [ "$method" = "POST" ]; then action=set; else action=get; fi
     ;;
-  wifi-scan|wifi-saved|bt-scan|version|update-check)
+  wifi-scan|wifi-saved|network|bt-scan|version|update-check)
     ;;
   wifi-add|wifi-remove|bt-pair|bt-remove|apply)
     if [ "$method" != "POST" ]

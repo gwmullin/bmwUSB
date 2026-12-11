@@ -15,6 +15,8 @@ shellcheck --exclude=SC1091 \
            ./run/awake_start \
            ./run/awake_stop \
            ./run/bmwlog.sh \
+           ./run/dashcam-usb-ap \
+           ./setup/pi/configure-ap.sh \
            ./run/mountimage \
            ./run/mountoptsforimage \
            ./run/remountfs_rw \

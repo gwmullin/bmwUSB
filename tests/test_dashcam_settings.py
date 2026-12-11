@@ -71,7 +71,7 @@ class FakeRun:
         return [c for c in self.calls if tuple(c[:len(prefix)]) == prefix]
 
 
-def which_all(name):
+def which_all(name, **kw):
     return f"/usr/bin/{name}"
 
 
@@ -1032,6 +1032,9 @@ class WifiWpaSupplicantTest(unittest.TestCase):
         self.patches = [mock.patch.object(ds.subprocess, "run", self.run),
                         mock.patch.object(ds, "WPA_CONF", self.conf),
                         mock.patch.object(ds, "has_network_manager", return_value=False),
+                        mock.patch.object(ds, "wifi_backend", return_value={
+                            "kind": "wpa_supplicant", "store": self.conf, "iface": None,
+                            "legacy": True}),
                         mock.patch.dict(os.environ, {"DASHCAM_SETTINGS_NO_REMOUNT": "1"})]
         for p in self.patches:
             p.start()
@@ -1268,6 +1271,187 @@ class CgiTest(unittest.TestCase):
         status, _, out = self.cgi("POST", "", json.dumps({"values": {"ARCHIVE_DELAY": "40"}}), **env)
         self.assertEqual(out["changed"], ["ARCHIVE_DELAY"])
         self.assertIn("export ARCHIVE_DELAY=40", read(conf))
+
+
+class WifiWpaLegacyApTest(unittest.TestCase):
+    """The older access point setup needs every network tagged id_str="AP1"."""
+
+    def test_new_networks_get_the_tag(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "wpa_supplicant.conf")
+            with open(conf, "w") as fh:
+                fh.write('ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev\n\n'
+                         'network={\n\tssid="Home"\n\tpsk=1111\n  id_str="AP1"\n}\n')
+            run = FakeRun({("wpa_passphrase",): done(f'network={{\n\tpsk={"ab" * 32}\n}}\n')})
+            b = {"kind": "wpa_supplicant", "store": conf, "iface": "wlan0", "legacy": True}
+            with mock.patch.object(ds.subprocess, "run", run), \
+                    mock.patch.object(ds, "wifi_backend", return_value=b), \
+                    mock.patch.dict(os.environ, {"DASHCAM_SETTINGS_NO_REMOUNT": "1"}):
+                ds.wifi_add({"ssid": "Cafe", "password": "12345678"})
+            text = read(conf)
+            cafe = text[text.index('ssid="Cafe"'):]
+            self.assertIn('id_str="AP1"', cafe)
+            self.assertTrue(run.called("wpa_cli", "-i", "wlan0", "reconfigure"))
+
+
+class WifiNetplanTest(unittest.TestCase):
+    """netplan boards (Armbian, Ubuntu server): networks added here go into
+    a netplan file of their own."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        d = self.dir.name
+        os.makedirs(os.path.join(d, "netplan"))
+        self.own = os.path.join(d, "netplan", "60-dashcam-usb-wifi.yaml")
+        self.image = os.path.join(d, "netplan", "30-wifis-dhcp.yaml")
+        with open(self.image, "w") as fh:
+            fh.write("network:\n  wifis:\n    wlan0:\n      dhcp4: true\n      access-points:\n"
+                     "        adrift:\n          password: secret123\n")
+        self.generated = os.path.join(d, "wpa-wlan0.conf")
+        with open(self.generated, "w") as fh:
+            fh.write('ctrl_interface=/run/wpa_supplicant\n\nnetwork={\n  ssid="adrift"\n  psk="secret123"\n}\n')
+        self.backend = {"kind": "netplan", "store": self.own, "generated": self.generated, "iface": "wlan0"}
+        self.run = FakeRun({("iw", "dev", "wlan0", "link"): done("Connected to aa (on wlan0)\n\tSSID: adrift\n")})
+        self.patches = [mock.patch.object(ds.subprocess, "run", self.run),
+                        mock.patch.object(ds.shutil, "which", which_all),
+                        mock.patch.object(ds, "wifi_backend", return_value=self.backend),
+                        mock.patch.dict(os.environ, {"DASHCAM_SETTINGS_NO_REMOUNT": "1",
+                                                     "DASHCAM_SETTINGS_BACKUPS": os.path.join(d, "bk")})]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.dir.cleanup()
+
+    def test_add_and_list(self):
+        out = ds.wifi_add({"ssid": "Cafe", "password": "12345678", "hidden": True})
+        doc = json.loads(read(self.own))
+        self.assertEqual(doc["network"]["version"], 2)
+        dev = doc["network"]["wifis"]["wlan0"]
+        self.assertTrue(dev["dhcp4"])
+        self.assertEqual(dev["access-points"]["Cafe"], {"password": "12345678", "hidden": True})
+        self.assertEqual(os.stat(self.own).st_mode & 0o777, 0o600)
+        self.assertTrue(self.run.called("netplan", "generate"))
+        self.assertTrue(self.run.called("wpa_cli", "-i", "wlan0", "reconfigure"))
+        self.assertFalse(self.run.called("netplan", "apply"))
+        # the image's network (from the generated config) and the new one
+        self.assertEqual([(n["ssid"], n["active"]) for n in out["saved"]], [("adrift", True), ("Cafe", False)])
+        ds.wifi_add({"ssid": "Open Net"})
+        self.assertEqual(json.loads(read(self.own))["network"]["wifis"]["wlan0"]["access-points"]["Open Net"], {})
+
+    def test_apply_when_wpa_supplicant_cant_be_reached(self):
+        self.run.handlers[("wpa_cli",)] = done(returncode=1)
+        ds.wifi_add({"ssid": "Cafe", "password": "12345678"})
+        self.assertTrue(self.run.called("netplan", "apply"))
+
+    def test_generate_failure_is_reported(self):
+        self.run.handlers[("netplan", "generate")] = done(returncode=1, stderr="bad yaml")
+        with self.assertRaisesRegex(OSError, "bad yaml"):
+            ds.wifi_add({"ssid": "Cafe", "password": "12345678"})
+
+    def test_remove_own(self):
+        ds.wifi_add({"ssid": "Cafe", "password": "12345678"})
+        out = ds.wifi_remove({"id": "Cafe"})
+        self.assertNotIn("Cafe", json.loads(read(self.own))["network"]["wifis"]["wlan0"]["access-points"])
+        self.assertEqual([n["ssid"] for n in out["saved"]], ["adrift"])
+
+    def test_remove_from_the_images_file(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("python3-yaml isn't installed")
+        out = ds.wifi_remove({"id": "adrift"})
+        self.assertNotIn("adrift", read(self.image))
+        self.assertIn("dhcp4: true", read(self.image))
+        self.assertTrue(any("30-wifis-dhcp.yaml" in n for n in out["notes"]))
+        self.assertTrue(os.listdir(os.path.join(self.dir.name, "bk")))          # old file kept
+
+    def test_remove_from_the_images_file_without_yaml(self):
+        with mock.patch.dict(sys.modules, {"yaml": None}):
+            with self.assertRaisesRegex(ValueError, "30-wifis-dhcp.yaml"):
+                ds.wifi_remove({"id": "adrift"})
+        self.assertIn("adrift", read(self.image))
+
+    def test_hand_edited_file(self):
+        with open(self.own, "w") as fh:
+            fh.write("network: [unclosed\n")
+        with self.assertRaisesRegex(OSError, "changed by hand"):
+            ds.wifi_add({"ssid": "Cafe", "password": "12345678"})
+
+
+class WifiIwdTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.backend = {"kind": "iwd", "store": self.dir.name, "iface": "wlan0"}
+        self.patches = [mock.patch.object(ds.subprocess, "run", FakeRun()),
+                        mock.patch.object(ds, "wifi_backend", return_value=self.backend),
+                        mock.patch.dict(os.environ, {"DASHCAM_SETTINGS_NO_REMOUNT": "1"})]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.dir.cleanup()
+
+    def test_files(self):
+        ds.wifi_add({"ssid": "Home Net", "password": "12345678"})
+        self.assertEqual(read(os.path.join(self.dir.name, "Home Net.psk")), "[Security]\nPassphrase=12345678\n")
+        ds.wifi_add({"ssid": "Café!", "hidden": True})
+        name = "=" + "Café!".encode().hex() + ".open"
+        self.assertEqual(read(os.path.join(self.dir.name, name)), "[Settings]\nHidden=true\n")
+        self.assertEqual(sorted(n["ssid"] for n in ds.wifi_saved()), ["Café!", "Home Net"])
+        # changing a network from secured to open replaces its file
+        ds.wifi_add({"ssid": "Home Net"})
+        self.assertEqual(sorted(os.listdir(self.dir.name)), sorted([name, "Home Net.open"]))
+        ds.wifi_remove({"id": "Café!"})
+        self.assertEqual(os.listdir(self.dir.name), ["Home Net.open"])
+
+
+class WifiBackendTest(unittest.TestCase):
+    def test_unmanaged_board(self):
+        b = {"kind": "none", "store": None, "reason": "ConnMan manages Wi-Fi here"}
+        with mock.patch.object(ds, "wifi_backend", return_value=b):
+            self.assertEqual(ds.wifi_saved(), [])
+            with self.assertRaisesRegex(OSError, "ConnMan"):
+                ds.wifi_add({"ssid": "Cafe", "password": "12345678"})
+
+    def test_networkmanager_first(self):
+        with mock.patch.object(ds, "has_network_manager", return_value=True):
+            self.assertEqual(ds.wifi_backend()["kind"], "networkmanager")
+
+    def test_from_netcaps(self):
+        nc = types.SimpleNamespace(wifi_backend=lambda: {"kind": "netplan", "store": "/x", "iface": "wlan0"})
+        with mock.patch.object(ds, "has_network_manager", return_value=False), \
+                mock.patch.object(ds, "netcaps", nc):
+            self.assertEqual(ds.wifi_backend()["store"], ds.NETPLAN_WIFI_FILE)
+        with mock.patch.object(ds, "has_network_manager", return_value=False), \
+                mock.patch.object(ds, "netcaps", None):
+            self.assertEqual(ds.wifi_backend()["store"], ds.WPA_CONF)
+
+    def test_wifi_iface_skips_the_access_point(self):
+        with mock.patch.object(ds.os, "listdir", return_value=["ap0", "eth0", "wlan0"]), \
+                mock.patch.object(ds.os.path, "isdir", side_effect=lambda p: "eth0" not in p):
+            self.assertEqual(ds.wifi_iface(), "wlan0")
+
+    def test_network_action(self):
+        nc = types.SimpleNamespace(detect=lambda: {"stack": "netplan-networkd", "ap": {"supported": True}})
+        buf = io.StringIO()
+        with mock.patch.object(ds, "netcaps", nc), redirect_stdout(buf):
+            self.assertEqual(ds.main(["web", "network"]), 0)
+        self.assertEqual(json.loads(buf.getvalue())["stack"], "netplan-networkd")
+        buf = io.StringIO()
+        with mock.patch.object(ds, "netcaps", None), redirect_stdout(buf):
+            self.assertEqual(ds.main(["web", "network"]), 1)
+        self.assertIn("re-run setup", json.loads(buf.getvalue())["error"])
+
+    def test_sections_with_widgets(self):
+        net = next(g for g in ds.GROUPS if g["id"] == "network")
+        widgets = {s["id"]: s.get("widget") for s in net["sections"]}
+        self.assertEqual(widgets["netcaps"], "network-caps")
+        self.assertEqual(widgets["ap"], "ap-status")
 
 
 if __name__ == "__main__":

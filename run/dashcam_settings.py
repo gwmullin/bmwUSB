@@ -24,8 +24,10 @@ credentials, drive sizes, ...) are applied by setup, and a few (exFAT, root
 size) only when something is first created. Every option carries an "apply"
 tag saying which, and the web UI offers the matching action.
 
-Wi-Fi networks are managed through NetworkManager (or wpa_supplicant where
-NetworkManager isn't used) and Bluetooth devices through bluetoothctl.
+Saved Wi-Fi networks are kept wherever the board's network software keeps
+them (netcaps.py works out which): NetworkManager profiles, netplan (a file
+of their own, /etc/netplan/60-dashcam-usb-wifi.yaml), a wpa_supplicant config
+or iwd's network files. Bluetooth devices are managed through bluetoothctl.
 
 Usage (as root; cgi-bin/settings.sh runs it through sudo):
     dashcam_settings.py web ACTION        JSON in on stdin, JSON out on stdout
@@ -33,7 +35,7 @@ Usage (as root; cgi-bin/settings.sh runs it through sudo):
     dashcam_settings.py set KEY=VALUE...  change settings from the command line
 
 ACTION is one of get, set, wifi-scan, wifi-saved, wifi-add, wifi-remove,
-bt-scan, bt-pair, bt-remove, apply, version, update-check.
+network, bt-scan, bt-pair, bt-remove, apply, version, update-check.
 
 Environment (for development and tests):
     DASHCAM_SETTINGS_FILE      config file to use
@@ -58,6 +60,12 @@ import urllib.request
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+sys.path.insert(0, HERE)
+try:
+    import netcaps   # installed next to this script by setup
+except ImportError:
+    netcaps = None
 
 CONFIG_FILE = "/root/dashcam-usb_setup_variables.conf"
 OLD_CONFIG_FILE = "/root/teslausb_setup_variables.conf"
@@ -122,6 +130,10 @@ GROUPS = [
         "id": "network", "title": "Network",
         "help": "Wi-Fi the board joins to archive, its own access point, and its name on the network.",
         "sections": [
+            {"id": "netcaps", "title": "This board's network",
+             "help": "What the board runs its network with and what its Wi-Fi chip can do. Setup uses "
+                     "the same findings to decide how to build the access point.",
+             "fields": [], "widget": "network-caps"},
             {"id": "wifi", "title": "Wi-Fi",
              "help": "The network used for archiving. Saving a network here adds it to the board's "
                      "saved networks right away; it connects whenever the network is in range.",
@@ -140,7 +152,7 @@ GROUPS = [
                  F("AP_IP", "Access point IP address", apply="setup", placeholder="192.168.66.1",
                    pattern=r"^(\d{1,3}\.){3}\d{1,3}$",
                    help="Clients get x.x.x.10-254, so keep the AP's address out of that range."),
-             ]},
+             ], "widget": "ap-status"},
             {"id": "identity", "title": "Name and time",
              "fields": [
                  F("DASHCAM_USB_HOSTNAME", "Hostname", apply="setup", placeholder="dashcam-usb",
@@ -987,6 +999,7 @@ def web_get():
                  "mountpoint": mnt},
         "setup_running": setup_running(),
         "network_manager": has_network_manager(),
+        "wifi_backend": wifi_backend_summary(),
         "bluetooth": shutil.which("bluetoothctl") is not None,
     }
 
@@ -1247,9 +1260,10 @@ def nm_split(line):
 
 
 def wifi_iface():
+    """The Wi-Fi client interface (not the board's own access point, ap0)."""
     try:
         for n in sorted(os.listdir("/sys/class/net")):
-            if os.path.isdir(f"/sys/class/net/{n}/wireless"):
+            if n != "ap0" and os.path.isdir(f"/sys/class/net/{n}/wireless"):
                 return n
     except OSError:
         pass
@@ -1330,7 +1344,53 @@ def wifi_scan():
 
 
 WPA_CONF = "/etc/wpa_supplicant/wpa_supplicant.conf"
+WPA_HEADER = ["ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev", "update_config=1"]
+NETPLAN_WIFI_FILE = "/etc/netplan/60-dashcam-usb-wifi.yaml"
+IWD_DIR = "/var/lib/iwd"
 
+
+def wifi_backend():
+    """How this board keeps its saved Wi-Fi networks (see netcaps.py):
+    {"kind": networkmanager|netplan|wpa_supplicant|iwd|none, "store", "iface", ...}."""
+    if has_network_manager():
+        return {"kind": "networkmanager", "store": "NetworkManager", "iface": wifi_iface()}
+    if netcaps is None:
+        # an install from before netcaps.py: what this script always did
+        return {"kind": "wpa_supplicant", "store": WPA_CONF, "iface": wifi_iface(), "legacy": True}
+    b = netcaps.wifi_backend()
+    if b["kind"] == "wpa_supplicant" and b.get("legacy"):
+        b["store"] = WPA_CONF
+    elif b["kind"] == "netplan":
+        b["store"] = NETPLAN_WIFI_FILE
+    elif b["kind"] == "iwd":
+        b["store"] = IWD_DIR
+    return b
+
+
+def connected_ssid(iface):
+    if not iface or not shutil.which("iw"):
+        return None
+    r = subprocess.run(["iw", "dev", iface, "link"], capture_output=True, text=True, timeout=10)
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        s = line.strip()
+        if s.startswith("SSID:"):
+            return s[5:].strip()
+    return None
+
+
+def check_wifi_body(body):
+    ssid = body.get("ssid")
+    password = body.get("password") or ""
+    if not isinstance(ssid, str) or not ssid or len(ssid.encode()) > 32 or "\n" in ssid:
+        raise ValueError("a network name of 1-32 bytes is needed")
+    if not isinstance(password, str) or "\n" in password:
+        raise ValueError("bad password")
+    if password and not (8 <= len(password) <= 63 or re.fullmatch(r"[0-9a-fA-F]{64}", password)):
+        raise ValueError("Wi-Fi passwords are 8-63 characters")
+    return ssid, password
+
+
+# -- wpa_supplicant (dhcpcd, ifupdown, networkd with wpa_supplicant@IFACE) ----
 
 def wpa_networks(text):
     """[(start, end, ssid)] line ranges of the network={} blocks."""
@@ -1354,95 +1414,349 @@ def wpa_networks(text):
     return out
 
 
-def wifi_saved():
-    if has_network_manager():
-        out = subprocess.run(["nmcli", "-t", "-e", "yes", "-f", "NAME,UUID,TYPE,ACTIVE",
-                              "connection", "show"], capture_output=True, text=True,
-                             timeout=20).stdout
-        nets = []
-        for line in out.splitlines():
-            f = nm_split(line)
-            if len(f) < 4 or f[2] != "802-11-wireless":
+def wpa_reconfigure(iface):
+    argv = ["wpa_cli", "-i", iface, "reconfigure"] if iface else ["wpa_cli", "reconfigure"]
+    return subprocess.run(argv, capture_output=True, text=True, timeout=15)
+
+
+def wpa_saved(b):
+    current = connected_ssid(b.get("iface"))
+    return [{"id": ssid, "name": ssid, "ssid": ssid, "active": bool(current) and ssid == current,
+             "access_point": False}
+            for _, _, ssid in wpa_networks(read_text(b["store"]))]
+
+
+def wpa_add(b, ssid, password, hidden, notes):
+    lines = [f'\tssid="{ssid}"'] if ssid.isprintable() and '"' not in ssid \
+        else [f"\tssid={ssid.encode().hex()}"]
+    if password:
+        r = subprocess.run(["wpa_passphrase", ssid], input=password + "\n",
+                           capture_output=True, text=True, timeout=10)
+        psk = re.search(r"^\s*psk=([0-9a-f]{64})\s*$", r.stdout, re.M)
+        if not psk:
+            raise OSError("wpa_passphrase failed")
+        lines.append(f"\tpsk={psk[1]}")
+    else:
+        lines.append("\tkey_mgmt=NONE")
+    if hidden:
+        lines.append("\tscan_ssid=1")
+    path = b["store"]
+    with lock(), writable([path], notes):
+        text = read_text(path)
+        # the older access point setup (hostapd-dnsmasq) brings the Wi-Fi up
+        # through ifupdown's wpa-roam, which only knows networks tagged AP1
+        if 'id_str="AP1"' in text:
+            lines.append('\tid_str="AP1"')
+        cur = text.splitlines()
+        for start, end, s in reversed(wpa_networks(text)):
+            if s == ssid:
+                del cur[start:end + 1]
+        if not cur:
+            cur = list(WPA_HEADER)
+        cur += [""] + ["network={"] + lines + ["}"]
+        write_plain(path, "\n".join(cur) + "\n")
+    wpa_reconfigure(b.get("iface"))
+
+
+def wpa_remove(b, ssid, notes):
+    path = b["store"]
+    with lock(), writable([path], notes):
+        text = read_text(path)
+        cur = text.splitlines()
+        for start, end, s in reversed(wpa_networks(text)):
+            if s == ssid:
+                del cur[start:end + 1]
+        write_plain(path, "\n".join(cur) + "\n")
+    wpa_reconfigure(b.get("iface"))
+
+
+# -- netplan (with systemd-networkd) -----------------------------------------
+# Networks added here go into their own netplan file, written as JSON (which
+# netplan reads like any YAML). netplan merges it with the image's own files,
+# so networks from those stay where they are.
+
+def netplan_own(path):
+    text = read_text(path)
+    if not text.strip():
+        return {}
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        try:
+            import yaml
+            doc = yaml.safe_load(text)
+        except Exception:  # noqa: BLE001 - ImportError or a YAML error
+            raise OSError(f"{path} was changed by hand and can't be read here; edit it there") from None
+    return doc if isinstance(doc, dict) else {}
+
+
+def netplan_aps(doc, iface, create=False):
+    if create:
+        net = doc.setdefault("network", {})
+        net.setdefault("version", 2)
+        dev = net.setdefault("wifis", {}).setdefault(iface, {})
+        dev.setdefault("dhcp4", True)
+        return dev.setdefault("access-points", {})
+    dev = ((doc.get("network") or {}).get("wifis") or {}).get(iface) or {}
+    return dev.get("access-points") or {}
+
+
+def netplan_other_files(b):
+    own = os.path.realpath(b["store"])
+    d = os.path.dirname(b["store"])
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith((".yaml", ".yml")))
+    except OSError:
+        return []
+    return [p for p in (os.path.join(d, n) for n in names) if os.path.realpath(p) != own]
+
+
+def netplan_saved(b):
+    iface = b.get("iface")
+    current = connected_ssid(iface)
+    own = list(netplan_aps(netplan_own(b["store"]), iface))
+    # every netplan file's networks end up in the generated wpa_supplicant config
+    generated = [s for _, _, s in wpa_networks(read_text(b.get("generated") or f"/run/netplan/wpa-{iface}.conf"))]
+    out = []
+    for ssid in generated + [s for s in own if s not in generated]:
+        if any(n["ssid"] == ssid for n in out):
+            continue
+        out.append({"id": ssid, "name": ssid, "ssid": ssid, "active": bool(current) and ssid == current,
+                    "access_point": False})
+    return out
+
+
+def netplan_reload(iface, notes):
+    r = subprocess.run(["netplan", "generate"], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise OSError("netplan generate failed: " + (r.stderr.strip() or "no answer"))
+    # netplan's wpa_supplicant re-reads its config without dropping the
+    # connection; if it can't be reached, apply everything
+    if iface and wpa_reconfigure(iface).returncode == 0:
+        return
+    r = subprocess.run(["netplan", "apply"], capture_output=True, text=True, timeout=90)
+    if r.returncode != 0:
+        notes.append("Saved, but netplan apply failed: " + (r.stderr.strip() or "no answer"))
+
+
+def netplan_add(b, ssid, password, hidden, notes):
+    iface = b.get("iface")
+    path = b["store"]
+    with lock(), writable([path], notes):
+        doc = netplan_own(path)
+        ap = {}
+        if password:
+            ap["password"] = password
+        if hidden:
+            ap["hidden"] = True
+        netplan_aps(doc, iface, create=True)[ssid] = ap
+        write_plain(path, json.dumps(doc, indent=2) + "\n")
+    netplan_reload(iface, notes)
+
+
+def netplan_remove(b, ssid, notes):
+    iface = b.get("iface")
+    path = b["store"]
+    changed = []
+    with lock(), writable([path], notes):
+        doc = netplan_own(path)
+        aps = netplan_aps(doc, iface)
+        if ssid in aps:
+            del aps[ssid]
+            write_plain(path, json.dumps(doc, indent=2) + "\n")
+            changed.append(path)
+        for other in netplan_other_files(b):
+            text = read_text(other)
+            if ssid not in text:
                 continue
-            info = subprocess.run(["nmcli", "-t", "-g", "802-11-wireless.ssid,802-11-wireless.mode",
-                                   "connection", "show", f[1]], capture_output=True, text=True,
-                                  timeout=10).stdout.splitlines()
-            ssid = info[0] if info else f[0]
-            mode = info[1] if len(info) > 1 else ""
-            nets.append({"id": f[1], "name": f[0], "ssid": ssid, "active": f[3] == "yes",
-                         "access_point": mode == "ap"})
-        return nets
-    text = read_text(WPA_CONF)
-    return [{"id": ssid, "name": ssid, "ssid": ssid, "active": False, "access_point": False}
-            for _, _, ssid in wpa_networks(text)]
+            try:
+                import yaml
+            except ImportError:
+                raise ValueError(f"'{ssid}' is set in {other}; remove it there "
+                                 "(python3-yaml isn't installed to edit it from here)") from None
+            odoc = yaml.safe_load(text) or {}
+            found = False
+            for dev in ((odoc.get("network") or {}).get("wifis") or {}).values():
+                if isinstance(dev, dict) and ssid in (dev.get("access-points") or {}):
+                    del dev["access-points"][ssid]
+                    found = True
+            if found:
+                backup(other, text)
+                write_plain(other, yaml.safe_dump(odoc, default_flow_style=False, sort_keys=False))
+                changed.append(other)
+                notes.append(f"Removed '{ssid}' from {other} (a copy of the old file is in "
+                             f"{os.environ.get('DASHCAM_SETTINGS_BACKUPS', BACKUP_DIR) or 'nowhere'}).")
+    if not changed:
+        raise ValueError(f"'{ssid}' isn't in any netplan file this page can change")
+    netplan_reload(iface, notes)
+
+
+# -- iwd ----------------------------------------------------------------------
+# iwd keeps one file per network in /var/lib/iwd and notices changes itself.
+
+IWD_EXTS = (".psk", ".open", ".8021x")
+
+
+def iwd_name(ssid):
+    if re.fullmatch(r"[A-Za-z0-9 _-]+", ssid):
+        return ssid
+    return "=" + ssid.encode().hex()
+
+
+def iwd_files(d):
+    out = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for n in names:
+        base, ext = os.path.splitext(n)
+        if ext not in IWD_EXTS:
+            continue
+        if base.startswith("="):
+            try:
+                ssid = bytes.fromhex(base[1:]).decode()
+            except ValueError:
+                continue
+        else:
+            ssid = base
+        out.append((ssid, os.path.join(d, n)))
+    return out
+
+
+def iwd_saved(b):
+    current = connected_ssid(b.get("iface"))
+    seen, out = set(), []
+    for ssid, _ in iwd_files(b["store"]):
+        if ssid in seen:
+            continue
+        seen.add(ssid)
+        out.append({"id": ssid, "name": ssid, "ssid": ssid, "active": bool(current) and ssid == current,
+                    "access_point": False})
+    return out
+
+
+def iwd_add(b, ssid, password, hidden, notes):
+    d = b["store"]
+    with lock(), writable([d], notes):
+        for s, p in iwd_files(d):
+            if s == ssid:
+                os.unlink(p)
+        parts = []
+        if hidden:
+            parts.append("[Settings]\nHidden=true\n")
+        if password:
+            key = "PreSharedKey" if re.fullmatch(r"[0-9a-fA-F]{64}", password) else "Passphrase"
+            parts.append(f"[Security]\n{key}={password}\n")
+        os.makedirs(d, exist_ok=True)
+        write_plain(os.path.join(d, iwd_name(ssid) + (".psk" if password else ".open")),
+                    "\n".join(parts))
+
+
+def iwd_remove(b, ssid, notes):
+    d = b["store"]
+    with lock(), writable([d], notes):
+        for s, p in iwd_files(d):
+            if s == ssid:
+                os.unlink(p)
+
+
+# -- NetworkManager -----------------------------------------------------------
+
+def nm_saved():
+    out = subprocess.run(["nmcli", "-t", "-e", "yes", "-f", "NAME,UUID,TYPE,ACTIVE",
+                          "connection", "show"], capture_output=True, text=True,
+                         timeout=20).stdout
+    nets = []
+    for line in out.splitlines():
+        f = nm_split(line)
+        if len(f) < 4 or f[2] != "802-11-wireless":
+            continue
+        info = subprocess.run(["nmcli", "-t", "-g", "802-11-wireless.ssid,802-11-wireless.mode",
+                               "connection", "show", f[1]], capture_output=True, text=True,
+                              timeout=10).stdout.splitlines()
+        ssid = info[0] if info else f[0]
+        mode = info[1] if len(info) > 1 else ""
+        nets.append({"id": f[1], "name": f[0], "ssid": ssid, "active": f[3] == "yes",
+                     "access_point": mode == "ap"})
+    return nets
+
+
+def nm_add(ssid, password, hidden, connect, notes):
+    existing = [n for n in nm_saved() if n["ssid"] == ssid and not n["access_point"]]
+    # connection profiles live in /etc/NetworkManager/system-connections
+    with lock(), writable(["/etc/NetworkManager/system-connections"], notes):
+        if existing:
+            uuid = existing[0]["id"]
+            args = ["nmcli", "connection", "modify", uuid]
+        else:
+            uuid = None
+            args = ["nmcli", "connection", "add", "type", "wifi", "con-name", ssid,
+                    "ifname", "*", "ssid", ssid]
+        args += ["connection.autoconnect", "yes"]
+        if hidden is not None or not existing:
+            args += ["802-11-wireless.hidden", "yes" if hidden else "no"]
+        if password:
+            args += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise OSError(r.stderr.strip() or "nmcli failed")
+        if uuid is None:
+            m = re.search(r"\(([0-9a-fA-F-]{36})\)", r.stdout)
+            uuid = m[1] if m else None
+    if connect:
+        r = subprocess.run(["nmcli", "connection", "up", *(["uuid", uuid] if uuid else ["id", ssid])],
+                           capture_output=True, text=True, timeout=45)
+        if r.returncode != 0:
+            notes.append(f"Saved, but couldn't connect now: {r.stderr.strip() or 'no answer'}")
+
+
+def nm_remove(ident, notes):
+    with lock(), writable(["/etc/NetworkManager/system-connections"], notes):
+        r = subprocess.run(["nmcli", "connection", "delete", "uuid", ident],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise OSError(r.stderr.strip() or "nmcli failed")
+
+
+# -- dispatch -----------------------------------------------------------------
+
+def no_wifi_backend(b):
+    return OSError(b.get("reason") or "saved Wi-Fi networks can't be managed on this board")
+
+
+def wifi_saved(b=None):
+    b = b or wifi_backend()
+    kind = b["kind"]
+    if kind == "networkmanager":
+        return nm_saved()
+    if kind == "wpa_supplicant":
+        return wpa_saved(b)
+    if kind == "netplan":
+        return netplan_saved(b)
+    if kind == "iwd":
+        return iwd_saved(b)
+    return []
 
 
 def wifi_add(body):
-    ssid = body.get("ssid")
-    password = body.get("password") or ""
+    ssid, password = check_wifi_body(body)
     # None: leave an existing network's setting alone
     hidden = None if body.get("hidden") is None else bool(body.get("hidden"))
-    if not isinstance(ssid, str) or not ssid or len(ssid.encode()) > 32 or "\n" in ssid:
-        raise ValueError("a network name of 1-32 bytes is needed")
-    if not isinstance(password, str) or "\n" in password:
-        raise ValueError("bad password")
-    if password and not (8 <= len(password) <= 63 or re.fullmatch(r"[0-9a-fA-F]{64}", password)):
-        raise ValueError("Wi-Fi passwords are 8-63 characters")
     notes = []
-    if has_network_manager():
-        existing = [n for n in wifi_saved() if n["ssid"] == ssid and not n["access_point"]]
-        # connection profiles live in /etc/NetworkManager/system-connections
-        with lock(), writable(["/etc/NetworkManager/system-connections"], notes):
-            if existing:
-                uuid = existing[0]["id"]
-                args = ["nmcli", "connection", "modify", uuid]
-            else:
-                uuid = None
-                args = ["nmcli", "connection", "add", "type", "wifi", "con-name", ssid,
-                        "ifname", "*", "ssid", ssid]
-            args += ["connection.autoconnect", "yes"]
-            if hidden is not None or not existing:
-                args += ["802-11-wireless.hidden", "yes" if hidden else "no"]
-            if password:
-                args += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password]
-            r = subprocess.run(args, capture_output=True, text=True, timeout=30)
-            if r.returncode != 0:
-                raise OSError(r.stderr.strip() or "nmcli failed")
-            if uuid is None:
-                m = re.search(r"\(([0-9a-fA-F-]{36})\)", r.stdout)
-                uuid = m[1] if m else None
-        if body.get("connect"):
-            r = subprocess.run(["nmcli", "connection", "up", *(["uuid", uuid] if uuid else ["id", ssid])],
-                               capture_output=True, text=True, timeout=45)
-            if r.returncode != 0:
-                notes.append(f"Saved, but couldn't connect now: {r.stderr.strip() or 'no answer'}")
+    b = wifi_backend()
+    kind = b["kind"]
+    if kind == "networkmanager":
+        nm_add(ssid, password, hidden, body.get("connect"), notes)
+    elif kind == "wpa_supplicant":
+        wpa_add(b, ssid, password, hidden, notes)
+    elif kind == "netplan":
+        netplan_add(b, ssid, password, hidden, notes)
+    elif kind == "iwd":
+        iwd_add(b, ssid, password, hidden, notes)
     else:
-        lines = [f'\tssid="{ssid}"'] if ssid.isprintable() and '"' not in ssid \
-        else [f"\tssid={ssid.encode().hex()}"]
-        if password:
-            r = subprocess.run(["wpa_passphrase", ssid], input=password + "\n",
-                               capture_output=True, text=True, timeout=10)
-            psk = re.search(r"^\s*psk=([0-9a-f]{64})\s*$", r.stdout, re.M)
-            if not psk:
-                raise OSError("wpa_passphrase failed")
-            lines.append(f"\tpsk={psk[1]}")
-        else:
-            lines.append("\tkey_mgmt=NONE")
-        if hidden:
-            lines.append("\tscan_ssid=1")
-        block = ["network={"] + lines + ["}"]
-        with lock(), writable([WPA_CONF], notes):
-            text = read_text(WPA_CONF)
-            cur = text.splitlines()
-            for start, end, s in reversed(wpa_networks(text)):
-                if s == ssid:
-                    del cur[start:end + 1]
-            if not cur:
-                cur = ["ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev", "update_config=1"]
-            cur += [""] + block
-            write_plain(WPA_CONF, "\n".join(cur) + "\n")
-        subprocess.run(["wpa_cli", "reconfigure"], capture_output=True, timeout=15)
-    return {"ok": True, "notes": notes, "saved": wifi_saved()}
+        raise no_wifi_backend(b)
+    return {"ok": True, "notes": notes, "saved": wifi_saved(b)}
 
 
 def write_plain(path, text):
@@ -1461,27 +1775,39 @@ def wifi_remove(body):
     if not isinstance(ident, str) or not ident:
         raise ValueError("which network?")
     notes = []
-    saved = [n for n in wifi_saved() if n["id"] == ident]
+    b = wifi_backend()
+    saved = [n for n in wifi_saved(b) if n["id"] == ident]
     if not saved:
         raise ValueError("no such saved network")
     if saved[0]["access_point"]:
         raise ValueError("that's the board's own access point; change it under Access point")
-    if has_network_manager():
-        with lock(), writable(["/etc/NetworkManager/system-connections"], notes):
-            r = subprocess.run(["nmcli", "connection", "delete", "uuid", ident],
-                               capture_output=True, text=True, timeout=30)
-            if r.returncode != 0:
-                raise OSError(r.stderr.strip() or "nmcli failed")
+    kind = b["kind"]
+    if kind == "networkmanager":
+        nm_remove(ident, notes)
+    elif kind == "wpa_supplicant":
+        wpa_remove(b, ident, notes)
+    elif kind == "netplan":
+        netplan_remove(b, ident, notes)
+    elif kind == "iwd":
+        iwd_remove(b, ident, notes)
     else:
-        with lock(), writable([WPA_CONF], notes):
-            text = read_text(WPA_CONF)
-            cur = text.splitlines()
-            for start, end, s in reversed(wpa_networks(text)):
-                if s == ident:
-                    del cur[start:end + 1]
-            write_plain(WPA_CONF, "\n".join(cur) + "\n")
-        subprocess.run(["wpa_cli", "reconfigure"], capture_output=True, timeout=15)
-    return {"ok": True, "notes": notes, "saved": wifi_saved()}
+        raise no_wifi_backend(b)
+    return {"ok": True, "notes": notes, "saved": wifi_saved(b)}
+
+
+def wifi_backend_summary():
+    try:
+        b = wifi_backend()
+    except (OSError, subprocess.SubprocessError) as e:
+        return {"kind": "none", "store": None, "reason": str(e)}
+    return {k: b.get(k) for k in ("kind", "store", "reason", "stack", "iface")}
+
+
+def network_info():
+    """What the Settings › Network panel shows: netcaps' findings."""
+    if netcaps is None:
+        raise OSError("netcaps.py isn't installed; re-run setup")
+    return netcaps.detect()
 
 
 # ---------------------------------------------------------------------------
@@ -1567,6 +1893,8 @@ def cmd_web(args):
             out = wifi_add(read_body())
         elif a == "wifi-remove":
             out = wifi_remove(read_body())
+        elif a == "network":
+            out = network_info()
         elif a == "bt-scan":
             out = {"devices": bt_scan(args.seconds)}
         elif a == "bt-pair":
@@ -1624,7 +1952,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("web", help="JSON interface for cgi-bin/settings.sh")
     p.add_argument("action", choices=["get", "set", "wifi-scan", "wifi-saved", "wifi-add",
-                                      "wifi-remove", "bt-scan", "bt-pair", "bt-remove", "apply",
+                                      "wifi-remove", "network", "bt-scan", "bt-pair", "bt-remove", "apply",
                                       "version", "update-check"])
     p.add_argument("--seconds", type=float, default=8, help="Bluetooth scan time")
     p.set_defaults(func=cmd_web)

@@ -287,6 +287,7 @@ function get_common_scripts () {
   setup_progress "Downloading common runtime scripts."
   copy_script run/remountfs_rw /root/bin
   copy_script run/dashcam_settings.py /root/bin
+  copy_script run/netcaps.py /root/bin
   copy_script run/make_snapshot.sh /root/bin
   copy_script run/bmwlog.sh /root/bin
   copy_script run/release_snapshot.sh /root/bin
@@ -1071,11 +1072,12 @@ then
   /tmp/configure-samba.sh
 fi
 
-if [ -n "${AP_SSID:+x}" ]
-then
-  copy_script setup/pi/configure-ap.sh /tmp
-  /tmp/configure-ap.sh
-fi
+# configure-ap.sh also takes down an access point set up earlier when
+# AP_SSID has been cleared, so it runs either way
+copy_script run/netcaps.py /root/bin
+copy_script run/dashcam-usb-ap /root/bin
+copy_script setup/pi/configure-ap.sh /tmp
+AP_SSID="${AP_SSID:-}" /tmp/configure-ap.sh
 
 copy_script setup/pi/configure-automount.sh /tmp
 /tmp/configure-automount.sh

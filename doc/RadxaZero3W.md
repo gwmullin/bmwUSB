@@ -67,7 +67,16 @@ checkout. The root filesystem is read-only after setup, which is why
 `doctor` should report `accel: rkmpp` and a benchmark speed above 1x
 realtime.
 
-## 5. Verify
+## 5. Wi-Fi and the access point
+
+Armbian runs its network with netplan and systemd-networkd, not
+NetworkManager. Setup recognizes this. With `AP_SSID` and `AP_PASS` set, it
+builds the access point with hostapd on `ap0`, and the web UI keeps saved
+Wi-Fi networks in `/etc/netplan/60-dashcam-usb-wifi.yaml`. Settings › Network
+shows what was found, and whether the access point is running. See
+[Networking.md](Networking.md).
+
+## 6. Verify
 
 * Plug the board into the car, record something, and check that
   `/mutable/TeslaCam/BMWClips/<type>/<date>/` appears after the next

@@ -53,7 +53,7 @@ Each setting has a badge saying how it is applied:
 
 | Badge | Meaning |
 |---|---|
-| Applied right away | Done when you save (Wi-Fi networks). |
+| Applied right away | Done when you save (Wi-Fi networks, kept where the board's network software expects them: see [Networking.md](Networking.md)). |
 | Service restart | Read by archiveloop when it starts. After saving, click **Restart service now**. |
 | Needs setup | Applied by setup (access point, sharing, archive server details, drive sizes, ...). Click **Re-run setup**. |
 | When created | Only used when something is first created (exFAT for new drives, growing the root partition). |
@@ -115,12 +115,13 @@ installs when archiving and telemetry are configured.
 
 ```
 python3 tests/test_dashcam_settings.py
+python3 tests/test_netcaps.py
 node --test tests/test_webui_settings.mjs
 node --test tests/test_webui_update.mjs
 ```
 
 The Python tests cover reading and editing the file (checked against bash
 itself), validation, saving and backups, remounting, the restart and setup
-actions, Wi-Fi with NetworkManager and with wpa_supplicant, Bluetooth, and
+actions, Wi-Fi with NetworkManager, netplan, wpa_supplicant and iwd, Bluetooth, and
 `settings.sh`. They use temporary files and fake `nmcli`, `bluetoothctl`,
 `systemctl` and `mount`, so they run anywhere.

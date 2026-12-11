@@ -29,6 +29,7 @@ used only when configured.
 | [Board stats](doc/BoardStats.md) | The board's own CPU, temperature, video encoder, disk (iostat) and memory figures, live and for the last week, on the web UI's Board tab |
 | [Vehicle telemetry](doc/Telemetry.md) | Recording OBD-II data (speed, RPM, throttle, ...) from a Bluetooth dongle alongside the recordings, with an overlay and optional burn-in |
 | [Installing on a Radxa Zero 3W](doc/RadxaZero3W.md) | Generic installer, pointing setup at this fork, building ffmpeg-rockchip |
+| [Wi-Fi and the access point](doc/Networking.md) | Which network software each board runs (NetworkManager, netplan, networkd, dhcpcd, ...) and how Wi-Fi and the access point are set up on each |
 | [Development](doc/Development.md) | Repo layout, tests, trying changes on the board |
 | [Code review notes](doc/CodeReview.md) | Known issues and suggested fixes |
 | [One-step setup](doc/OneStepSetup.md) | Flashing an image and the config file |

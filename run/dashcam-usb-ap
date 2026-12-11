@@ -1,0 +1,187 @@
+#!/bin/bash -eu
+#
+# The board's own Wi-Fi access point on boards where systemd-networkd runs the
+# network (netplan or plain networkd). dashcam-usb-ap.service runs it; setup
+# (configure-ap.sh) writes that unit, the hostapd settings in
+# /etc/hostapd/dashcam-usb-ap.conf and the access point's address and DHCP
+# server in /etc/systemd/network/05-dashcam-usb-ap.network.
+#
+#   dashcam-usb-ap start [WLAN]   add ap0 to WLAN, pick a channel, start hostapd
+#   dashcam-usb-ap stop           remove ap0
+#
+# The channel follows the network WLAN is connected to, so the radio stays on
+# one channel (chips that can only use one need that, and the others are
+# faster that way). With no connection, or on a 5 GHz channel an access point
+# can't use (radar channels, or no regulatory country set), it uses channel 6.
+# AP_CHANNEL in /etc/default/dashcam-usb-ap overrides that ("6", "36", ...).
+
+readonly AP=ap0
+readonly CONF=/etc/hostapd/dashcam-usb-ap.conf
+readonly RUNDIR=/run/dashcam-usb-ap
+readonly PIDFILE=$RUNDIR/hostapd.pid
+
+function log () {
+  echo "dashcam-usb-ap: $*"
+}
+
+function wifi_iface () {
+  local n
+  for n in /sys/class/net/*/wireless
+  do
+    n=${n%/wireless}
+    n=${n##*/}
+    if [ "$n" != "$AP" ] && [ "$n" != "*" ]
+    then
+      echo "$n"
+      return 0
+    fi
+  done
+  return 1
+}
+
+function link_freq () {
+  iw dev "$1" link 2> /dev/null | sed -n 's/^[[:space:]]*freq:[[:space:]]*\([0-9]*\).*/\1/p' | head -n 1
+}
+
+function reg_country () {
+  iw reg get 2> /dev/null | sed -n 's/^country \([A-Z][A-Z]\):.*/\1/p' | head -n 1
+}
+
+# 5 GHz channels an access point can use without radar detection
+function usable_5ghz () {
+  local c=$1
+  { [ "$c" -ge 36 ] && [ "$c" -le 48 ]; } || { [ "$c" -ge 149 ] && [ "$c" -le 165 ]; }
+}
+
+# prints "hw_mode channel"
+function choose_channel () {
+  local wlan=$1 freq country chan
+  country=$(reg_country)
+  if [[ "${AP_CHANNEL:-}" =~ ^[0-9]+$ ]]
+  then
+    if [ "$AP_CHANNEL" -le 14 ]
+    then
+      echo "g $AP_CHANNEL"
+    else
+      echo "a $AP_CHANNEL"
+    fi
+    return
+  fi
+  freq=$(link_freq "$wlan")
+  if [ -z "$freq" ]
+  then
+    echo "g 6"
+  elif [ "$freq" -eq 2484 ]
+  then
+    echo "g 14"
+  elif [ "$freq" -ge 2412 ] && [ "$freq" -le 2472 ]
+  then
+    echo "g $(( (freq - 2407) / 5 ))"
+  elif [ "$freq" -ge 5000 ] && [ "$freq" -le 5900 ]
+  then
+    chan=$(( (freq - 5000) / 5 ))
+    if [ -n "$country" ] && usable_5ghz "$chan"
+    then
+      echo "a $chan"
+    else
+      log "the Wi-Fi connection is on 5 GHz channel $chan, which the access point can't use; using channel 6" >&2
+      echo "g 6"
+    fi
+  else
+    echo "g 6"
+  fi
+}
+
+function write_conf () {
+  local mode=$1 chan=$2 country
+  country=$(reg_country)
+  (
+    umask 077
+    {
+      cat "$CONF"
+      echo "interface=$AP"
+      echo "hw_mode=$mode"
+      echo "channel=$chan"
+      echo "ieee80211n=1"
+      echo "wmm_enabled=1"
+      if [ -n "$country" ]
+      then
+        echo "country_code=$country"
+      fi
+    } > "$RUNDIR/hostapd.conf"
+  )
+}
+
+function add_ap () {
+  local wlan=$1 mac first
+  if ! iw dev "$AP" info &> /dev/null
+  then
+    iw dev "$wlan" interface add "$AP" type __ap
+    # a locally administered variant of the Wi-Fi interface's address, so
+    # the two don't share one
+    mac=$(cat "/sys/class/net/$wlan/address")
+    first=$(( 0x${mac%%:*} | 0x02 ))
+    ip link set dev "$AP" address "$(printf '%02x' "$first"):${mac#*:}" 2> /dev/null || true
+  fi
+  # both interfaces share the radio: don't let one doze because the other is idle
+  iw dev "$wlan" set power_save off 2> /dev/null || true
+  iw dev "$AP" set power_save off 2> /dev/null || true
+}
+
+function start () {
+  local wlan=${1:-} mode chan
+  [ -n "$wlan" ] || wlan=$(wifi_iface) || { log "no Wi-Fi interface"; exit 1; }
+  if [ ! -r "$CONF" ]
+  then
+    log "$CONF is missing; re-run setup"
+    exit 1
+  fi
+  mkdir -p "$RUNDIR"
+
+  # give the Wi-Fi connection a moment to come up, so the access point can
+  # use its channel
+  for _ in $(seq 15)
+  do
+    if [ -n "$(link_freq "$wlan")" ]
+    then
+      break
+    fi
+    sleep 1
+  done
+
+  add_ap "$wlan"
+  read -r mode chan < <(choose_channel "$wlan")
+  write_conf "$mode" "$chan"
+  rm -f "$PIDFILE"
+  log "starting on $AP, channel $chan"
+  if hostapd -B -P "$PIDFILE" "$RUNDIR/hostapd.conf"
+  then
+    return 0
+  fi
+  if [ "$chan" != 6 ]
+  then
+    # e.g. a 5 GHz channel the driver won't allow for an access point
+    log "hostapd couldn't start on channel $chan; trying channel 6"
+    write_conf g 6
+    hostapd -B -P "$PIDFILE" "$RUNDIR/hostapd.conf" && return 0
+  fi
+  log "hostapd couldn't start"
+  exit 1
+}
+
+function stop () {
+  iw dev "$AP" del 2> /dev/null || true
+}
+
+case "${1:-}" in
+  start)
+    start "${2:-}"
+    ;;
+  stop)
+    stop
+    ;;
+  *)
+    echo "usage: $0 start [WLAN] | stop" >&2
+    exit 2
+    ;;
+esac

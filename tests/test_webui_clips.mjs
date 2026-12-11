@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   buildClipCatalog,
   parseBmwRecordings,
+  parseCompositeLayout,
   parseLegacyVideoList,
 } from '../www/html/js/clips.js';
 
@@ -24,6 +25,7 @@ test('parseBmwRecordings handles multi-cam, skewed offsets, and paired composite
       duration: 15,
       composite: 'BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4',
       composite_uploaded: true,
+      composite_layout: ['Front', 'Rear', null, 'Right'],
     },
     {
       stamp: '2026-10-06_18-45-00',
@@ -49,6 +51,7 @@ test('parseBmwRecordings handles multi-cam, skewed offsets, and paired composite
     manual.composedUrl,
     'BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4'
   );
+  assert.deepEqual(manual.compositeLayout, ['front', 'back', null, 'right']);
   assert.equal(manual.segments[0].durationMs, 15000);
   assert.equal(manual.segments[0].angles.back.startOffsetSec, 1);
   assert.equal(
@@ -58,6 +61,7 @@ test('parseBmwRecordings handles multi-cam, skewed offsets, and paired composite
 
   const orphan = seqs[1];
   assert.equal(orphan.hasRaw, false);
+  assert.equal(orphan.compositeLayout, null);
   assert.equal(orphan.composedUrl, 'BMWComposed/Parking/2026-10-06/2026-10-06_18-45-00_Parking_Composite.mp4');
   assert.equal(orphan.segments[0].durationMs, 12000);
 });
@@ -114,4 +118,13 @@ test('parseLegacyVideoList detects pillar views', () => {
   );
   assert.equal(legacySequences.length, 1);
   assert.ok(legacySequences[0].segments[0].angles.left_pillar);
+});
+
+test('parseCompositeLayout accepts only shapes the compositor makes', () => {
+  assert.deepEqual(parseCompositeLayout(['Front', 'Rear']), ['front', 'back']);
+  assert.deepEqual(parseCompositeLayout(['Left']), ['left']);
+  assert.equal(parseCompositeLayout(['Front', 'Rear', 'Left']), null);
+  assert.equal(parseCompositeLayout([null, null]), null);
+  assert.equal(parseCompositeLayout(['Sky', 'Moon']), null);
+  assert.equal(parseCompositeLayout(undefined), null);
 });

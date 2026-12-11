@@ -195,14 +195,36 @@ class InspectTest(unittest.TestCase):
 
 class WebListTest(unittest.TestCase):
     @staticmethod
-    def mp4(seconds):
-        """Smallest file inspect_mp4 accepts as complete: ftyp, mdat, moov/mvhd."""
+    def mp4(seconds, comment=None):
+        """Smallest file inspect_mp4 accepts as complete: ftyp, mdat, moov/mvhd
+        (plus the comment metadata ffmpeg writes, if given)."""
         import struct
 
         def box(typ, payload):
             return struct.pack(">I4s", 8 + len(payload), typ) + payload
         mvhd = box(b"mvhd", b"\0" * 12 + struct.pack(">II", 1000, int(seconds * 1000)) + b"\0" * 80)
-        return box(b"ftyp", b"isom" + b"\0" * 8) + box(b"mdat", b"x" * 16) + box(b"moov", mvhd)
+        udta = b""
+        if comment:
+            data = box(b"data", b"\0\0\0\1\0\0\0\0" + comment.encode())
+            udta = box(b"udta", box(b"meta", b"\0" * 4 + box(b"ilst", box(b"\xa9cmt", data))))
+        return box(b"ftyp", b"isom" + b"\0" * 8) + box(b"mdat", b"x" * 16) + box(b"moov", mvhd + udta)
+
+    def test_read_composite_layout(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.mp4")
+            for comment, want in (
+                    ("Dashcam USB composite; cameras=Front,Rear,Right; layout=Front,Rear,Left,Right",
+                     ["Front", "Rear", None, "Right"]),
+                    ("Dashcam USB composite; cameras=Rear,Front; layout=Front,Rear; burnin=speed,rpm",
+                     ["Front", "Rear"]),
+                    ("Dashcam USB composite; cameras=Front; layout=Front", ["Front"]),
+                    ("Dashcam USB composite; cameras=Front,Rear,Left; layout=Front,Rear,Left", None),
+                    ("something else", None),
+                    (None, None)):
+                with open(path, "wb") as f:
+                    f.write(self.mp4(10, comment))
+                self.assertEqual(bmwcam.read_composite_layout(path), want, comment)
+            self.assertIsNone(bmwcam.read_composite_layout(os.path.join(d, "missing.mp4")))
 
     def test_weblist(self):
         import io
@@ -226,7 +248,7 @@ class WebListTest(unittest.TestCase):
             open(os.path.join(comp, "2026-10-07_08-27-18_Manual_Composite.mp4"), "w").close()
             # composite whose raw clips have been deleted
             with open(os.path.join(comp, "2026-10-06_10-00-00_Manual_Composite.mp4"), "wb") as f:
-                f.write(self.mp4(90))
+                f.write(self.mp4(90, "Dashcam USB composite; cameras=Front,Rear; layout=Rear,Front"))
             with open(os.path.join(composed, ".uploaded"), "w") as f:
                 f.write("BMWComposed/Manual/2026-10-07/2026-10-06_10-00-00_Manual_Composite.mp4\n")
             cache = os.path.join(d, "cache.json")
@@ -240,12 +262,16 @@ class WebListTest(unittest.TestCase):
                 orphan, r = recs
                 self.assertEqual((orphan["stamp"], orphan["cameras"], orphan["duration"], orphan["composite_uploaded"]),
                                  ("2026-10-06_10-00-00", [], 90.0, True))
+                self.assertEqual(orphan["composite_layout"], ["Rear", "Front"])     # from the file
                 self.assertEqual((r["stamp"], r["type"], r["cameras"]), ("2026-10-07_08-27-18", "Manual", ["Front", "Rear"]))
                 self.assertEqual(r["files"]["Rear"], "BMWClips/Manual/2026-10-07/2026-10-07_08-27-19_Manual_Camera_Rear.mp4")
                 self.assertEqual(r["duration"], 31.0)      # Rear starts 1 s late and runs 30 s
                 self.assertEqual(r["composite"], "BMWComposed/Manual/2026-10-07/2026-10-07_08-27-18_Manual_Composite.mp4")
                 self.assertFalse(r["composite_uploaded"])
-            self.assertEqual(len(json.load(open(cache))), 3)
+                # no note in the (empty) file: worked out from the cameras
+                self.assertEqual(r["composite_layout"], ["Front", "Rear"])
+            # 3 durations and both composites' layouts
+            self.assertEqual(len(json.load(open(cache))), 5)
 
     def _weblist(self, *argv):
         import io

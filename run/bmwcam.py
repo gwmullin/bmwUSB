@@ -639,6 +639,49 @@ def fit(iw, ih, tw, th):
     return _even(iw * s), _even(ih * s)
 
 
+def composite_slots(cams):
+    """Camera names in the composite's tile order, row by row: a 2x2 grid of
+    BMW_COMPOSE_LAYOUT when there are 3 or 4 cameras (a missing camera's tile
+    is black), otherwise the cameras side by side."""
+    rows = parse_layout()
+    if len(cams) >= 3:
+        return [c for row in rows for c in row]
+    return [c for row in rows for c in row if c in cams]
+
+
+COMPOSITE_COMMENT_RE = re.compile(rb"Dashcam USB composite;[ -~]*")
+
+
+def read_composite_layout(path, max_moov=16 * 1024 * 1024):
+    """The tile order build_command noted in a composite's comment metadata:
+    camera names row by row, None for a black tile.  None if the file has no
+    such note (or isn't readable)."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            def read_at(off, n):
+                f.seek(off)
+                return f.read(n)
+            for typ, off, bsize, hlen, flags in iter_boxes(read_at, 0, size):
+                if typ != b"moov":
+                    continue
+                if flags & {"truncated", "corrupt"} or bsize > max_moov:
+                    return None
+                m = COMPOSITE_COMMENT_RE.search(read_at(off, bsize))
+                if not m:
+                    return None
+                note = m.group().decode("ascii")
+                fields = dict(part.strip().split("=", 1) for part in note.split(";") if "=" in part)
+                slots = [c for c in fields.get("layout", "").split(",") if c]
+                cams = set(c for c in fields.get("cameras", "").split(",") if c)
+                if len(slots) not in (1, 2, 4):
+                    return None
+                return [c if c in cams else None for c in slots]
+    except (OSError, ValueError, struct.error):
+        return None
+    return None
+
+
 def build_command(clipset, infos, out_path, accel, live=False, burnin=None):
     """Return the ffmpeg argv for one ClipSet.  infos: camera -> ffprobe().
 
@@ -650,11 +693,7 @@ def build_command(clipset, infos, out_path, accel, live=False, burnin=None):
     burnin: (ass_path, keys) to draw telemetry values over the composite
     (see bmwobd.burnin_ass); the keys are noted in the comment metadata."""
     cams = clipset.cameras
-    rows = parse_layout()
-    if len(cams) >= 3:
-        slots = [c for row in rows for c in row]          # 2x2, blanks for missing
-    else:
-        slots = [c for row in rows for c in row if c in cams]
+    slots = composite_slots(cams)
     tw, th = tile_size(list(infos.values()))
     first = infos[cams[0]]
     fps = float(env("BMW_COMPOSE_FPS", "0")) or round(first["fps"] or 30, 3)
@@ -1794,19 +1833,23 @@ def _weblist_build(args):
     cache = _cached_durations(args.cache) if args.cache else {}
     new_cache = {}
 
-    def duration(path):
+    def identity(path):
         # A file in a snapshot never changes, so its link target is enough to
-        # identify it and a cached duration needs no stat (which would mount
+        # identify it and a cached value needs no stat (which would mount
         # the snapshot).
         target = _clip_link_target(path)
         if target and SNAPSHOT_LINK_RE.match(target):
-            key = "snap:" + target
-        else:
-            try:
-                st = os.stat(path)
-            except OSError:
-                return None
-            key = f"{os.path.realpath(path)}:{st.st_size}:{int(st.st_mtime)}"
+            return "snap:" + target
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return f"{os.path.realpath(path)}:{st.st_size}:{int(st.st_mtime)}"
+
+    def duration(path):
+        key = identity(path)
+        if key is None:
+            return None
         if key in cache:
             d = cache[key]
         else:
@@ -1817,6 +1860,22 @@ def _weblist_build(args):
                 d = None
         new_cache[key] = d
         return d
+
+    def layout(path, cameras):
+        """Tile order of a composite, for zooming to one camera in the
+        viewer: read from the file, else worked out from the cameras."""
+        key = identity(path)
+        slots = None
+        if key is not None:
+            key = "layout:" + key
+            slots = cache[key] if key in cache else read_composite_layout(path)
+            new_cache[key] = slots
+        if slots is None and cameras:
+            try:
+                slots = [c if c in cameras else None for c in composite_slots(cameras)]
+            except ValueError:
+                slots = None
+        return slots
 
     uploaded = read_uploaded(os.path.join(args.composed_root, ".uploaded"))
     recordings = []
@@ -1840,6 +1899,8 @@ def _weblist_build(args):
             "durations": durations,
             "duration": round(total, 3) if total else None,
             "composite": composite if have_composite else None,
+            "composite_layout": (layout(os.path.join(args.composed_root, composite), s.cameras)
+                                 if have_composite else None),
             "composite_uploaded": have_composite and composite in uploaded,
             "telemetry": telemetry if os.path.isfile(os.path.join(args.composed_root, telemetry)) else None,
         })
@@ -1862,6 +1923,7 @@ def _weblist_build(args):
                         "durations": {},
                         "duration": duration(os.path.join(dirpath, name)),
                         "composite": rel,
+                        "composite_layout": layout(os.path.join(dirpath, name), []),
                         "composite_uploaded": rel in uploaded,
                         "telemetry": (telemetry_relpath(rel) if os.path.isfile(
                             os.path.join(args.composed_root, telemetry_relpath(rel))) else None),

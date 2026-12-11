@@ -1,6 +1,14 @@
 import { fetchJson, fetchText, formatDateHeading, formatDurationMs } from './api.js';
 import { buildClipCatalog, CATEGORY_META, encodePath } from './clips.js';
 import { TelemetryOverlay } from './telemetry.js';
+import {
+  compositeGrid,
+  guessCompositeTiles,
+  tileAt,
+  tileRect,
+  MAX_SCALE,
+  TileZoom,
+} from './zoom.js';
 
 const ALL_ROLES = ['front', 'back', 'left', 'right', 'left_pillar', 'right_pillar'];
 const ROLE_LABELS = {
@@ -13,6 +21,43 @@ const ROLE_LABELS = {
 };
 
 const MIRRORABLE_ROLES = new Set(['back', 'left', 'right']);
+
+const RATES = [0.25, 0.5, 1, 1.5, 2, 4];
+const FRAME_MS = 1000 / 30;
+const ZOOM_STEP = 1.5;
+
+// Names for the tiles of a composite with no layout note (row by row).
+const GUESSED_TILE_LABELS = {
+  1: ['Composite'],
+  2: ['Left side', 'Right side'],
+  4: ['Top left', 'Top right', 'Bottom left', 'Bottom right'],
+};
+
+// The composite's tiles as [{ index, role, label }], blank tiles left out.
+// layout: roles row by row (null for a black tile) as clips.js gives it, or
+// null to guess the grid from the picture's shape.
+export function compositeTiles(layout, mediaW, mediaH) {
+  if (Array.isArray(layout) && layout.length > 0) {
+    return {
+      grid: compositeGrid(layout.length),
+      tiles: layout
+        .map((role, index) => ({ index, role, label: role ? ROLE_LABELS[role] || role : null }))
+        .filter((t) => t.role),
+    };
+  }
+  const n = guessCompositeTiles(mediaW, mediaH);
+  return {
+    grid: compositeGrid(n),
+    tiles: GUESSED_TILE_LABELS[n].map((label, index) => ({ index, role: null, label })),
+  };
+}
+
+function isTypingTarget(el) {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
 
 export class ViewerController {
   constructor(root, { onCatalogLoaded } = {}) {
@@ -29,6 +74,10 @@ export class ViewerController {
     this.mirrored = localStorage.getItem('dashcam_mirror') === 'true';
     this.muted = localStorage.getItem('dashcam_muted') !== 'false';
     this.playbackRate = Number(localStorage.getItem('dashcam_rate') || '1') || 1;
+    if (!RATES.includes(this.playbackRate)) this.playbackRate = 1;
+    this.compositeFocus = null; // tile index of the composite zoomed to
+    this.lastZoomRole = null;
+    this.fullscreenSolo = false; // solo was set by a tile's full screen button
     this.sortOrder = localStorage.getItem('dashcam_sort') || 'newest';
     this.activeCategory = 'all';
     this.searchQuery = '';
@@ -67,29 +116,46 @@ export class ViewerController {
     this.modeRawBtn = q('#modeRawBtn');
     this.modeComposedBtn = q('#modeComposedBtn');
     this.downloadComposedLink = q('#downloadComposedLink');
-    this.soloResetBtn = q('#soloResetBtn');
+    this.cameraPickerEl = q('#cameraPicker');
     this.mapBtn = q('#clipMapBtn');
+    this.stageColEl = q('.viewer-stage-col');
 
     this.layoutSelect = q('#layoutSelect');
     this.mirrorBtn = q('#mirrorToggleBtn');
     this.muteBtn = q('#muteToggleBtn');
-    this.rateBtn = q('#rateToggleBtn');
+    this.rateSelect = q('#rateSelect');
+    this.zoomInBtn = q('#zoomInBtn');
+    this.zoomOutBtn = q('#zoomOutBtn');
+    this.zoomResetBtn = q('#zoomResetBtn');
+    this.fullscreenBtn = q('#fullscreenBtn');
 
     this.playPauseBtn = q('#playPauseBtn');
     this.skipBackBtn = q('#skipBackBtn');
     this.skipFwdBtn = q('#skipFwdBtn');
     this.sliderEl = q('#timelineSlider');
+    this.sliderWrapEl = q('#timelineWrap');
+    this.sliderHoverEl = q('#timelineHover');
     this.ticksEl = q('#timelineTicks');
     this.timeNowEl = q('#timeCurrent');
     this.timeTotalEl = q('#timeTotal');
 
     this.tiles = {};
     this.videos = {};
+    this.labels = {};
+    this.zooms = {};
+    this.zoomBadges = {};
     for (const role of ALL_ROLES) {
       const tile = q(`.cam-tile[data-role="${role}"]`);
       this.tiles[role] = tile;
       this.videos[role] = tile ? tile.querySelector('video') : null;
+      if (!tile) continue;
+      this.labels[role] = tile.querySelector('.cam-label');
+      this.buildTileControls(role, tile);
     }
+    this.compositeLabelsEl = document.createElement('div');
+    this.compositeLabelsEl.className = 'composite-labels';
+    this.compositeLabelsEl.hidden = true;
+    this.tiles.front?.append(this.compositeLabelsEl);
 
     this.telemetry = new TelemetryOverlay(this.stageEl, q('#telemetryToggleBtn'));
     this.telemetryFrame = null;
@@ -126,7 +192,6 @@ export class ViewerController {
     this.modeRawBtn.addEventListener('click', () => this.setPlaybackMode('raw'));
     this.modeComposedBtn.addEventListener('click', () => this.setPlaybackMode('composed'));
 
-    this.soloResetBtn.addEventListener('click', () => this.setSoloRole(null));
     this.mapBtn.addEventListener('click', () => this.openMapDialog());
 
     this.layoutSelect.value = this.layoutMode;
@@ -148,14 +213,6 @@ export class ViewerController {
       this.applyAudioState();
     });
 
-    this.rateBtn.addEventListener('click', () => {
-      const rates = [1, 1.5, 2, 0.5];
-      const next = rates[(rates.indexOf(this.playbackRate) + 1) % rates.length];
-      this.playbackRate = next;
-      localStorage.setItem('dashcam_rate', String(next));
-      this.applyPlaybackRate();
-    });
-
     this.playPauseBtn.addEventListener('click', () => this.togglePlay());
     this.skipBackBtn.addEventListener('click', () => this.seekRelative(-10000));
     this.skipFwdBtn.addEventListener('click', () => this.seekRelative(10000));
@@ -164,32 +221,471 @@ export class ViewerController {
       this.seekToMs(Number(this.sliderEl.value));
     });
 
-    for (const role of ALL_ROLES) {
-      const tile = this.tiles[role];
-      if (!tile) continue;
-      tile.addEventListener('click', (e) => {
-        if (e.target.closest('.tile-fs-btn')) return;
-        if (this.playbackMode === 'composed') return;
-        const activeCount = this.activeTileCount();
-        if (activeCount <= 1 && this.soloRole === null) return;
-        this.setSoloRole(this.soloRole === role ? null : role);
-      });
-      const fsBtn = tile.querySelector('.tile-fs-btn');
-      if (fsBtn) {
-        fsBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          const v = this.videos[role];
-          if (v && v.requestFullscreen) {
-            v.requestFullscreen().catch(() => {});
-          }
-        });
-      }
+    this.rateSelect.addEventListener('change', () => {
+      this.playbackRate = Number(this.rateSelect.value) || 1;
+      localStorage.setItem('dashcam_rate', String(this.playbackRate));
+      this.applyPlaybackRate();
+    });
+
+    this.zoomInBtn.addEventListener('click', () => this.zoomTargetBy(ZOOM_STEP));
+    this.zoomOutBtn.addEventListener('click', () => this.zoomTargetBy(1 / ZOOM_STEP));
+    this.zoomResetBtn.addEventListener('click', () => this.resetTargetZoom());
+    this.fullscreenBtn.addEventListener('click', () => this.toggleFullscreen());
+    for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) {
+      document.addEventListener(ev, () => this.onFullscreenChange());
     }
+
+    this.bindTimelineHover();
+    document.addEventListener('keydown', (e) => this.onKeyDown(e));
 
     this.updateSortButton();
     this.applyVideoPresentation();
     this.applyAudioState();
     this.applyPlaybackRate();
+  }
+
+  // ---- tiles: zoom, tap, full screen -------------------------------------
+
+  buildTileControls(role, tile) {
+    const video = this.videos[role];
+    const zoom = new TileZoom(tile, video, {
+      onChange: () => this.onZoomChange(role),
+      onTap: (e, at) => this.onTileTap(role, at),
+    });
+    this.zooms[role] = zoom;
+
+    const badge = document.createElement('button');
+    badge.type = 'button';
+    badge.className = 'tile-zoom-badge';
+    badge.hidden = true;
+    badge.title = 'Reset zoom';
+    badge.innerHTML =
+      '<span class="zb-text">1×</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3"/><path d="M4 3.5v4h4"/></svg>';
+    badge.addEventListener('click', () => zoom.unzoom());
+    this.zoomBadges[role] = badge;
+
+    const fsBtn = document.createElement('button');
+    fsBtn.type = 'button';
+    fsBtn.className = 'tile-fs-btn';
+    fsBtn.setAttribute('aria-label', `Full screen: ${ROLE_LABELS[role]}`);
+    fsBtn.title = 'Full screen';
+    fsBtn.innerHTML =
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>';
+    fsBtn.addEventListener('click', () => this.fullscreenTile(role));
+
+    tile.append(badge, fsBtn);
+  }
+
+  onZoomChange(role) {
+    const zoom = this.zooms[role];
+    if (zoom.zoomed) this.lastZoomRole = role;
+    if (role === 'front' && !zoom.focused) this.compositeFocus = null;
+    const badge = this.zoomBadges[role];
+    if (badge) {
+      // a composite zoomed to one camera reads as that camera at 1x
+      badge.hidden = !(zoom.relativeScale > 1.001);
+      badge.querySelector('.zb-text').textContent = `${zoom.relativeScale.toFixed(1)}×`;
+    }
+    this.updateTileLabels();
+    this.renderCameraPicker();
+    this.updateZoomControls();
+  }
+
+  onTileTap(role, at) {
+    if (!this.currentSeq) return;
+    if (this.playbackMode === 'composed') {
+      if (role !== 'front') return;
+      if (this.compositeFocus !== null) {
+        this.focusCompositeTile(null);
+        return;
+      }
+      const zoom = this.zooms.front;
+      if (zoom.zoomed) return;
+      const { grid, tiles } = this.compositeInfo();
+      if (tiles.length < 2) return;
+      const idx = tileAt(at.x, at.y, grid, zoom.content);
+      if (tiles.some((t) => t.index === idx)) this.focusCompositeTile(idx);
+      return;
+    }
+    const activeCount = this.activeTileCount();
+    if (activeCount <= 1 && this.soloRole === null) return;
+    this.setSoloRole(this.soloRole === role ? null : role);
+  }
+
+  compositeInfo() {
+    const v = this.videos.front;
+    return compositeTiles(this.currentSeq?.compositeLayout ?? null, v?.videoWidth, v?.videoHeight);
+  }
+
+  // Zoom the composite to one camera's tile (null: show them all again).
+  focusCompositeTile(index) {
+    const zoom = this.zooms.front;
+    if (!zoom) return;
+    if (index === null) {
+      this.compositeFocus = null;
+      zoom.reset();
+    } else {
+      const { grid } = this.compositeInfo();
+      this.compositeFocus = index;
+      zoom.focus((box, content) => tileRect(index, grid, content));
+    }
+    this.updateTileLabels();
+    this.renderCameraPicker();
+  }
+
+  resetZooms() {
+    this.compositeFocus = null;
+    for (const zoom of Object.values(this.zooms)) zoom.reset({ animate: false });
+  }
+
+  // The tile the zoom buttons and keys act on: the only one on screen, else
+  // the one zoomed last, else the front camera.
+  zoomTarget() {
+    if (!this.currentSeq) return null;
+    const visible = ALL_ROLES.filter((r) => this.tiles[r] && !this.tiles[r].hidden);
+    if (visible.length === 1) return visible[0];
+    if (this.lastZoomRole && visible.includes(this.lastZoomRole)) return this.lastZoomRole;
+    return visible.includes('front') ? 'front' : (visible[0] ?? null);
+  }
+
+  zoomTargetBy(factor) {
+    const role = this.zoomTarget();
+    if (!role) return;
+    this.lastZoomRole = role;
+    this.zooms[role].zoomBy(factor, null, { animate: true });
+  }
+
+  // Back to the whole picture (a composite zoomed to one camera goes back
+  // to that whole camera first).
+  resetTargetZoom() {
+    const role = this.zoomTarget();
+    if (role) this.zooms[role].unzoom();
+  }
+
+  updateZoomControls() {
+    const role = this.zoomTarget();
+    const zoom = role ? this.zooms[role] : null;
+    const rel = zoom ? zoom.relativeScale : 1;
+    const zoomedIn = rel > 1.001;
+    this.zoomResetBtn.textContent = zoomedIn ? `${rel.toFixed(1)}×` : '1×';
+    this.zoomResetBtn.disabled = !zoomedIn;
+    this.zoomOutBtn.disabled = !zoomedIn;
+    this.zoomInBtn.disabled = !zoom || zoom.view.scale >= MAX_SCALE - 0.01;
+  }
+
+  updateTileLabels() {
+    const composed = this.playbackMode === 'composed';
+    for (const role of ALL_ROLES) {
+      const label = this.labels[role];
+      if (!label) continue;
+      if (role === 'front' && composed) {
+        const { tiles } = this.compositeInfo();
+        const focused = tiles.find((t) => t.index === this.compositeFocus);
+        label.textContent = focused ? focused.label : 'Composite';
+        label.hidden = !focused && tiles.length > 1;
+      } else {
+        label.textContent = ROLE_LABELS[role];
+        label.hidden = false;
+      }
+    }
+    this.renderCompositeLabels();
+  }
+
+  // Name each camera of an unzoomed composite where its tile is.
+  renderCompositeLabels() {
+    const el = this.compositeLabelsEl;
+    const zoom = this.zooms.front;
+    const video = this.videos.front;
+    const show =
+      this.playbackMode === 'composed' && zoom && !zoom.zoomed && video?.videoWidth > 0;
+    const { grid, tiles } = show ? this.compositeInfo() : { tiles: [] };
+    if (!show || tiles.length < 2) {
+      el.hidden = true;
+      return;
+    }
+    const content = zoom.content;
+    el.replaceChildren(
+      ...tiles.map((t) => {
+        const r = tileRect(t.index, grid, content);
+        const span = document.createElement('span');
+        span.className = 'cam-label';
+        span.textContent = t.label;
+        span.style.left = `${r.x + 6}px`;
+        span.style.top = `${r.y + 6}px`;
+        return span;
+      })
+    );
+    el.hidden = false;
+  }
+
+  // ---- camera picker -----------------------------------------------------
+
+  cameraOptions() {
+    if (!this.currentSeq) return { options: [], active: null };
+    if (this.playbackMode === 'composed') {
+      const { tiles } = this.compositeInfo();
+      if (tiles.length < 2) return { options: [], active: null };
+      return {
+        options: [
+          { value: 'all', label: 'All' },
+          ...tiles.map((t) => ({ value: String(t.index), label: t.label })),
+        ],
+        active: this.compositeFocus === null ? 'all' : String(this.compositeFocus),
+      };
+    }
+    const roles = ALL_ROLES.filter((r) => this.videos[r]?.getAttribute('src'));
+    if (roles.length < 2) return { options: [], active: null };
+    return {
+      options: [{ value: 'all', label: 'All' }, ...roles.map((r) => ({ value: r, label: ROLE_LABELS[r] }))],
+      active: this.soloRole ?? 'all',
+    };
+  }
+
+  renderCameraPicker() {
+    const el = this.cameraPickerEl;
+    const { options, active } = this.cameraOptions();
+    const sig = `${this.playbackMode}|${options.map((o) => `${o.value}:${o.label}`).join(',')}`;
+    if (sig !== this.cameraPickerSig) {
+      this.cameraPickerSig = sig;
+      el.replaceChildren(
+        ...options.map((o, i) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'camera-chip';
+          btn.dataset.value = o.value;
+          btn.textContent = o.label;
+          btn.title = `${o.value === 'all' ? 'All cameras' : o.label} (${i})`;
+          btn.addEventListener('click', () => this.pickCamera(i));
+          return btn;
+        })
+      );
+    }
+    el.hidden = options.length === 0;
+    for (const btn of el.children) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.value === active));
+    }
+  }
+
+  // Choose camera n of the picker (0 = all of them).
+  pickCamera(n) {
+    const { options } = this.cameraOptions();
+    const opt = options[n];
+    if (!opt) return false;
+    if (this.playbackMode === 'composed') {
+      this.focusCompositeTile(opt.value === 'all' ? null : Number(opt.value));
+    } else {
+      this.setSoloRole(opt.value === 'all' ? null : opt.value);
+    }
+    return true;
+  }
+
+  // ---- full screen -------------------------------------------------------
+
+  isFullscreen() {
+    const el = this.stageColEl;
+    return (
+      document.fullscreenElement === el ||
+      document.webkitFullscreenElement === el ||
+      el.classList.contains('is-pseudo-fullscreen')
+    );
+  }
+
+  toggleFullscreen() {
+    if (this.isFullscreen()) {
+      this.exitFullscreen();
+      return;
+    }
+    const el = this.stageColEl;
+    const request = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (!request) {
+      // iPhone Safari: no element full screen, so fill the window instead
+      this.setPseudoFullscreen(true);
+      return;
+    }
+    // fall back if the request is refused, or never answered
+    const token = (this.fullscreenRequest = {});
+    const fallback = () => {
+      if (this.fullscreenRequest !== token) return;
+      this.fullscreenRequest = null;
+      if (!this.isFullscreen()) this.setPseudoFullscreen(true);
+    };
+    try {
+      const p = request.call(el);
+      if (p && p.catch) p.catch(fallback);
+      setTimeout(fallback, 1500);
+    } catch {
+      fallback();
+    }
+  }
+
+  exitFullscreen() {
+    if (this.stageColEl.classList.contains('is-pseudo-fullscreen')) {
+      this.setPseudoFullscreen(false);
+    } else if (document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    } else if (document.webkitExitFullscreen) {
+      document.webkitExitFullscreen();
+    }
+  }
+
+  setPseudoFullscreen(on) {
+    this.stageColEl.classList.toggle('is-pseudo-fullscreen', on);
+    document.documentElement.classList.toggle('viewer-fullscreen-lock', on);
+    this.onFullscreenChange();
+  }
+
+  onFullscreenChange() {
+    this.fullscreenRequest = null;
+    const on = this.isFullscreen();
+    this.stageColEl.classList.toggle('is-fullscreen', on);
+    this.fullscreenBtn.setAttribute('aria-pressed', String(on));
+    this.fullscreenBtn.setAttribute('aria-label', on ? 'Exit full screen' : 'Full screen');
+    this.fullscreenBtn.title = on ? 'Exit full screen (F)' : 'Full screen (F)';
+    if (!on && this.fullscreenSolo) {
+      this.setSoloRole(null);
+    }
+  }
+
+  // A tile's own full screen button: that camera alone, full screen.
+  fullscreenTile(role) {
+    if (this.isFullscreen()) {
+      this.exitFullscreen();
+      return;
+    }
+    if (this.playbackMode !== 'composed' && this.activeTileCount() > 1 && this.soloRole !== role) {
+      this.setSoloRole(role);
+      this.fullscreenSolo = true;
+    }
+    this.toggleFullscreen();
+  }
+
+  // ---- timeline and keys -------------------------------------------------
+
+  setSliderValue(ms) {
+    this.sliderEl.value = String(ms);
+    const max = Number(this.sliderEl.max) || 1;
+    const pct = Math.min(100, Math.max(0, (Number(this.sliderEl.value) / max) * 100));
+    this.sliderEl.style.setProperty('--pct', `${pct}%`);
+  }
+
+  // Show the time under the mouse (or, on touch, under the dragged thumb).
+  bindTimelineHover() {
+    const tip = this.sliderHoverEl;
+    const thumb = 7; // half the thumb: the track's usable ends
+    const showAt = (x) => {
+      if (!this.currentSeq) return;
+      const r = this.sliderEl.getBoundingClientRect();
+      const ratio = Math.min(1, Math.max(0, (x - thumb) / Math.max(1, r.width - 2 * thumb)));
+      tip.textContent = formatDurationMs(ratio * Number(this.sliderEl.max));
+      tip.style.left = `${Math.min(r.width - 20, Math.max(20, thumb + ratio * (r.width - 2 * thumb)))}px`;
+      tip.hidden = false;
+    };
+    let touching = false;
+    this.sliderWrapEl.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'mouse') showAt(e.clientX - this.sliderEl.getBoundingClientRect().left);
+    });
+    this.sliderWrapEl.addEventListener('pointerleave', () => {
+      if (!touching) tip.hidden = true;
+    });
+    this.sliderEl.addEventListener('pointerdown', (e) => {
+      touching = e.pointerType !== 'mouse';
+    });
+    this.sliderEl.addEventListener('input', () => {
+      if (!touching) return;
+      const r = this.sliderEl.getBoundingClientRect();
+      const ratio = Number(this.sliderEl.value) / (Number(this.sliderEl.max) || 1);
+      showAt(thumb + ratio * (r.width - 2 * thumb));
+    });
+    const end = () => {
+      if (touching) tip.hidden = true;
+      touching = false;
+    };
+    this.sliderEl.addEventListener('change', end);
+    this.sliderEl.addEventListener('pointerup', end);
+    this.sliderEl.addEventListener('pointercancel', end);
+  }
+
+  stepFrame(direction) {
+    if (!this.currentSeq) return;
+    this.pause();
+    this.seekToMs((Number(this.sliderEl.value) || 0) + direction * FRAME_MS);
+  }
+
+  onEscape() {
+    const zooms = Object.values(this.zooms);
+    if (zooms.some((z) => z.relativeScale > 1.001)) {
+      for (const zoom of zooms) zoom.unzoom();
+      return true;
+    }
+    if (zooms.some((z) => z.zoomed)) {
+      for (const zoom of zooms) zoom.reset();
+      return true;
+    }
+    if (this.stageColEl.classList.contains('is-pseudo-fullscreen')) {
+      this.setPseudoFullscreen(false);
+      return true;
+    }
+    if (this.soloRole !== null) {
+      this.setSoloRole(null);
+      return true;
+    }
+    return false;
+  }
+
+  onKeyDown(e) {
+    if (this.root.hidden || e.defaultPrevented || !this.currentSeq) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const target = e.target;
+    const onSlider = target === this.sliderEl;
+    if (!onSlider && isTypingTarget(target)) return;
+    if (document.querySelector('dialog[open]')) return;
+    const onButton = Boolean(target?.closest?.('button, a, summary'));
+    let handled = true;
+    switch (e.key) {
+      case ' ':
+      case 'k':
+      case 'K':
+        if (e.key === ' ' && onButton) {
+          handled = false; // the button's own action
+          break;
+        }
+        this.togglePlay();
+        break;
+      case 'ArrowLeft':
+        this.seekRelative(e.shiftKey ? -1000 : -10000);
+        break;
+      case 'ArrowRight':
+        this.seekRelative(e.shiftKey ? 1000 : 10000);
+        break;
+      case ',':
+        this.stepFrame(-1);
+        break;
+      case '.':
+        this.stepFrame(1);
+        break;
+      case 'm':
+      case 'M':
+        this.muteBtn.click();
+        break;
+      case 'f':
+      case 'F':
+        this.toggleFullscreen();
+        break;
+      case '+':
+      case '=':
+        this.zoomTargetBy(ZOOM_STEP);
+        break;
+      case '-':
+      case '_':
+        this.zoomTargetBy(1 / ZOOM_STEP);
+        break;
+      case 'Escape':
+        handled = this.onEscape();
+        break;
+      default:
+        handled = /^[0-9]$/.test(e.key) && this.pickCamera(Number(e.key));
+    }
+    if (handled) e.preventDefault();
   }
 
   async loadCatalog() {
@@ -409,8 +905,10 @@ export class ViewerController {
     this.mapBtn.hidden = true;
     this.timeNowEl.textContent = '00:00';
     this.timeTotalEl.textContent = '00:00';
-    this.sliderEl.value = '0';
     this.sliderEl.max = '1000';
+    this.setSliderValue(0);
+    this.resetZooms();
+    this.renderCameraPicker();
   }
 
   selectSequence(seq) {
@@ -418,7 +916,8 @@ export class ViewerController {
     this.currentSeq = seq;
     this.currentSegIdx = -1;
     this.soloRole = null;
-    this.soloResetBtn.hidden = true;
+    this.fullscreenSolo = false;
+    this.resetZooms();
     this.clearError();
 
     if (!seq.hasRaw && seq.composedUrl) {
@@ -528,7 +1027,7 @@ export class ViewerController {
     this.pause();
     this.playbackMode = mode;
     this.soloRole = null;
-    this.soloResetBtn.hidden = true;
+    this.resetZooms();
     this.clearError();
     this.updateHeaderMeta();
     this.loadSegment(Math.max(0, this.currentSegIdx), posMs, wasPlaying);
@@ -536,7 +1035,7 @@ export class ViewerController {
 
   setSoloRole(role) {
     this.soloRole = role;
-    this.soloResetBtn.hidden = role === null;
+    if (role === null) this.fullscreenSolo = false;
     this.applyGridLayout();
   }
 
@@ -576,6 +1075,9 @@ export class ViewerController {
     }
 
     this.gridEl.dataset.layout = resolved;
+    this.renderCameraPicker();
+    this.updateTileLabels();
+    this.updateZoomControls();
   }
 
   applyVideoPresentation() {
@@ -594,7 +1096,7 @@ export class ViewerController {
       v.muted = this.muted || v !== this.primaryVideo;
     }
     this.muteBtn.setAttribute('aria-pressed', String(!this.muted));
-    this.muteBtn.textContent = this.muted ? 'Muted' : 'Sound On';
+    this.muteBtn.setAttribute('aria-label', this.muted ? 'Sound off' : 'Sound on');
   }
 
   applyPlaybackRate() {
@@ -602,7 +1104,7 @@ export class ViewerController {
       const v = this.videos[role];
       if (v) v.playbackRate = this.playbackRate;
     }
-    this.rateBtn.textContent = `${this.playbackRate}×`;
+    this.rateSelect.value = String(this.playbackRate);
   }
 
   renderTimelineTicks() {
@@ -830,6 +1332,7 @@ export class ViewerController {
     if (!this.currentSeq) return;
     const totalMs = Math.max(1000, this.sequenceDurationMs(this.currentSeq));
     this.sliderEl.max = String(totalMs);
+    this.setSliderValue(Number(this.sliderEl.value) || 0);
     this.timeTotalEl.textContent = formatDurationMs(totalMs);
     const activeRow = Array.from(this.clipListEl.querySelectorAll('.clip-item')).find(
       (btn) => btn.dataset.seqId === this.currentSeq.id
@@ -873,7 +1376,7 @@ export class ViewerController {
     }
     const globalMs =
       this.segmentStartMs(this.currentSeq, this.currentSegIdx) + Math.round(clamped * 1000);
-    this.sliderEl.value = String(globalMs);
+    this.setSliderValue(globalMs);
     this.timeNowEl.textContent = formatDurationMs(globalMs);
     this.telemetry.update(globalMs / 1000);
   }
@@ -883,7 +1386,7 @@ export class ViewerController {
     if (!seq) return;
     const total = this.sequenceDurationMs(seq);
     const clamped = Math.min(Math.max(0, globalMs), total);
-    this.sliderEl.value = String(clamped);
+    this.setSliderValue(clamped);
     this.timeNowEl.textContent = formatDurationMs(clamped);
     this.telemetry.update(clamped / 1000);
 
@@ -912,7 +1415,7 @@ export class ViewerController {
     const globalMs =
       this.segmentStartMs(seq, this.currentSegIdx) +
       Math.round(this.primaryVideo.currentTime * 1000);
-    this.sliderEl.value = String(globalMs);
+    this.setSliderValue(globalMs);
     this.timeNowEl.textContent = formatDurationMs(globalMs);
     this.telemetry.update(globalMs / 1000);
 
@@ -1014,7 +1517,9 @@ export class ViewerController {
   }
 
   updatePlayButton() {
-    this.playPauseBtn.textContent = this.isPlaying ? 'Pause' : 'Play';
+    const label = this.isPlaying ? 'Pause' : 'Play';
+    this.playPauseBtn.setAttribute('aria-label', label);
+    this.playPauseBtn.title = `${label} (Space)`;
     this.playPauseBtn.setAttribute('aria-pressed', String(this.isPlaying));
   }
 }

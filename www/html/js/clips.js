@@ -68,6 +68,19 @@ export function mapCameraRole(filename) {
   return null;
 }
 
+const BMW_CAMERA_ROLES = { front: 'front', rear: 'back', left: 'left', right: 'right' };
+
+// weblist's composite_layout (camera names row by row, null for a black
+// tile) as viewer roles; null if it's missing or not a shape the
+// compositor makes (1, 2 side by side, or a 2x2 grid).
+export function parseCompositeLayout(layout) {
+  if (!Array.isArray(layout) || ![1, 2, 4].includes(layout.length)) return null;
+  const roles = layout.map((cam) =>
+    cam == null ? null : BMW_CAMERA_ROLES[String(cam).toLowerCase()] ?? null
+  );
+  return roles.some((r) => r !== null) ? roles : null;
+}
+
 function makeBmwRecordingUrl(relPath, prefix = 'recordings/') {
   if (relPath.startsWith('BMWComposed/')) {
     return encodePath(relPath);
@@ -137,6 +150,7 @@ export function parseBmwRecordings(recordings = []) {
       hasRaw,
       composedUrl,
       composedFilename,
+      compositeLayout: composedUrl ? parseCompositeLayout(rec.composite_layout) : null,
       compositeUploaded: Boolean(rec.composite_uploaded),
       telemetryUrl: rec.telemetry ? encodePath(rec.telemetry) : null,
       eventJsonUrls: [],

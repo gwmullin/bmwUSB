@@ -64,8 +64,8 @@
               <button type="button" id="telemetryToggleBtn" class="btn btn-ghost btn-sm" aria-pressed="true" title="Show the vehicle data recorded with this clip" hidden>Telemetry: On</button>
               <a id="downloadComposedLink" class="btn btn-ghost btn-sm" hidden>Download Composed</a>
               <button type="button" id="clipMapBtn" class="btn btn-ghost btn-sm" hidden>Map</button>
-              <button type="button" id="soloResetBtn" class="btn btn-accent btn-sm" hidden>All Cameras</button>
             </div>
+            <div id="cameraPicker" class="camera-picker" role="group" aria-label="Camera" hidden></div>
           </div>
 
           <div id="viewerErrorBanner" class="inline-alert" role="alert" hidden>
@@ -81,61 +81,87 @@
               <div class="cam-tile" data-role="left_pillar" hidden>
                 <video disableRemotePlayback playsinline preload="metadata"></video>
                 <span class="cam-label">L Pillar</span>
-                <button type="button" class="tile-fs-btn" aria-label="Fullscreen Left Pillar">&#x26F6;</button>
               </div>
               <div class="cam-tile" data-role="front" hidden>
                 <video disableRemotePlayback playsinline preload="metadata"></video>
                 <span class="cam-label">Front</span>
-                <button type="button" class="tile-fs-btn" aria-label="Fullscreen Front Camera">&#x26F6;</button>
               </div>
               <div class="cam-tile" data-role="right_pillar" hidden>
                 <video disableRemotePlayback playsinline preload="metadata"></video>
                 <span class="cam-label">R Pillar</span>
-                <button type="button" class="tile-fs-btn" aria-label="Fullscreen Right Pillar">&#x26F6;</button>
               </div>
               <div class="cam-tile" data-role="back" hidden>
                 <video disableRemotePlayback playsinline preload="metadata"></video>
                 <span class="cam-label">Rear</span>
-                <button type="button" class="tile-fs-btn" aria-label="Fullscreen Rear Camera">&#x26F6;</button>
               </div>
               <div class="cam-tile" data-role="left" hidden>
                 <video disableRemotePlayback playsinline preload="metadata"></video>
                 <span class="cam-label">Left</span>
-                <button type="button" class="tile-fs-btn" aria-label="Fullscreen Left Camera">&#x26F6;</button>
               </div>
               <div class="cam-tile" data-role="right" hidden>
                 <video disableRemotePlayback playsinline preload="metadata"></video>
                 <span class="cam-label">Right</span>
-                <button type="button" class="tile-fs-btn" aria-label="Fullscreen Right Camera">&#x26F6;</button>
               </div>
             </div>
           </div>
 
           <div class="transport-bar">
             <div class="timeline-row">
-              <span id="timeCurrent" class="mono-time">00:00</span>
-              <div class="slider-wrap">
+              <div id="timelineWrap" class="slider-wrap">
                 <div id="timelineTicks" class="timeline-ticks" aria-hidden="true"></div>
                 <input id="timelineSlider" class="timeline-slider" type="range" min="0" max="1000" value="0" aria-label="Playback position">
+                <span id="timelineHover" class="timeline-hover" aria-hidden="true" hidden>00:00</span>
               </div>
-              <span id="timeTotal" class="mono-time">00:00</span>
             </div>
             <div class="transport-controls">
               <div class="transport-left">
-                <button type="button" id="skipBackBtn" class="btn btn-sm" aria-label="Skip back 10 seconds">-10s</button>
-                <button type="button" id="playPauseBtn" class="btn btn-primary btn-sm" aria-pressed="false">Play</button>
-                <button type="button" id="skipFwdBtn" class="btn btn-sm" aria-label="Skip forward 10 seconds">+10s</button>
+                <button type="button" id="skipBackBtn" class="icon-btn" aria-label="Back 10 seconds" title="Back 10 seconds (←)">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3"/><path d="M4 3.5v4h4"/><text x="12.4" y="15.3">10</text></svg>
+                </button>
+                <button type="button" id="playPauseBtn" class="icon-btn icon-btn-play" aria-pressed="false" aria-label="Play" title="Play (Space)">
+                  <svg class="when-off" viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M8 5.2v13.6L19 12z"/></svg>
+                  <svg class="when-on" viewBox="0 0 24 24" aria-hidden="true"><rect class="fill" x="6.5" y="5" width="3.8" height="14" rx="1"/><rect class="fill" x="13.7" y="5" width="3.8" height="14" rx="1"/></svg>
+                </button>
+                <button type="button" id="skipFwdBtn" class="icon-btn" aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M20 3.5v4h-4"/><text x="11.6" y="15.3">10</text></svg>
+                </button>
+                <span class="time-readout"><span id="timeCurrent" class="mono-time">00:00</span><span class="time-sep">/</span><span id="timeTotal" class="mono-time">00:00</span></span>
               </div>
               <div class="transport-right">
-                <button type="button" id="muteToggleBtn" class="btn btn-ghost btn-sm" aria-pressed="false">Muted</button>
-                <button type="button" id="rateToggleBtn" class="btn btn-ghost btn-sm" aria-label="Playback speed">1×</button>
-                <button type="button" id="mirrorToggleBtn" class="btn btn-ghost btn-sm" aria-pressed="false">Mirror</button>
-                <select id="layoutSelect" class="select-sm" aria-label="Camera grid layout">
-                  <option value="auto">Layout: Auto</option>
-                  <option value="quad">Layout: 2×2 Quad</option>
-                  <option value="focus">Layout: Front Focus</option>
-                  <option value="six">Layout: 3×2 All</option>
+                <button type="button" id="muteToggleBtn" class="icon-btn" aria-pressed="false" aria-label="Sound off" title="Sound (M)">
+                  <svg class="when-on" viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9.2a4 4 0 0 1 0 5.6M18 6.8a7.5 7.5 0 0 1 0 10.4"/></svg>
+                  <svg class="when-off" viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>
+                </button>
+                <select id="rateSelect" class="pill-select" aria-label="Playback speed" title="Playback speed">
+                  <option value="0.25">0.25×</option>
+                  <option value="0.5">0.5×</option>
+                  <option value="1">1×</option>
+                  <option value="1.5">1.5×</option>
+                  <option value="2">2×</option>
+                  <option value="4">4×</option>
                 </select>
+                <button type="button" id="mirrorToggleBtn" class="icon-btn" aria-pressed="false" aria-label="Mirror rear and side cameras" title="Mirror rear and side cameras">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18" stroke-dasharray="2 2.2"/><path d="M9 7.5 4 12l5 4.5z"/><path class="fill" d="M15 7.5l5 4.5-5 4.5z"/></svg>
+                </button>
+                <select id="layoutSelect" class="pill-select" aria-label="Camera grid layout" title="Camera grid layout">
+                  <option value="auto">Grid: Auto</option>
+                  <option value="quad">Grid: 2×2</option>
+                  <option value="focus">Grid: Front focus</option>
+                  <option value="six">Grid: 3×2</option>
+                </select>
+                <div class="zoom-group" role="group" aria-label="Zoom">
+                  <button type="button" id="zoomOutBtn" class="icon-btn" aria-label="Zoom out" title="Zoom out (−)">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5M8 10.5h5"/></svg>
+                  </button>
+                  <button type="button" id="zoomResetBtn" class="zoom-level" aria-label="Reset zoom" title="Reset zoom (Esc)">1×</button>
+                  <button type="button" id="zoomInBtn" class="icon-btn" aria-label="Zoom in" title="Zoom in (+)">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5M8 10.5h5M10.5 8v5"/></svg>
+                  </button>
+                </div>
+                <button type="button" id="fullscreenBtn" class="icon-btn" aria-pressed="false" aria-label="Full screen" title="Full screen (F)">
+                  <svg class="when-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>
+                  <svg class="when-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/></svg>
+                </button>
               </div>
             </div>
           </div>

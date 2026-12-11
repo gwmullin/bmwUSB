@@ -19,12 +19,14 @@ import mimetypes
 import os
 import shutil
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
 import zipfile
+import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -46,11 +48,74 @@ mimetypes.add_type("image/svg+xml", ".svg")
 
 
 HAVE_FFMPEG = shutil.which("ffmpeg") is not None
+HAVE_VLC = shutil.which("cvlc") is not None
 
 
 def placeholder(dest: Path):
-    """Without ffmpeg: an empty file, so the UI still lists it (it won't play)."""
+    """Without ffmpeg or VLC: an empty file, so the UI still lists it (it won't play)."""
     dest.write_bytes(b"")
+
+
+def write_test_png(dest: Path, tile_w: int, tile_h: int, colors: list, cols: int = 1):
+    """A test card: one tile per colour (row by row), each a checkerboard with
+    a white border and a yellow centre cross, so zooming and panning show."""
+    def rgb(c):
+        c = c[2:] if c.startswith("0x") else c
+        return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+
+    def tile_row(color, kind, band):
+        full, half = bytes(rgb(color)), bytes(v // 2 for v in rgb(color))
+        out = bytearray()
+        for x in range(tile_w):
+            if kind == "border" or x < 6 or x >= tile_w - 6:
+                out += b"\xff\xff\xff"
+            elif kind == "cross" or abs(x - tile_w // 2) < 3:
+                out += b"\xff\xff\x00"
+            else:
+                out += full if (x // 40 + band) % 2 else half
+        return bytes(out)
+
+    def kind(y):
+        if y < 6 or y >= tile_h - 6:
+            return "border"
+        return "cross" if abs(y - tile_h // 2) < 3 else "plain"
+
+    rows_n = (len(colors) + cols - 1) // cols
+    cache = {}
+    rows = []
+    for ry in range(rows_n):
+        for y in range(tile_h):
+            k, band = kind(y), (y // 40) % 2
+            parts = []
+            for cx in range(cols):
+                c = colors[ry * cols + cx]
+                key = (c, k, band)
+                if key not in cache:
+                    cache[key] = tile_row(c, k, band)
+                parts.append(cache[key])
+            rows.append(b"\0" + b"".join(parts))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", tile_w * cols, tile_h * rows_n, 8, 2, 0, 0, 0)
+    dest.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                     + chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b""))
+
+
+def vlc_mp4(dest: Path, duration_s: int, colors: list, cols: int = 1):
+    """Without ffmpeg: encode a still test card to H.264 with VLC."""
+    png = dest.with_suffix(".png")
+    write_test_png(png, 640, 360, colors, cols)
+    try:
+        # no B-frames: Chrome stops after the first frame of VLC's B-frame MP4s
+        subprocess.run(["cvlc", "-q", str(png), f"--image-duration={duration_s}", "--image-fps=15",
+                        "--sout", "#transcode{vcodec=h264,venc=x264{bframes=0,keyint=15},fps=15,acodec=none}"
+                        f":std{{access=file,mux=mp4,dst={dest}}}",
+                        "vlc://quit"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        placeholder(dest)
+    finally:
+        png.unlink(missing_ok=True)
 
 
 def generate_mp4(dest: Path, duration_s: int, label: str, color: str, with_audio: bool = False):
@@ -58,7 +123,10 @@ def generate_mp4(dest: Path, duration_s: int, label: str, color: str, with_audio
     if dest.exists():
         return
     if not HAVE_FFMPEG:
-        placeholder(dest)
+        if HAVE_VLC:
+            vlc_mp4(dest, duration_s, [color])
+        else:
+            placeholder(dest)
         return
     cmd = [
         "ffmpeg", "-y", "-v", "error",
@@ -75,6 +143,37 @@ def generate_mp4(dest: Path, duration_s: int, label: str, color: str, with_audio
     else:
         cmd += ["-an"]
     cmd.append(str(dest))
+    subprocess.run(cmd, check=True)
+
+
+def generate_composite(dest: Path, duration_s: int, cams: list, with_audio: bool = False):
+    """A composite like bmwcam.py makes: cams is [(name, colour)] row by row,
+    a 2x2 grid for 4, side by side for 2, with its layout note."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        return
+    names = [n for n, _ in cams]
+    colors = [c for _, c in cams]
+    if not HAVE_FFMPEG:
+        if HAVE_VLC:
+            vlc_mp4(dest, duration_s, colors, cols=2 if len(cams) > 1 else 1)
+        else:
+            placeholder(dest)
+        return
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    for c in colors:
+        cmd += ["-f", "lavfi", "-i", f"color=c={c}:s=640x360:r=15:d={duration_s}"]
+    if with_audio:
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={duration_s}"]
+    labels = "".join(f"[{i}:v]" for i in range(len(cams)))
+    stack = ("xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0" if len(cams) == 4
+             else f"hstack=inputs={len(cams)}" if len(cams) > 1 else "null")
+    cmd += ["-filter_complex", f"{labels}{stack}[v]", "-map", "[v]"]
+    if with_audio:
+        cmd += ["-map", f"{len(cams)}:a", "-c:a", "aac", "-b:a", "64k", "-shortest"]
+    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-metadata", f"comment=Dashcam USB composite; cameras={','.join(names)}; layout={','.join(names)}",
+            str(dest)]
     subprocess.run(cmd, check=True)
 
 
@@ -139,11 +238,10 @@ def seed_mock_workspace(base: Path, boombox: bool):
     generate_mp4(manual_dir / "2026-10-07_08-27-19_Manual_Camera_Rear.mp4", 14, "Rear", "0x7c3aed")
     generate_mp4(manual_dir / "2026-10-07_08-27-19_Manual_Camera_Right.mp4", 14, "Right", "0xb45309")
 
-    generate_mp4(
+    generate_composite(
         composed_dir / "Manual" / "2026-10-07" / "2026-10-07_08-27-18_Manual_Composite.mp4",
         15,
-        "Composite",
-        "0x334155",
+        [("Front", "0x1d4ed8"), ("Rear", "0x7c3aed"), ("Left", "0x0f766e"), ("Right", "0xb45309")],
         with_audio=True,
     )
 
@@ -157,11 +255,10 @@ def seed_mock_workspace(base: Path, boombox: bool):
     generate_mp4(acc_dir / "2026-10-08_17-12-05_Accident_Camera_Rear.mp4", 10, "Rear", "0x9a3412")
 
     # 3. Orphan BMWComposed Parking recording (raw clips already pruned)
-    generate_mp4(
+    generate_composite(
         composed_dir / "Parking" / "2026-10-06" / "2026-10-06_18-45-00_Parking_Composite.mp4",
         12,
-        "Parking",
-        "0x3f6212",
+        [("Front", "0x3f6212"), ("Rear", "0x9a3412")],
     )
 
     # 4. Legacy SavedClips sequence + event.json

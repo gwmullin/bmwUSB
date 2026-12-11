@@ -169,6 +169,22 @@ it, marked "(uploaded)" or "(not uploaded yet)". Recordings whose raw clips
 have been deleted are still listed as long as their composite is on the
 board, and play the composite in the main tile.
 
+The camera chips above the video (**All**, **Front**, **Rear**, ...) show one
+camera on its own; tapping a camera does the same, and tapping it again goes
+back to all of them. On a composite they zoom to that camera's tile and hide
+the others, so it behaves like a camera of its own. `weblist` reports each
+composite's tile order (`composite_layout`), read from the note `bmwcam.py`
+writes into the file's comment metadata, or worked out from the cameras for
+composites without one. If neither is known, the viewer guesses the grid from
+the picture's shape and names the tiles by position.
+
+Any video can be zoomed: pinch or double tap on a phone; the scroll wheel,
+a trackpad pinch, double click or the zoom buttons on a computer. Drag to
+move around a zoomed video. In the grid each camera zooms on its own. Keys:
+Space (play/pause), ← → (10 s; with Shift 1 s), `,` `.` (a frame back or on),
+`+` `-` (zoom), Esc (zoom back out), `0`-`6` (camera chips), M (sound),
+F (full screen).
+
 Composites are H.265. Safari plays them; Chrome and Edge only do when the
 computer has an HEVC hardware decoder; Firefox mostly doesn't. Download the
 file or use VLC if it doesn't play.

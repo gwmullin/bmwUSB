@@ -42,7 +42,9 @@ When `AP_SSID` and `AP_PASS` are set, setup (`setup/pi/configure-ap.sh`):
 * writes `/etc/systemd/network/05-dashcam-usb-ap.network`. With it,
   systemd-networkd gives `ap0` the address `AP_IP` (default `192.168.66.1`)
   and hands out `.10`–`.254`. It sends no default route, so phones keep using
-  their mobile data,
+  their mobile data. It has `PersistLeases=no`: systemd 256 and later
+  otherwise won't start the DHCP server until it can save leases under
+  `/var/lib/systemd/network`, which the read-only root filesystem prevents,
 * installs and starts `dashcam-usb-ap.service`, which runs
   `/root/bin/dashcam-usb-ap`.
 
@@ -61,6 +63,18 @@ journalctl -u dashcam-usb-ap
 iw dev                      # ap0 should be listed as "type AP"
 networkctl status ap0
 ```
+
+If phones join but get no address (Android shows "Failed to obtain IP
+address"; `networkctl status ap0` shows "Offered DHCP leases: none"), check
+that the DHCP server is listening: `ss -ulpn | grep :67` should list
+`systemd-networkd` on `ap0`. If it doesn't, check that
+`05-dashcam-usb-ap.network` has `PersistLeases=no` (re-run setup to add it).
+If it's listening, the clients' traffic isn't reaching `ap0`: check that `ap0` kept the address the
+Wi-Fi driver gave it: `ip link show ap0` should show no `permaddr`, or a
+`permaddr` the same as the address. `dashcam-usb-ap` only changes the
+address when the driver gives `ap0` the same one as `wlan0`. On chips like
+the AIC8800 (Radxa ZERO 3W), any other address stops traffic reaching
+`ap0`.
 
 ## Turning the access point off
 

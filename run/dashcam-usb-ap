@@ -112,16 +112,34 @@ function write_conf () {
   )
 }
 
+# The address ap0 needs, given the Wi-Fi interface's and the one the driver
+# gave ap0; prints nothing when the driver's is fine. Most drivers give each
+# interface its own address (the AIC8800 adds 2 to the last byte), and their
+# firmware sorts received frames by it, so ap0 has to keep that one: with
+# another one, clients can join but none of their traffic (DHCP included)
+# reaches ap0. Only a driver that reuses the Wi-Fi interface's address gets a
+# locally administered variant of it.
+function ap_address () {
+  local wlan_mac=${1,,} ap_mac=${2,,} first
+  if [ -z "$wlan_mac" ] || [ "$wlan_mac" != "$ap_mac" ]
+  then
+    return 0
+  fi
+  first=$(( 0x${wlan_mac%%:*} | 0x02 ))
+  echo "$(printf '%02x' "$first"):${wlan_mac#*:}"
+}
+
 function add_ap () {
-  local wlan=$1 mac first
+  local wlan=$1 mac
   if ! iw dev "$AP" info &> /dev/null
   then
     iw dev "$wlan" interface add "$AP" type __ap
-    # a locally administered variant of the Wi-Fi interface's address, so
-    # the two don't share one
-    mac=$(cat "/sys/class/net/$wlan/address")
-    first=$(( 0x${mac%%:*} | 0x02 ))
-    ip link set dev "$AP" address "$(printf '%02x' "$first"):${mac#*:}" 2> /dev/null || true
+    mac=$(ap_address "$(cat "/sys/class/net/$wlan/address" 2> /dev/null)" \
+                     "$(cat "/sys/class/net/$AP/address" 2> /dev/null)")
+    if [ -n "$mac" ]
+    then
+      ip link set dev "$AP" address "$mac" 2> /dev/null || true
+    fi
   fi
   # both interfaces share the radio: don't let one doze because the other is idle
   iw dev "$wlan" set power_save off 2> /dev/null || true

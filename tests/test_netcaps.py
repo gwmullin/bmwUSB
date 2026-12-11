@@ -226,6 +226,9 @@ class ConfigureApTest(unittest.TestCase):
         self.assertIn("Name=ap0", net)
         self.assertIn("Address=192.168.77.1/24", net)
         self.assertIn("DHCPServer=yes", net)
+        # systemd 256+ holds the DHCP server back until it can save leases,
+        # which the read-only root never allows
+        self.assertIn("PersistLeases=no", net)
         self.assertIn("apt-get -y install hostapd iw", log)
         self.assertIn("systemctl enable dashcam-usb-ap.service", log)
         self.assertIn("systemctl restart dashcam-usb-ap.service", log)
@@ -304,6 +307,27 @@ class ApRunnerChannelTest(unittest.TestCase):
     def test_override(self):
         self.assertEqual(self.choose("Connected to x\\n\\tfreq: 5240\\n", override="1"), "g 1")
         self.assertEqual(self.choose("Not connected.\\n", override="36"), "a 36")
+
+
+class ApRunnerAddressTest(unittest.TestCase):
+    """dashcam-usb-ap keeps the driver's address for ap0 unless it's the Wi-Fi interface's."""
+
+    def address(self, wlan_mac, ap_mac):
+        r = subprocess.run(["bash", "-c", f'source <(sed "/^case /,\\$d" {AP_RUNNER}); ap_address "$1" "$2"',
+                            "-", wlan_mac, ap_mac], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_keeps_the_drivers_own_address(self):
+        # AIC8800 (Radxa ZERO 3W): the driver gives ap0 its own address, and
+        # changing it stops clients' traffic reaching ap0
+        self.assertEqual(self.address("cc:c8:37:e3:f6:29", "cc:c8:37:e3:f6:2b"), "")
+
+    def test_shared_address_gets_a_local_one(self):
+        self.assertEqual(self.address("b8:27:eb:12:34:56", "B8:27:EB:12:34:56"), "ba:27:eb:12:34:56")
+
+    def test_unknown_addresses(self):
+        self.assertEqual(self.address("", ""), "")
 
 
 if __name__ == "__main__":

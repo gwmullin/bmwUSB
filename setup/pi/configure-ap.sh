@@ -245,7 +245,10 @@ function configure_hostapd_networkd () {
 	EOF
 
   # networkd gives ap0 its address and hands out the rest of the /24 (from
-  # .10), without a default route: clients keep using their mobile data
+  # .10), without a default route: clients keep using their mobile data.
+  # PersistLeases=no: from systemd 256 the DHCP server doesn't start until it
+  # can save leases in /var/lib/systemd/network, which the read-only root
+  # never allows. Older networkd ignores the setting with a warning.
   mkdir -p /etc/systemd/network
   cat > "$AP_NETWORK_FILE" <<- EOF
 	# Dashcam USB access point, written by setup (configure-ap.sh)
@@ -267,6 +270,7 @@ function configure_hostapd_networkd () {
 	PoolSize=245
 	EmitRouter=no
 	EmitDNS=no
+	PersistLeases=no
 	EOF
 
   systemctl daemon-reload

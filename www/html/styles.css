@@ -186,6 +186,99 @@ html, body {
   background: var(--ok);
 }
 
+/* Connection heartbeat (heartbeat.js): green and pulsing on every answer */
+.conn-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.conn-dot {
+  position: relative;
+  flex: none;
+  inline-size: 0.55rem;
+  block-size: 0.55rem;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.conn-indicator[data-state="online"] .conn-dot {
+  background: var(--ok);
+}
+
+.conn-indicator[data-state="unstable"] .conn-dot {
+  background: var(--warn);
+}
+
+.conn-indicator[data-state="offline"] {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+}
+
+.conn-indicator[data-state="offline"] .conn-dot {
+  background: var(--danger);
+}
+
+.conn-dot.is-beating::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: inherit;
+  animation: conn-beat 1s ease-out forwards;
+}
+
+.conn-indicator:is([data-state="connecting"], [data-state="unstable"]) .conn-dot {
+  animation: conn-blink 0.8s ease-in-out infinite alternate;
+}
+
+@keyframes conn-beat {
+  from { transform: scale(1); opacity: 0.75; }
+  to { transform: scale(2.8); opacity: 0; }
+}
+
+@keyframes conn-blink {
+  to { opacity: 0.3; }
+}
+
+/* Where the header is tight, the dot alone says it's connected; the label
+   comes back once it isn't, in place of the (by then stale) USB pill. */
+@media (max-width: 1240px) {
+  .desktop-nav .nav-btn {
+    padding-inline: 0.6rem;
+  }
+
+  .conn-indicator[data-state="online"] {
+    padding: 0.45rem;
+  }
+
+  .conn-indicator[data-state="online"] .conn-label {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .header-actions:has(.conn-indicator:not([data-state="online"])) .header-status-pill {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conn-dot.is-beating::after,
+  .conn-indicator .conn-dot {
+    animation: none;
+  }
+}
+
 .mobile-nav {
   display: none;
 }
@@ -2624,6 +2717,20 @@ html[data-theme="dark"] .board-shell {
     display: none;
   }
 
+  /* just the dot; its label stays for screen readers */
+  .conn-indicator {
+    padding: 0.45rem;
+  }
+
+  .conn-label {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
   #layoutSelect {
     display: none;
   }
@@ -2641,6 +2748,121 @@ html[data-theme="dark"] .board-shell {
   .time-readout {
     margin-inline-start: 0.2rem;
     font-size: 0.75rem;
+  }
+}
+
+/* Update dialog (upgrade.js): setup's output, then the reboot countdown */
+.upgrade-dialog .dialog-header-row {
+  margin-block-end: 0.4rem;
+}
+
+.upgrade-status {
+  margin-block-end: 0.6rem;
+}
+
+.upgrade-dialog[data-phase="done"] .upgrade-status {
+  color: var(--ok);
+}
+
+.upgrade-dialog[data-phase="failed"] .upgrade-status {
+  color: var(--danger);
+}
+
+.upgrade-spinner {
+  flex: none;
+  inline-size: 1.1rem;
+  block-size: 1.1rem;
+  border: 2px solid var(--border-color);
+  border-block-start-color: var(--accent);
+  border-radius: 50%;
+  animation: upgrade-spin 0.9s linear infinite;
+}
+
+.upgrade-dialog:is([data-phase="idle"], [data-phase="done"], [data-phase="finished"], [data-phase="failed"]) .upgrade-spinner {
+  visibility: hidden;
+}
+
+.upgrade-countdown {
+  display: grid;
+  gap: 0.35rem;
+  margin-block-end: 0.75rem;
+}
+
+.upgrade-countdown-track {
+  block-size: 0.6rem;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  overflow: hidden;
+}
+
+.upgrade-countdown-bar {
+  block-size: 100%;
+  background: var(--accent);
+  transform-origin: left center;
+  transform: scaleX(var(--progress, 0));
+  transition: transform 0.25s linear;
+}
+
+/* looking for the board: no end in sight, so a sweep instead of a fill */
+.upgrade-dialog[data-phase="reconnecting"] .upgrade-countdown-bar {
+  inline-size: 30%;
+  transform: none;
+  transition: none;
+  animation: upgrade-sweep 1.4s ease-in-out infinite;
+}
+
+.upgrade-countdown-text {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.upgrade-log {
+  block-size: min(48dvh, 380px);
+  font-size: 0.74rem;
+  line-height: 1.4;
+  background: var(--bg-subtle);
+}
+
+.upgrade-log-note {
+  color: var(--accent);
+  font-style: italic;
+}
+
+.upgrade-actions {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.upgrade-follow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-inline-end: auto;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+@keyframes upgrade-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes upgrade-sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(340%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .upgrade-spinner {
+    animation-duration: 3s;
+  }
+
+  .upgrade-dialog[data-phase="reconnecting"] .upgrade-countdown-bar {
+    inline-size: 100%;
+    animation: none;
+    opacity: 0.6;
   }
 }
 

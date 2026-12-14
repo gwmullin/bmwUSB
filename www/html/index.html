@@ -39,6 +39,10 @@
       </nav>
 
       <div class="header-actions">
+        <div id="connIndicator" class="conn-indicator" data-state="connecting" role="status" aria-live="polite">
+          <span class="conn-dot" aria-hidden="true"></span>
+          <span class="conn-label">Connecting…</span>
+        </div>
         <div id="headerStatusPill" class="header-status-pill" hidden>
           <span class="status-dot" data-state="muted"></span>
           <span class="status-pill-text"></span>
@@ -297,6 +301,7 @@
             <div class="action-row">
               <button type="button" id="updateCheckBtn" class="btn">Check for Updates</button>
               <button type="button" id="updateNowBtn" class="btn btn-primary">Update Now…</button>
+              <button type="button" id="updateProgressBtn" class="btn" hidden>Show Progress</button>
               <span id="updateMsg" class="muted-text" role="status"></span>
             </div>
           </article>
@@ -491,6 +496,28 @@
     <p id="uploadProgressBytes" class="muted-text"></p>
     <div class="dialog-actions">
       <button type="button" id="uploadCancelBtn" class="btn btn-danger">Cancel Upload</button>
+    </div>
+  </dialog>
+
+  <dialog id="upgradeDialog" class="app-dialog dialog-wide upgrade-dialog" data-phase="idle" aria-labelledby="upgradeDialogTitle">
+    <div class="dialog-header-row">
+      <h1 id="upgradeDialogTitle" class="dialog-title">Updating…</h1>
+      <span class="upgrade-spinner" aria-hidden="true"></span>
+    </div>
+    <p id="upgradeStatus" class="dialog-body upgrade-status" role="status"></p>
+    <div id="upgradeCountdown" class="upgrade-countdown" hidden>
+      <div class="upgrade-countdown-track" role="progressbar" aria-label="Time until the page looks for the board again" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div id="upgradeCountdownBar" class="upgrade-countdown-bar"></div>
+      </div>
+      <p id="upgradeCountdownText" class="upgrade-countdown-text" aria-live="off"></p>
+    </div>
+    <pre id="upgradeLog" class="logs-pre upgrade-log" tabindex="0" aria-label="Setup output"></pre>
+    <div class="dialog-actions upgrade-actions">
+      <label class="upgrade-follow"><input type="checkbox" id="upgradeFollow" checked> Follow output</label>
+      <button type="button" id="upgradeTryNowBtn" class="btn" hidden>Try Now</button>
+      <button type="button" id="upgradeRebootBtn" class="btn btn-danger" hidden>Reboot Board</button>
+      <button type="button" id="upgradeCloseBtn" class="btn">Hide</button>
+      <button type="button" id="upgradeReloadBtn" class="btn btn-primary" hidden>Reload Page</button>
     </div>
   </dialog>
 

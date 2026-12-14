@@ -27,6 +27,7 @@ import threading
 import time
 import types
 import urllib.parse
+import uuid
 import zipfile
 import zlib
 from pathlib import Path
@@ -357,9 +358,66 @@ def seed_mock_workspace(base: Path, boombox: bool):
     )
 
 
+# A pretend `setup-dashcam-usb upgrade` for the update dialog: (seconds from
+# the start, line). The web server is away while configure-web.sh restarts
+# it, and the board is unreachable for a while after the last line.
+SETUP_SCRIPT = [
+    (0.0, "Started dashcam-usb-websetup.service - /bin/bash /root/bin/setup-dashcam-usb upgrade."),
+    (0.6, "preparing for full upgrade"),
+    (1.5, "downloading gwmullin/bmwUSB main-dev"),
+    (2.4, "curl -L https://github.com/gwmullin/bmwUSB/archive/main-dev.tar.gz"),
+    (3.5, "Verifying configuration"),
+    (4.2, "verifying that the archive server is reachable"),
+    (5.0, "Hit:1 http://deb.debian.org/debian trixie InRelease"),
+    (5.4, "Get:2 http://deb.debian.org/debian trixie-updates InRelease [47.1 kB]"),
+    (6.1, "Reading package lists... Done"),
+    (7.0, "Checking backing files"),
+    (8.0, "calling configure.sh"),
+    (8.8, "configuring the access point (hostapd + networkd)"),
+    (9.5, "configuring automount"),
+    (10.0, "configuring nginx"),
+    (14.0, "done configuring nginx"),
+    (14.6, "configuring ssh"),
+    (15.5, "making root filesystem read-only"),
+    (16.5, "Reading package lists..."),
+    (17.0, "Calculating upgrade..."),
+    (18.0, "The following packages will be upgraded:"),
+    (18.1, "  libc6 libc-bin nginx-common nginx"),
+    (19.5, "Unpacking nginx (1.26.3-3) over (1.26.3-2) ..."),
+    (21.0, "Setting up nginx (1.26.3-3) ..."),
+    (22.0, "Running post-setup tasks"),
+    (22.4, "skipping setup/pi/once/clean_sentry_files_archived (5e1f...)"),
+    (23.0, "All done."),
+    (23.6, "upgrade finished"),
+    (28.8, "rebooting in 1 seconds to apply changes, press ctrl-c to abort"),
+    (28.9, "Rebooting"),
+]
+SETUP_FAILS = [
+    (0.0, "Started dashcam-usb-websetup.service - /bin/bash /root/bin/setup-dashcam-usb upgrade."),
+    (0.6, "preparing for full upgrade"),
+    (1.5, "downloading gwmullin/bmwUSB main-dev"),
+    *[(3.0 + 0.6 * i, "'curl -L https://github.com/gwmullin/bmwUSB/archive/main-dev.tar.gz' "
+       "failed, retrying") for i in range(20)],
+    (15.2, "giving up after 20 tries"),
+    (15.3, "curl: (6) Could not resolve host: github.com"),
+    (15.4, "dashcam-usb-websetup.service: Main process exited, code=exited, status=1/FAILURE"),
+    (15.5, "dashcam-usb-websetup.service: Failed with result 'exit-code'."),
+]
+NGINX_DOWN = (10.2, 13.0)    # configure-web.sh stops and restarts nginx
+SHUTDOWN_SECS = 2            # after the last line, before it stops answering
+BOOT_SECS = 15               # unreachable while it reboots
+DEV_REBOOT_WAIT = 20         # what setup-log tells the page to wait
+
+
 class MockState:
-    def __init__(self, base: Path, boombox: bool, ble: bool, netstack: str = "netplan"):
+    def __init__(self, base: Path, boombox: bool, ble: bool, netstack: str = "netplan",
+                 upgrade_fails: bool = False):
         self.base = base
+        self.upgrade_fails = upgrade_fails
+        self.boot_id = str(uuid.uuid4())
+        self.setup_started = None      # time.time() of the pretend setup run
+        self.down = None               # (from, until): the board doesn't answer
+        self.installed_commit = "c4078b55bcab946eca2aa108d3e17456416a6720"
         self.boombox = boombox
         self.ble = ble
         # Settings › Network: the real netcaps.py on a pretend board
@@ -385,7 +443,7 @@ class MockState:
         ]
         self.bt_paired = {"00:1D:A5:68:98:8B"}
         dashcam_settings.sync_primary_wifi = self.sync_primary_wifi
-        dashcam_settings.setup_running = lambda: False
+        dashcam_settings.setup_running = self.setup_running
         dashcam_settings.has_network_manager = lambda: netstack == "networkmanager"
         dashcam_settings.netcaps = types.SimpleNamespace(
             wifi_backend=lambda: netcaps.wifi_backend(self.net_system),
@@ -441,12 +499,70 @@ class MockState:
                                     "ssid": ssid, "active": False, "access_point": False})
         return {"ok": True, "notes": [], "saved": self.wifi_saved}
 
+    # -- the pretend setup run and reboot ----------------------------------
+
+    def setup_lines(self):
+        return SETUP_FAILS if self.upgrade_fails else SETUP_SCRIPT
+
+    def setup_running(self):
+        if self.setup_started is None:
+            return False
+        return time.time() - self.setup_started < self.setup_lines()[-1][0] + 0.5
+
+    def start_setup(self):
+        if self.setup_running():
+            raise ValueError("setup is already running")
+        self.setup_started = time.time()
+        if not self.upgrade_fails:
+            end = self.setup_started + SETUP_SCRIPT[-1][0] + SHUTDOWN_SECS
+            self.reboot(at=end, then=lambda: setattr(self, "installed_commit", "9f1c2e7d" + "0" * 32))
+
+    def reboot(self, at=None, then=None):
+        at = time.time() if at is None else at
+        self.down = (at, at + BOOT_SECS)
+
+        def back():
+            time.sleep(max(0, at + BOOT_SECS - time.time()))
+            self.boot_id = str(uuid.uuid4())
+            self.start_time = time.time()
+            self.setup_started = None
+            if then:
+                then()
+        threading.Thread(target=back, daemon=True).start()
+
+    def unreachable(self):
+        now = time.time()
+        if self.down and self.down[0] <= now < self.down[1]:
+            return True
+        if self.setup_started is not None and not self.upgrade_fails:
+            t = now - self.setup_started
+            return NGINX_DOWN[0] <= t < NGINX_DOWN[1]
+        return False
+
+    def setup_log(self, body):
+        cursor = body.get("cursor")
+        start = int(cursor) + 1 if cursor else 0
+        out = {"running": self.setup_running(), "boot_id": self.boot_id, "more": False,
+               "system": "stopping" if self.down and self.down[0] - SHUTDOWN_SECS <= time.time() < self.down[1]
+               else "running"}
+        if not cursor:
+            out["reboot_wait"] = DEV_REBOOT_WAIT
+        lines, last = [], cursor
+        if self.setup_started is not None:
+            elapsed = time.time() - self.setup_started
+            for i, (offset, msg) in enumerate(self.setup_lines()):
+                if i >= start and offset <= elapsed:
+                    lines.append({"t": round(self.setup_started + offset, 3), "m": msg})
+                    last = str(i)
+        out.update(lines=lines, cursor=last)
+        return out
+
     def version_info(self):
         return {"installed": {"repo": "gwmullin", "repo_name": "bmwUSB", "branch": "main-dev",
-                              "commit": "c4078b55bcab946eca2aa108d3e17456416a6720",
+                              "commit": self.installed_commit,
                               "installed": int(time.time()) - 9 * 86400},
                 "source": dashcam_settings.update_source(),
-                "setup_finished": True, "setup_running": getattr(self, "update_started", False)}
+                "setup_finished": True, "setup_running": self.setup_running()}
 
     def settings_web(self, action, body):
         ds = dashcam_settings
@@ -500,6 +616,8 @@ class MockState:
             return {"ok": True, "output": "Device has been removed"}
         if action == "version":
             return self.version_info()
+        if action == "setup-log":
+            return self.setup_log(body)
         if action == "update-check":
             time.sleep(0.8)
             commits = [
@@ -510,6 +628,9 @@ class MockState:
                 {"sha": "e03f55aa" + "0" * 32, "message": "Settings tab: change every setting from the web UI",
                  "date": "2026-12-05T21:13:19Z"},
             ]
+            if self.installed_commit == commits[0]["sha"]:
+                return dict(self.version_info(), latest=commits[0], ahead_by=0, behind_by=0,
+                            commits=[], status="up-to-date")
             return dict(self.version_info(), latest=commits[0], ahead_by=len(commits), behind_by=0,
                         commits=commits, status="available")
         if action == "apply":
@@ -519,11 +640,12 @@ class MockState:
                                                "settings. The car gets its drives back once they've "
                                                "been checked."}
             if body.get("action") == "update":
-                self.update_started = True
+                self.start_setup()
                 return {"ok": True, "message": "Updating: setup is fetching the latest version and "
                                                "will reboot the board when it's done. Follow it in "
                                                "Logs › Setup Log."}
             if body.get("action") == "setup":
+                self.start_setup()
                 return {"ok": True, "message": "Setup is running (it fetches the latest scripts "
                                                "first). The board reboots when it's done; follow it "
                                                "in Logs › Setup Log."}
@@ -671,9 +793,24 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             return []
         return [urllib.parse.unquote_plus(part) for part in raw_query.split("&")]
 
+    def drop_if_unreachable(self):
+        """While the pretend board reboots (or its web server restarts), close
+        the connection without an answer, as a board that's away would."""
+        if self.state.unreachable():
+            self.close_connection = True
+            return True
+        return False
+
     def do_GET(self):
+        if self.drop_if_unreachable():
+            return
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+
+        if path == "/cgi-bin/heartbeat.sh":
+            self.send_json({"boot_id": self.state.boot_id,
+                            "uptime": round(time.time() - self.state.start_time, 2)})
+            return
 
         if path == "/" or path == "/index.html":
             self.serve_file_with_range(HTML_DIR / "index.html")
@@ -791,6 +928,7 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/cgi-bin/reboot.sh":
+            self.state.reboot(at=time.time() + 1)
             self.send_text("<html><body><p>Rebooting device</p></body></html>", content_type="text/html")
             return
 
@@ -998,6 +1136,8 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             self.send_json({"error": str(e)}, status=400)
 
     def do_POST(self):
+        if self.drop_if_unreachable():
+            return
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/cgi-bin/settings.sh":
             raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
@@ -1060,6 +1200,8 @@ def main():
     ap.add_argument("--dir", help="Persistent mock workspace directory (default: temp dir)")
     ap.add_argument("--boombox", action="store_true", help="Enable Boombox drive + LockChime option")
     ap.add_argument("--ble", action="store_true", help="Enable BLE key pairing action")
+    ap.add_argument("--upgrade-fails", action="store_true",
+                    help="Make Update Now's pretend setup fail instead of rebooting")
     ap.add_argument("--netstack", default="netplan", choices=sorted(netcaps_fake.SCENARIOS),
                     help="Pretend board for Settings › Network (default: netplan, a Radxa on Armbian)")
     args = ap.parse_args()
@@ -1073,7 +1215,8 @@ def main():
         base = Path(cleanup_dir.name)
 
     seed_mock_workspace(base, boombox=args.boombox)
-    state = MockState(base, boombox=args.boombox, ble=args.ble, netstack=args.netstack)
+    state = MockState(base, boombox=args.boombox, ble=args.ble, netstack=args.netstack,
+                      upgrade_fails=args.upgrade_fails)
     handler = functools.partial(DevHandler, state=state)
     server = ReusableThreadingServer((args.host, args.port), handler)
     print(f"Dashcam USB dev server listening on http://{args.host}:{args.port}/ (workspace: {base})", flush=True)

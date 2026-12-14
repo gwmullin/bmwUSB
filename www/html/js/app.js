@@ -6,6 +6,8 @@ import { LogsController } from './logs.js';
 import { TelemetrySettingsController } from './telemetry.js';
 import { SettingsController } from './settings.js';
 import { BoardStatsController } from './boardstats.js';
+import { Heartbeat } from './heartbeat.js';
+import { UpgradeMonitor } from './upgrade.js';
 
 const VIEWS = ['viewer', 'system', 'board', 'files', 'logs', 'settings'];
 
@@ -105,10 +107,17 @@ class DashcamApp {
 
     const { confirmDialog, promptDialog } = createDialogHelpers();
 
+    this.heartbeat = new Heartbeat(document.getElementById('connIndicator'));
+    this.heartbeat.start();
+    this.upgrade = new UpgradeMonitor(document.getElementById('upgradeDialog'), {
+      heartbeat: this.heartbeat,
+    });
+
     this.viewer = new ViewerController(this.panels.get('viewer'));
     this.system = new SystemController(this.panels.get('system'), {
       confirmDialog,
       onStatusUpdate: (s) => this.updateHeaderPill(s),
+      upgrade: this.upgrade,
     });
     this.files = new FilesController(this.panels.get('files'), {
       confirmDialog,
@@ -122,6 +131,7 @@ class DashcamApp {
     this.settings = new SettingsController(this.panels.get('settings'), {
       confirmDialog,
       promptDialog,
+      onSetupStarted: () => this.upgrade.follow({ title: 'Running setup', doneTitle: 'Setup complete' }),
     });
 
     this.initTheme();
@@ -252,6 +262,7 @@ class DashcamApp {
     if (hasFiles) this.files.configure(this.config);
     if (hasCam) this.viewer.loadCatalog();
     this.system.startPolling();
+    this.system.updates.resumeIfRunning();
 
     const fromHash = hashView();
     const initial = VIEWS.includes(fromHash) && this.isViewAvailable(fromHash)

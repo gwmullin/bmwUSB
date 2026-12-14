@@ -744,6 +744,100 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(self.run.calls, [])
 
 
+class SetupLogTest(unittest.TestCase):
+    """setup-log: setup's journal, a batch at a time, by cursor."""
+
+    def entry(self, cursor, message, t=1765700000000000):
+        return json.dumps({"__CURSOR": cursor, "__REALTIME_TIMESTAMP": str(t), "MESSAGE": message})
+
+    def setUp(self):
+        self.journal = []
+        self.run = FakeRun({
+            ("journalctl",): lambda argv, kw: done("\n".join(self.journal) + "\n"),
+            ("systemctl", "show", "--value", "-p", "InvocationID"): done("abc123\n"),
+            ("systemctl", "show", "--value", "-p", "ActiveEnterTimestampMonotonic"): done("41500000\n"),
+            ("systemctl", "is-system-running"): done("running\n"),
+        })
+        self.patches = [mock.patch.object(ds.subprocess, "run", self.run),
+                        mock.patch.object(ds, "setup_running", return_value=True),
+                        mock.patch.object(ds, "boot_id", return_value="boot-1")]
+        self.running = [p.start() for p in self.patches][1]
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def test_first_call_reads_this_run(self):
+        self.journal = [self.entry("c1", "preparing for full upgrade"),
+                        self.entry("c2", "configuring nginx", 1765700001500000)]
+        out = ds.setup_log({})
+        self.assertEqual(out["lines"], [{"t": 1765700000.0, "m": "preparing for full upgrade"},
+                                        {"t": 1765700001.5, "m": "configuring nginx"}])
+        self.assertEqual(out["cursor"], "c2")
+        self.assertTrue(out["running"])
+        self.assertFalse(out["more"])
+        self.assertEqual(out["boot_id"], "boot-1")
+        self.assertEqual(out["system"], "running")
+        self.assertEqual(out["reboot_wait"], 72)   # 41.5 s to boot + 30
+        (call,) = self.run.called("journalctl")
+        self.assertIn("_SYSTEMD_INVOCATION_ID=abc123", call)
+        self.assertIn("INVOCATION_ID=abc123", call)
+
+    def test_cursor_continues_and_survives_the_unit(self):
+        self.journal = [self.entry("c3", "upgrade finished")]
+        out = ds.setup_log({"cursor": "c2"})
+        (call,) = self.run.called("journalctl")
+        self.assertEqual(call[call.index("--after-cursor") + 1], "c2")
+        self.assertIn(ds.SETUP_UNIT + ".service", call)
+        self.assertNotIn("reboot_wait", out)
+        self.assertEqual(out["cursor"], "c3")
+        self.journal = []
+        self.assertEqual(ds.setup_log({"cursor": "c3"})["cursor"], "c3")   # nothing new
+
+    def test_not_running_shows_the_last_run(self):
+        self.running.return_value = False
+        out = ds.setup_log({})
+        self.assertFalse(out["running"])
+        (call,) = self.run.called("journalctl")
+        self.assertIn("-b", call)
+        self.assertEqual(self.run.called("systemctl", "show", "--value", "-p", "InvocationID"), [])
+
+    def test_messages_are_cleaned(self):
+        countdown = "rebooting in 2 seconds\rrebooting in 1 seconds\r"
+        self.journal = [
+            json.dumps({"__CURSOR": "c1", "MESSAGE": list(countdown.encode())}),
+            self.entry("c2", "\x1b[1;32mOK\x1b[0m done"),
+            self.entry("c3", ""),
+            "not json",
+        ]
+        out = ds.setup_log({})
+        self.assertEqual([x["m"] for x in out["lines"]], ["rebooting in 1 seconds", "OK done"])
+        self.assertIsNone(out["lines"][0]["t"])
+        self.assertEqual(out["cursor"], "c3")   # empty lines still move the cursor on
+
+    def test_batches(self):
+        self.journal = [self.entry(f"c{i}", f"line {i}") for i in range(ds.SETUP_LOG_BATCH + 5)]
+        out = ds.setup_log({})
+        self.assertEqual(len(out["lines"]), ds.SETUP_LOG_BATCH)
+        self.assertTrue(out["more"])
+        self.assertEqual(out["cursor"], f"c{ds.SETUP_LOG_BATCH - 1}")
+
+    def test_bad_cursor_and_journal_errors(self):
+        for bad in (5, "a\nb", "x" * 2000):
+            with self.assertRaisesRegex(ValueError, "bad cursor"):
+                ds.setup_log({"cursor": bad})
+        self.run.handlers[("journalctl",)] = done(returncode=1, stderr="Failed to seek to cursor")
+        with self.assertRaisesRegex(OSError, "seek to cursor"):
+            ds.setup_log({"cursor": "c1"})
+
+    def test_reboot_wait_bounds(self):
+        for mono, want in (("", ds.REBOOT_WAIT_DEFAULT), ("0", ds.REBOOT_WAIT_DEFAULT),
+                           ("5000000", 45), ("400000000", 180), ("junk", ds.REBOOT_WAIT_DEFAULT)):
+            self.run.handlers[("systemctl", "show", "--value", "-p",
+                               "ActiveEnterTimestampMonotonic")] = done(mono)
+            self.assertEqual(ds.reboot_wait(), want, mono)
+
+
 # ---------------------------------------------------------------------------
 # Software update
 # ---------------------------------------------------------------------------

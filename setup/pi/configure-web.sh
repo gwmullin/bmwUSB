@@ -16,6 +16,11 @@ mount /var/lib/nginx
 apt-get -y --force-yes install nginx fcgiwrap libnginx-mod-http-fancyindex fuse libfuse-dev g++ net-tools wireless-tools ethtool
 
 # install data files and config files
+nginx_was_active=false
+if systemctl is-active --quiet nginx.service
+then
+  nginx_was_active=true
+fi
 systemctl stop nginx.service &> /dev/null || true
 mkdir -p /var/www
 umount /var/www/html/recordings &> /dev/null || true
@@ -81,6 +86,13 @@ then
   copy_script run/auto.www /root/bin
   echo "/var/www/html/fs  /root/bin/auto.www" > /etc/auto.master.d/www.autofs
   apt-get -y --force-yes install zip
+fi
+
+# An update started from the web UI shows setup's output until the board
+# reboots, so bring the web server back (with the new pages) if it was up.
+if [ "$nginx_was_active" = true ]
+then
+  systemctl start nginx.service || setup_progress "couldn't restart nginx; the web UI is back after the reboot"
 fi
 
 setup_progress "done configuring nginx"

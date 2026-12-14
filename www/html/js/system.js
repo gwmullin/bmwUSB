@@ -21,7 +21,7 @@ const THROTTLED_FLAGS = [
 ];
 
 export class SystemController {
-  constructor(root, { confirmDialog, onStatusUpdate }) {
+  constructor(root, { confirmDialog, onStatusUpdate, upgrade }) {
     this.root = root;
     this.confirmDialog = confirmDialog;
     this.onStatusUpdate = onStatusUpdate;
@@ -43,7 +43,7 @@ export class SystemController {
 
     this.bindElements();
     this.bindEvents();
-    this.updates = new UpdateController(root.querySelector('#updateCard'), { confirmDialog });
+    this.updates = new UpdateController(root.querySelector('#updateCard'), { confirmDialog, upgrade });
   }
 
   bindElements() {

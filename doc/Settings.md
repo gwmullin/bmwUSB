@@ -66,7 +66,7 @@ usually within a minute, and an archive run in progress starts over.
 
 **Re-run setup** runs `setup-dashcam-usb upgrade`, the same as from a shell:
 it stops archiving, makes `/` writable, fetches the latest scripts, runs
-setup and reboots the board. Follow it in Logs › Setup Log.
+setup and reboots the board. A dialog follows it (see below).
 
 ## Software update
 
@@ -78,6 +78,38 @@ has that the board doesn't. **Update Now** runs `setup-dashcam-usb upgrade`,
 exactly as Re-run setup does: archiving stops, the board downloads the
 latest scripts, re-runs setup and reboots. Boards set up before the version
 file existed show "Unknown" until their first update.
+
+### Following an update
+
+Update Now and Re-run setup open a dialog that shows setup's output as it
+runs: everything the setup unit (`dashcam-usb-websetup`) writes to the
+journal, read through `settings.sh?setup-log` a batch at a time by journal
+cursor. That's more than Logs › Setup Log, which only has setup's progress
+lines. The web server restarts partway through (configure-web.sh installs
+the new pages), so the dialog says it has lost contact for a few seconds and
+carries on.
+
+When setup says it's rebooting, or the board stops answering for a minute,
+the dialog shows a countdown bar. Its length is how long the board took to
+reach multi-user.target on this boot, plus 30 seconds for shutting down and
+the firmware (between 45 and 180 seconds; 90 if unknown). When it runs out
+the page asks `cgi-bin/heartbeat.sh` every few seconds until the board
+answers with a new boot ID, then shows the installed version and offers to
+reload the page. If the board answers with the same boot ID, it hadn't
+rebooted after all, and the dialog goes back to following setup. If setup
+stops without rebooting (it failed), the dialog says so and offers to reboot
+the board, since setup stopped archiving before it started.
+
+The dialog can be hidden; Show Progress in the Software Update card brings it
+back. Opening the web UI while setup is running opens it too.
+
+The header's connection indicator uses the same heartbeat: a green dot
+that pulses each time the board answers (every 5 seconds, every 1.5 seconds
+while the dialog is following an update, every 30 seconds in a background
+tab). One missed answer shows "Reconnecting", two show "Disconnected".
+
+`tools/dev_webui.py` acts out an update (with the web server restart and a
+reboot); `--upgrade-fails` makes it fail instead.
 
 Some settings ask before saving, because setup acts on them destructively:
 

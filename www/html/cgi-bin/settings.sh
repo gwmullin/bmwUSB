@@ -12,6 +12,7 @@
 #   POST settings.sh?bt-pair         {"address", "pin"}
 #   POST settings.sh?bt-remove       {"address"}
 #   POST settings.sh?apply           {"action": "restart" | "setup" | "update"}
+#   POST settings.sh?setup-log       {"cursor"}: setup's output since cursor (none: this run's)
 #   GET  settings.sh?version         what setup installed, and where updates come from
 #   GET  settings.sh?update-check    compare that with GitHub
 # The settings file is root's and on the read-only root filesystem, so the
@@ -25,7 +26,7 @@ case "$action" in
     ;;
   wifi-scan|wifi-saved|network|bt-scan|version|update-check)
     ;;
-  wifi-add|wifi-remove|bt-pair|bt-remove|apply)
+  wifi-add|wifi-remove|bt-pair|bt-remove|apply|setup-log)
     if [ "$method" != "POST" ]
     then
       printf 'HTTP/1.0 405 Method Not Allowed\r\nContent-type: application/json\r\n\r\n{"error":"use POST"}\n'

@@ -1,6 +1,7 @@
 // System › Software Update: what setup installed, whether GitHub has newer
 // commits, and a button that runs `setup-dashcam-usb upgrade` (through
-// cgi-bin/settings.sh, the same backend as the Settings tab).
+// cgi-bin/settings.sh, the same backend as the Settings tab). The update
+// dialog (upgrade.js) follows it until the board is back from its reboot.
 
 import { formatEpochDate } from './api.js';
 
@@ -66,9 +67,10 @@ export function describeCheck(r) {
 }
 
 export class UpdateController {
-  constructor(root, { confirmDialog }) {
+  constructor(root, { confirmDialog, upgrade }) {
     this.root = root;
     this.confirmDialog = confirmDialog;
+    this.upgrade = upgrade;
     this.loaded = false;
     const q = (sel) => root.querySelector(sel);
     this.badgeEl = q('#updateBadge');
@@ -79,8 +81,33 @@ export class UpdateController {
     this.checkBtn = q('#updateCheckBtn');
     this.updateBtn = q('#updateNowBtn');
     this.msgEl = q('#updateMsg');
+    this.progressBtn = q('#updateProgressBtn');
     this.checkBtn.addEventListener('click', () => this.check());
     this.updateBtn.addEventListener('click', () => this.update());
+    this.progressBtn.addEventListener('click', () => this.upgrade?.show());
+    this.upgrade?.subscribe(({ phase, message, active }) => {
+      this.progressBtn.hidden = phase === 'idle';
+      this.progressBtn.textContent = active ? 'Show Progress' : 'Show Log';
+      if (active) {
+        this.msgEl.textContent = message;
+        this.syncButtons(true);
+      } else {
+        this.msgEl.textContent = phase === 'done' ? 'Updated; the board is back online.' : message;
+        this.loaded = false;
+        this.load();
+      }
+    });
+  }
+
+  /**
+   * At page load: if setup is already running (an update started from
+   * another page, or before a reload), open the dialog that follows it.
+   */
+  async resumeIfRunning() {
+    await this.load();
+    if (this.version?.setup_running && this.upgrade && !this.upgrade.active) {
+      this.upgrade.follow();
+    }
   }
 
   /** Load the installed version the first time the System tab is shown. */
@@ -117,6 +144,7 @@ export class UpdateController {
 
   syncButtons(busy = false) {
     const v = this.version;
+    busy = busy || !!this.upgrade?.active;
     this.checkBtn.disabled = busy;
     let reason = '';
     if (v && !v.setup_finished) reason = "Setup hasn't finished on this board.";
@@ -187,10 +215,11 @@ export class UpdateController {
     try {
       const out = await api('apply', { action: 'update' });
       this.msgEl.textContent = out.message;
-      // keep the buttons off: setup is running and the board will reboot
-      this.updateBtn.disabled = true;
       this.version = { ...this.version, setup_running: true };
       this.loaded = false; // reload the version once the board is back
+      if (this.upgrade) this.upgrade.follow({ title: 'Updating', doneTitle: 'Update complete' });
+      // keep the buttons off: setup is running and the board will reboot
+      this.syncButtons(true);
     } catch (err) {
       this.msgEl.textContent = err.message;
       this.syncButtons(false);

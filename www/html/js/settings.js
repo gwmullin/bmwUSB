@@ -174,10 +174,11 @@ function signalBars(pct) {
 }
 
 export class SettingsController {
-  constructor(root, { confirmDialog, promptDialog }) {
+  constructor(root, { confirmDialog, promptDialog, onSetupStarted }) {
     this.root = root;
     this.confirmDialog = confirmDialog;
     this.promptDialog = promptDialog;
+    this.onSetupStarted = onSetupStarted;
 
     this.data = null;          // last GET
     this.edits = new Map();    // key -> new value (null clears it)
@@ -730,6 +731,7 @@ export class SettingsController {
     try {
       const out = await api('apply', { action });
       this.showBanner('ok', out.message);
+      if (action === 'setup') this.onSetupStarted?.();
     } catch (err) {
       this.showBanner('error', err.message);
       if (btn) btn.disabled = false;

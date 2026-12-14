@@ -35,7 +35,7 @@ Usage (as root; cgi-bin/settings.sh runs it through sudo):
     dashcam_settings.py set KEY=VALUE...  change settings from the command line
 
 ACTION is one of get, set, wifi-scan, wifi-saved, wifi-add, wifi-remove,
-network, bt-scan, bt-pair, bt-remove, apply, version, update-check.
+network, bt-scan, bt-pair, bt-remove, apply, setup-log, version, update-check.
 
 Environment (for development and tests):
     DASHCAM_SETTINGS_FILE      config file to use
@@ -1133,6 +1133,114 @@ def apply(action):
 
 
 # ---------------------------------------------------------------------------
+# Following setup from the web UI
+# ---------------------------------------------------------------------------
+# The update dialog polls setup-log with the cursor of the last line it has
+# and gets what setup's unit wrote since (its stdout and stderr, which hold
+# more than the setup log file: apt, git, ...). Without a cursor it starts at
+# the beginning of the running setup. It also says whether setup is still
+# running, whether the board is shutting down, and the boot ID, so the page
+# can tell a reboot from the web server restarting during setup.
+
+SETUP_LOG_BATCH = 1500          # lines per answer; "more" says there are others
+REBOOT_WAIT_DEFAULT = 90        # seconds, when this boot's timing isn't known
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def systemctl_show(unit, prop):
+    r = subprocess.run(["systemctl", "show", "--value", "-p", prop, unit],
+                       capture_output=True, text=True, timeout=10)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def system_state():
+    """systemctl is-system-running: "stopping" once a reboot has begun."""
+    r = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True,
+                       timeout=10)
+    return r.stdout.strip()
+
+
+def reboot_wait():
+    """How long the page should wait after the board goes down before it
+    looks for it again: the time this boot took to reach multi-user.target,
+    plus shutting down and the firmware's part, which the kernel's clock
+    doesn't see."""
+    try:
+        us = int(systemctl_show("multi-user.target", "ActiveEnterTimestampMonotonic") or 0)
+    except ValueError:
+        us = 0
+    if us <= 0:
+        return REBOOT_WAIT_DEFAULT
+    return max(45, min(180, round(us / 1e6) + 30))
+
+
+def journal_message(msg):
+    """A journal MESSAGE as one display line. journalctl -o json gives
+    messages with control characters (the "rebooting in 5 seconds\\r"
+    countdown) as byte arrays; a carriage return overwrites the line, so the
+    last part is what a terminal would show."""
+    if isinstance(msg, list):
+        msg = bytes(b & 0xFF for b in msg if isinstance(b, int)).decode("utf-8", "replace")
+    if not isinstance(msg, str):
+        return ""
+    parts = [p for p in ANSI_RE.sub("", msg).split("\r") if p.strip()]
+    return parts[-1].rstrip() if parts else ""
+
+
+def setup_log(body):
+    cursor = body.get("cursor") if isinstance(body, dict) else None
+    if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 1024
+                               or any(c in cursor for c in "\n\0")):
+        raise ValueError("bad cursor")
+    unit = SETUP_UNIT + ".service"
+    running = setup_running()
+    out = {"running": running, "system": system_state(), "boot_id": boot_id()}
+    argv = ["journalctl", "--no-pager", "-o", "json", "--output-fields=MESSAGE"]
+    if cursor:
+        argv += ["-u", unit, "--after-cursor", cursor]
+    else:
+        invocation = systemctl_show(unit, "InvocationID") if running else ""
+        if invocation:
+            # this run only: its output, and systemd's lines about it
+            argv += [f"_SYSTEMD_INVOCATION_ID={invocation}", "+", f"INVOCATION_ID={invocation}"]
+        else:
+            argv += ["-u", unit, "-b", "-n", "300"]
+        out["reboot_wait"] = reboot_wait()
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise OSError(r.stderr.strip() or "journalctl failed")
+    lines, last, more = [], cursor, False
+    for raw in r.stdout.splitlines():
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if len(lines) >= SETUP_LOG_BATCH:
+            more = True
+            break
+        last = entry.get("__CURSOR") or last
+        msg = journal_message(entry.get("MESSAGE"))
+        if msg:
+            try:
+                t = round(int(entry.get("__REALTIME_TIMESTAMP")) / 1e6, 3)
+            except (TypeError, ValueError):
+                t = None
+            lines.append({"t": t, "m": msg})
+    out.update(lines=lines, cursor=last, more=more)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Software update
 # ---------------------------------------------------------------------------
 
@@ -1905,6 +2013,8 @@ def cmd_web(args):
             out = bt_remove(read_body())
         elif a == "apply":
             out = apply(read_body().get("action"))
+        elif a == "setup-log":
+            out = setup_log(read_body())
         elif a == "version":
             out = version_info()
         elif a == "update-check":
@@ -1955,7 +2065,7 @@ def main(argv=None):
     p = sub.add_parser("web", help="JSON interface for cgi-bin/settings.sh")
     p.add_argument("action", choices=["get", "set", "wifi-scan", "wifi-saved", "wifi-add",
                                       "wifi-remove", "network", "bt-scan", "bt-pair", "bt-remove", "apply",
-                                      "version", "update-check"])
+                                      "setup-log", "version", "update-check"])
     p.add_argument("--seconds", type=float, default=8, help="Bluetooth scan time")
     p.set_defaults(func=cmd_web)
     p = sub.add_parser("get", help="print one setting")

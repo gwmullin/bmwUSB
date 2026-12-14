@@ -26,6 +26,8 @@ server {
          include /etc/nginx/fastcgi_params;
          fastcgi_param SCRIPT_FILENAME  $document_root$fastcgi_script_name;
          fastcgi_max_temp_file_size 0;
+         # Bluetooth scans and pairing take up to a minute
+         fastcgi_read_timeout 120s;
     }
     # BMW multi-camera composites kept on the device (see doc/BMW.md). Also
     # reachable as recordings/BMWComposed (a symlink in /mutable/TeslaCam), so

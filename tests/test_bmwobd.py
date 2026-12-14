@@ -749,7 +749,7 @@ class BleTest(EnvTest):
 
     def test_connect_failure_and_missing_bleak(self):
         sys.modules["bleak"] = fake_bleak(fail_connect=True)
-        with self.assertRaisesRegex(OSError, "was not found"):
+        with self.assertRaisesRegex(OSError, "wasn't found: it's asleep"):
             bmwobd.open_transport("ble:00:04:3E:9A:BC:DE")
         sys.modules["bleak"] = None         # import fails
         with self.assertRaisesRegex(OSError, "python3-bleak"):
@@ -908,6 +908,107 @@ class BluetoothReadyTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no Bluetooth adapter", json.loads(out.getvalue())["error"])
 
+
+
+FAKE_BLUETOOTHCTL = r"""#!/usr/bin/env python3
+# a stand-in for bluetoothctl's interactive mode; FAKE_BT says how the dongle behaves
+import os, sys
+mode = os.environ.get("FAKE_BT", "ok")
+mac = "48:23:35:E5:0C:FC"
+def say(text):
+    sys.stdout.write("\x1b[0;94m" + text + "\x1b[0m\n"); sys.stdout.flush()
+for line in sys.stdin:
+    cmd = line.strip()
+    if cmd == "default-agent":
+        say("Default agent request successful")
+    elif cmd == "scan on":
+        say("Discovery started")
+        if mode != "asleep":
+            say(f"[NEW] Device {mac} OBDLink CX")
+            say(f"[CHG] Device {mac} RSSI: -60")
+    elif cmd.startswith("pair "):
+        say(f"Attempting to pair with {mac}")
+        if mode == "window-closed":
+            say("Failed to pair: org.bluez.Error.AuthenticationFailed")
+            continue
+        sys.stdout.write("[agent] Enter passkey (number in 0-999999): "); sys.stdout.flush()
+        key = sys.stdin.readline().strip()
+        say("Pairing successful" if key == "123456" else "Failed to pair: org.bluez.Error.AuthenticationFailed")
+    elif cmd.startswith("trust "):
+        say(f"Changing {mac} trust succeeded")
+    elif cmd == "quit":
+        break
+"""
+
+
+class PairTest(EnvTest):
+    MAC = "48:23:35:E5:0C:FC"
+
+    def setUp(self):
+        super().setUp()
+        bindir = os.path.join(self.d, "bin")
+        os.makedirs(bindir)
+        exe = os.path.join(bindir, "bluetoothctl")
+        with open(exe, "w") as f:
+            f.write(FAKE_BLUETOOTHCTL)
+        os.chmod(exe, 0o755)
+        os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+        self.real_ready, bmwobd.bt_ready = bmwobd.bt_ready, (lambda: ["hci0"])
+
+    def tearDown(self):
+        bmwobd.bt_ready = self.real_ready
+        super().tearDown()
+
+    def pair(self, mode, pin="123456"):
+        os.environ["FAKE_BT"] = mode
+        return bmwobd.bt_pair(self.MAC, pin, ble=True, find_seconds=2, timeout=5)
+
+    def test_pairs_with_passkey(self):
+        ok, text = self.pair("ok")
+        self.assertTrue(ok, text)
+        self.assertIn("Pairing successful", text)
+        self.assertFalse(os.path.exists(bmwobd.pause_path()))      # logger resumed
+
+    def test_wrong_passkey(self):
+        ok, text = self.pair("ok", pin="1234")
+        self.assertFalse(ok)
+        self.assertIn("5 minutes", text)
+
+    def test_bonding_window_closed(self):
+        ok, text = self.pair("window-closed")
+        self.assertFalse(ok)
+        self.assertIn("plug it back in", text)
+
+    def test_dongle_asleep(self):
+        ok, text = self.pair("asleep")
+        self.assertFalse(ok)
+        self.assertIn("wasn't seen", text)
+
+    def test_already_connected_needs_no_pairing(self):
+        with open(bmwobd.status_path(), "w") as f:
+            json.dump({"state": "connected", "device": f"ble:{self.MAC}", "updated": time.time()}, f)
+        os.environ["PATH"] = "/nonexistent"
+        ok, text = bmwobd.bt_pair(self.MAC, "123456", ble=True)
+        self.assertTrue(ok)
+        self.assertIn("connected", text)
+
+    def test_daemon_steps_aside_while_pairing(self):
+        self.assertFalse(bmwobd.daemon_paused())
+        bmwobd.pause_daemon(30)
+        self.assertTrue(bmwobd.daemon_paused())
+        bmwobd.resume_daemon()
+        self.assertFalse(bmwobd.daemon_paused())
+        bmwobd.pause_daemon(-1)                                    # expired
+        self.assertFalse(bmwobd.daemon_paused())
+
+
+class BleErrorTest(unittest.TestCase):
+    def test_messages(self):
+        a = "48:23:35:E5:0C:FC"
+        self.assertIn("timed out", str(bmwobd.ble_error(a, TimeoutError())))
+        self.assertIn("wants pairing", str(bmwobd.ble_error(a, RuntimeError("[org.bluez.Error.NotPermitted] Insufficient Authentication"))))
+        self.assertIn("asleep", str(bmwobd.ble_error(a, RuntimeError(f"Device with address {a} was not found."))))
+        self.assertEqual(str(bmwobd.ble_error(a, RuntimeError("boom"))), f"BLE connection to {a} failed: boom")
 
 def types_ns(**kw):
     import types

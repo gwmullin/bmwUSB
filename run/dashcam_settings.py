@@ -1854,7 +1854,7 @@ def bt_pair(body):
     mac = str(body.get("address", "")).upper()
     if not MAC_RE.match(mac):
         raise ValueError("not a Bluetooth address")
-    ok, text = bmwobd().bt_pair(mac, str(body.get("pin") or "1234"))
+    ok, text = bmwobd().bt_pair(mac, str(body.get("pin") or "1234"), ble=body.get("ble"))
     return {"ok": ok, "output": text}
 
 

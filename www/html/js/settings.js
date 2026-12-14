@@ -47,6 +47,14 @@ async function api(action, body) {
   return data;
 }
 
+/** The pairing PIN dialog's options: BLE dongles use a 6-digit passkey
+ * (the OBDLink CX's is 123456), Classic ones a PIN, usually 1234 or 0000. */
+export function pinPrompt(name, ble) {
+  return ble
+    ? { title: `Pair with ${name}`, label: 'Passkey (the OBDLink CX uses 123456; pair within 5 minutes of plugging it in)', defaultValue: '123456', confirmLabel: 'Pair' }
+    : { title: `Pair with ${name}`, label: 'PIN (most dongles use 1234 or 0000)', defaultValue: '1234', confirmLabel: 'Pair' };
+}
+
 /** Is a show_if condition ({KEY: [values]}) met? get(key) gives the current value. */
 export function conditionMet(cond, get) {
   if (!cond) return true;
@@ -901,16 +909,16 @@ export class SettingsController {
             type: 'button', className: 'btn btn-sm', text: 'Use as dongle',
             onclick: () => { this.setEdit('BMW_OBD_DEVICE', dongleAddress(d)); this.render(); },
           }),
-          d.paired || d.ble ? null : el('button', {
+          d.paired ? null : el('button', {
             type: 'button', className: 'btn btn-sm', text: 'Pair…',
             onclick: async (e) => {
-              const pin = await this.promptDialog({ title: `Pair with ${d.name || d.address}`, label: 'PIN (most dongles use 1234 or 0000)', defaultValue: '1234', confirmLabel: 'Pair' });
+              const pin = await this.promptDialog(pinPrompt(d.name || d.address, d.ble));
               if (pin == null) return;
               const btn = e.currentTarget;
               btn.disabled = true;
               status.textContent = `Pairing with ${d.name || d.address}…`;
               try {
-                const out = await api('bt-pair', { address: d.address, pin });
+                const out = await api('bt-pair', { address: d.address, pin, ble: !!d.ble });
                 status.textContent = out.ok ? `Paired with ${d.name || d.address}.` : `Pairing failed: ${out.output || 'no answer'}`;
                 if (out.ok) { d.paired = true; this.fillBluetooth(list, devices, status); }
               } catch (err) {
@@ -1056,7 +1064,7 @@ export class SettingsController {
       try {
         const { devices } = await api('bt-scan');
         if (token !== d.token) return;
-        d.status.textContent = devices.length ? 'Pick the dongle. Classic dongles need pairing (Telemetry › Bluetooth devices).' : 'No devices found. Is the dongle plugged in and the car on?';
+        d.status.textContent = devices.length ? 'Pick the dongle, then pair it under Telemetry › Bluetooth devices (an OBDLink CX only within 5 minutes of being plugged in).' : 'No devices found. Is the dongle plugged in and the car on?';
         d.list.replaceChildren(...devices.map((dev) => el('li', {},
           el('button', { type: 'button', className: 'device-pick', onclick: () => { d.dlg.close(); onPick(dev); } },
             el('span', { className: 'device-main' },

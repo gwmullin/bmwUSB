@@ -43,6 +43,7 @@ Subcommands:
 
 import argparse
 import asyncio
+import concurrent.futures
 import datetime
 import json
 import math
@@ -583,6 +584,26 @@ def pick_characteristics(services, write_uuid=None, notify_uuid=None):
     return write, notify, response
 
 
+def ble_error(address, e):
+    """An OSError saying what a failed BLE connection most likely means."""
+    msg = str(e) or e.__class__.__name__
+    if isinstance(e, (TimeoutError, concurrent.futures.TimeoutError, asyncio.TimeoutError)):
+        return OSError(f"BLE connection to {address} timed out: the dongle is asleep, out of "
+                       "range, or connected to another device (a phone app?)")
+    if "was not found" in msg:
+        return OSError(f"BLE dongle {address} wasn't found: it's asleep (ignition off?), out of "
+                       "range, or connected to another device (a phone app?)")
+    if AUTH_ERRORS.search(msg) or re.search(r"NotAuthorized|encrypt", msg, re.I):
+        return OSError(f"BLE connection to {address} failed: {msg}. The dongle wants pairing: "
+                       "use Pair (an OBDLink CX accepts it in the first 5 minutes after it's "
+                       "powered on; passkey 123456)")
+    if isinstance(e, OSError) and not msg.startswith("BLE"):
+        return OSError(f"BLE connection to {address} failed: {msg}")
+    if isinstance(e, OSError):
+        return e
+    return OSError(f"BLE connection to {address} failed: {msg}")
+
+
 class BleTransport:
     """The Transport interface over a BLE dongle: commands are written to one
     GATT characteristic and the answers arrive as notifications on another.
@@ -605,12 +626,17 @@ class BleTransport:
             self._run(self._connect(bleak), timeout)
         except Exception as e:
             self.close()
-            if isinstance(e, OSError):
-                raise
-            raise OSError(f"BLE connection to {address} failed: {e or e.__class__.__name__}") from e
+            raise ble_error(address, e) from e
 
     def _run(self, coro, timeout):
-        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
+        fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        try:
+            return fut.result(timeout)
+        except concurrent.futures.TimeoutError:
+            # stop the attempt, or bluetoothd stays busy connecting and the
+            # next try fails with "InProgress"
+            fut.cancel()
+            raise
 
     async def _connect(self, bleak):
         client = bleak.BleakClient(self.address, disconnected_callback=self._on_disconnect)
@@ -1365,7 +1391,7 @@ class Daemon:
         end = time.monotonic() + seconds
         while not self.stopping and time.monotonic() < end:
             time.sleep(min(0.5, end - time.monotonic()))
-            if self.settings_changed():
+            if self.settings_changed() or daemon_paused():
                 return
 
     def wanted(self):
@@ -1394,6 +1420,10 @@ class Daemon:
                 if not self.settings["record"]:
                     self.set_status("nothing-to-record", force=True, error=None)
                     self.sleep(5)
+                    continue
+                if daemon_paused():
+                    self.set_status("paused", force=True, error=None)
+                    self.sleep(1)
                     continue
                 try:
                     self.session()
@@ -1667,49 +1697,144 @@ def bt_devices(scan_seconds=8):
     return devices
 
 
-def bt_pair(mac, pin="1234", timeout=40):
-    """Pair with and trust a dongle through bluetoothctl's agent, answering
-    a PIN request with pin. Returns (ok, transcript tail)."""
+ANSI_RE = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]|\x01|\x02")
+AUTH_ERRORS = re.compile(r"Authentication\w*|ConnectionAttemptFailed|le-connection-abort|"
+                         r"Page Timeout|InProgress|Insufficient (Authentication|Encryption)|NotPermitted")
+
+
+def pause_path():
+    return status_path() + ".pause"
+
+
+def pause_daemon(seconds):
+    """Ask the logger to leave the Bluetooth adapter alone (it checks
+    between connection attempts) until resume_daemon() or the time is up."""
+    try:
+        _write_atomic(pause_path(), json.dumps({"until": time.time() + seconds}))
+    except OSError:
+        pass
+
+
+def resume_daemon():
+    try:
+        os.unlink(pause_path())
+    except OSError:
+        pass
+
+
+def daemon_paused():
+    try:
+        with open(pause_path()) as f:
+            return time.time() < float(json.load(f).get("until", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def pair_hint(text, ble, seen):
+    """What to do about a failed pairing, from bluetoothctl's transcript."""
+    if not seen:
+        return ("The dongle wasn't seen. It has to be awake (plugged in, ignition on) and not "
+                "connected to a phone or another app. An OBDLink CX sleeps when the car is off.")
+    if ble and AUTH_ERRORS.search(text):
+        return ("Bluetooth LE dongles only accept a new pairing for a short time after they're "
+                "powered on (the OBDLink CX: 5 minutes). Unplug the dongle, plug it back in and "
+                "pair straight away. Its passkey is 123456. Close phone apps that use it first.")
+    if AUTH_ERRORS.search(text):
+        return ("Check the PIN (usually 1234 or 0000) and that the dongle accepts pairing "
+                "(some need a button pressed first).")
+    return ""
+
+
+def bt_pair(mac, pin="1234", timeout=25, ble=None, find_seconds=15):
+    """Pair with and trust a dongle through bluetoothctl's agent: find it
+    (bluetoothd forgets unpaired devices 30 s after a scan), pair, and answer
+    the PIN / passkey / confirmation questions. ble says whether it's a
+    Bluetooth LE dongle (for the advice given on failure).
+    Returns (ok, message and transcript tail). Takes under a minute, which
+    the web server's CGI time limit allows."""
+    mac = mac.upper()
     if not MAC_RE.match(mac):
         raise ValueError(f"not a Bluetooth address: {mac!r}")
     if not re.fullmatch(r"\d{4,16}", pin or ""):
         raise ValueError("the PIN must be 4-16 digits")
+    st = read_status()
+    if st.get("state") == "connected" and str(st.get("device", "")).upper().endswith(mac):
+        return True, "The logger is connected to this dongle already, so it needs no pairing."
     bt_ready()
+    # the logger retries its dongle every few seconds; a connection attempt of
+    # its own would make this pairing fail with "InProgress"
+    pause_daemon(find_seconds + timeout + 30)
+    try:
+        deadline = time.monotonic() + 10
+        while read_status().get("state") == "connecting" and time.monotonic() < deadline:
+            time.sleep(0.5)
+        return _bt_pair_session(mac, pin, timeout, ble, find_seconds)
+    finally:
+        resume_daemon()
+
+
+def _bt_pair_session(mac, pin, timeout, ble, find_seconds):
     p = subprocess.Popen(["bluetoothctl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT)
     buf = b""
+    sent_upto = 0        # transcript already answered (prompts repeat in the scrollback)
 
     def send(line):
-        p.stdin.write(line.encode() + b"\n")
-        p.stdin.flush()
+        try:
+            p.stdin.write(line.encode() + b"\n")
+            p.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
 
-    ok = False
+    def text():
+        return ANSI_RE.sub(b"", buf).decode("utf-8", "replace")
+
+    def pump(until, seconds):
+        """Read output until until(text) is true or the time is up."""
+        nonlocal buf, sent_upto
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            t = text()
+            new = t[sent_upto:]
+            if re.search(r"Enter PIN code|PIN code:|Enter passkey", new, re.I):
+                send(pin)
+                sent_upto = len(t)
+            elif re.search(r"Confirm passkey|Request confirmation|Authorize service|"
+                           r"Accept pairing|\(yes/no\)", new, re.I):
+                send("yes")
+                sent_upto = len(t)
+            if until(t):
+                return True
+            r, _, _ = select.select([p.stdout], [], [], 0.3)
+            if r:
+                chunk = os.read(p.stdout.fileno(), 4096)
+                if not chunk:
+                    return until(text())
+                buf += chunk
+        return False
+
+    mac_re = re.escape(mac)
+    ok = seen = False
     try:
         send("agent KeyboardOnly")
         send("default-agent")
-        send(f"pair {mac}")
-        pin_sent = False
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            r, _, _ = select.select([p.stdout], [], [], 0.5)
-            if not r:
-                continue
-            chunk = os.read(p.stdout.fileno(), 4096)
-            if not chunk:
-                break
-            buf += chunk
-            text = re.sub(rb"\x1b\[[0-9;]*[A-Za-z]", b"", buf).decode("utf-8", "replace")
-            if not pin_sent and re.search(r"(Enter PIN code|PIN code:|Enter passkey)", text, re.I):
-                send(pin)
-                pin_sent = True
-            if re.search(r"Pairing successful|AlreadyExists|Paired: yes", text):
-                ok = True
-                break
-            if re.search(r"Failed to pair|AuthenticationFailed|not available", text):
-                break
-        if ok:
-            send(f"trust {mac}")
-            time.sleep(1)
+        pump(lambda t: "Default agent request successful" in t or "No agent is registered" in t, 3)
+        # make sure bluetoothd knows the device and it's awake: wait for its advertising
+        start = len(text())
+        send("scan on")
+        seen = pump(lambda t: re.search(rf"(NEW|CHG)\]\s+Device\s+{mac_re}", t[start:], re.I),
+                    find_seconds)
+        send("scan off")
+        pump(lambda t: False, 1)
+        if seen:
+            start = len(text())
+            send(f"pair {mac}")
+            pump(lambda t: re.search(r"Pairing successful|AlreadyExists|Failed to pair|"
+                                     r"not available", t[start:]), timeout)
+            ok = bool(re.search(r"Pairing successful|AlreadyExists", text()[start:]))
+            if ok:
+                send(f"trust {mac}")
+                pump(lambda t: re.search(r"trust succeeded|Trusted: yes", t[start:]), 5)
         send("quit")
         try:
             p.wait(5)
@@ -1718,8 +1843,25 @@ def bt_pair(mac, pin="1234", timeout=40):
     finally:
         if p.poll() is None:
             p.kill()
-    text = re.sub(rb"\x1b\[[0-9;]*[A-Za-z]", b"", buf).decode("utf-8", "replace")
-    return ok, "\n".join(text.strip().splitlines()[-8:])
+            p.wait()
+        for f in (p.stdin, p.stdout):
+            try:
+                f.close()
+            except OSError:
+                pass
+    t = text()
+    tail = [ln for ln in t.strip().splitlines()
+            if ln.strip() and not re.search(r"RSSI|TxPower|ManufacturerData|ServiceData|"
+                                            r"^\s*[0-9a-f]{2}( [0-9a-f]{2})+", ln, re.I)][-8:]
+    message = "\n".join(tail)
+    if not ok:
+        hint = pair_hint(t, ble, seen)
+        if hint:
+            message = hint + "\n\n" + message
+        detail(f"pairing {mac} failed: {hint or (tail[-1] if tail else 'no answer')}")
+    else:
+        detail(f"paired with {mac}")
+    return ok, message
 
 
 # ---------------------------------------------------------------------------
@@ -1891,7 +2033,8 @@ def cmd_web(args):
             out = {"devices": bt_devices(args.seconds)}
         elif args.action == "pair":
             body = json.loads(sys.stdin.read() or "{}")
-            ok, text = bt_pair(str(body.get("address", "")).upper(), str(body.get("pin") or "1234"))
+            ok, text = bt_pair(str(body.get("address", "")).upper(), str(body.get("pin") or "1234"),
+                               ble=body.get("ble"))
             out = {"ok": ok, "output": text}
         else:
             raise ValueError(f"unknown action {args.action}")

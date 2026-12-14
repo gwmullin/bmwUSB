@@ -1148,7 +1148,7 @@ class BluetoothTest(unittest.TestCase):
 
     def test_pair(self):
         out = ds.bt_pair({"address": "00:1d:a5:68:98:8b"})
-        self.fake.bt_pair.assert_called_once_with("00:1D:A5:68:98:8B", "1234")
+        self.fake.bt_pair.assert_called_once_with("00:1D:A5:68:98:8B", "1234", ble=None)
         self.assertEqual(out, {"ok": True, "output": "Pairing successful"})
         ds.bt_pair({"address": "00:1D:A5:68:98:8B", "pin": "0000"})
         self.assertEqual(self.fake.bt_pair.call_args[0][1], "0000")

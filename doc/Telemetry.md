@@ -227,6 +227,7 @@ ls -l /backingfiles/bmw_obd/             # one log file per hour of driving
 | Scan: "doesn't see the adapter" / "hardware switch" | `sudo btmgmt info`, `rfkill list`. A soft rfkill block is lifted automatically. |
 | "No dongle set" | Pick one on the System tab and Save. |
 | "Not connected": `Host is down` / `No route to host` | Dongle unpowered (ignition off), out of range, or another phone is connected to it. |
+| OBDLink CX (BLE) won't pair or connect | It's BLE only and always encrypts, so it must be paired. It accepts a new pairing only in the first 5 minutes after it's powered on: unplug it, plug it back in, then press Pair straight away with passkey 123456. Close phone apps that use it (BLE dongles take one connection at a time). The logger pauses its own connection attempts while pairing. |
 | "Not connected": `Permission denied` / `Connection refused` | Pair it (Pair button, PIN 1234 or 0000), or try channel 2: `bt:AA:BB:CC:DD:EE:FF@2`. |
 | BLE: "need the bleak Python module" | `sudo apt-get install python3-bleak` (setup does this). |
 | BLE: "couldn't find the dongle's data characteristics" | The message lists the dongle's characteristics. Set `BMW_OBD_BLE_WRITE` to the one that takes commands (write) and `BMW_OBD_BLE_NOTIFY` to the one that answers (notify). |

@@ -12,6 +12,7 @@ const STATE_TEXT = {
   error: 'Not connected',
   'no-device': 'No dongle set',
   'nothing-to-record': 'Nothing selected',
+  paused: 'Paused while pairing',
   disabled: 'Off',
   'not-running': 'Not running',
   stopped: 'Stopped',
@@ -497,19 +498,23 @@ export class TelemetrySettingsController {
       this.msgEl.textContent = 'Enter or pick a Bluetooth dongle (bt:AA:BB:CC:DD:EE:FF) first.';
       return;
     }
+    const ble = /^ble:/i.test(this.deviceEl.value.trim());
+    const ask = ble
+      ? { label: 'Passkey (the OBDLink CX uses 123456; pair within 5 minutes of plugging it in)', value: '123456' }
+      : { label: 'Dongle PIN (usually 1234 or 0000)', value: '1234' };
     const pin = this.promptDialog
       ? await this.promptDialog({
           title: 'Pair OBD-II dongle',
-          label: 'Dongle PIN (usually 1234 or 0000)',
-          defaultValue: '1234',
+          label: ask.label,
+          defaultValue: ask.value,
           confirmLabel: 'Pair',
         })
-      : window.prompt('Dongle PIN (usually 1234 or 0000):', '1234');
+      : window.prompt(`${ask.label}:`, ask.value);
     if (pin == null) return;
     this.pairBtn.disabled = true;
-    this.msgEl.textContent = 'Pairing...';
+    this.msgEl.textContent = 'Looking for the dongle and pairing (up to a minute)...';
     try {
-      const data = await this.post('cgi-bin/obd.sh?pair', { address: m[1].toUpperCase(), pin });
+      const data = await this.post('cgi-bin/obd.sh?pair', { address: m[1].toUpperCase(), pin, ble });
       this.msgEl.textContent = data.ok
         ? 'Paired. Save to start using it.'
         : `Pairing failed: ${data.output || 'no answer'}`;

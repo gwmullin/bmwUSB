@@ -862,7 +862,7 @@ export class SettingsController {
   renderBluetooth() {
     const box = el('div', { className: 'settings-subpanel' });
     const list = el('ul', { className: 'device-list' });
-    const status = el('span', { className: 'muted-text' });
+    const status = el('span', { className: 'muted-text pre-line' });
     const scanBtn = el('button', {
       type: 'button', className: 'btn btn-sm', text: 'Scan for devices',
       onclick: async () => {

@@ -2160,6 +2160,12 @@ dialog::backdrop {
 
 .discover-status {
   margin: 0 0 0.6rem;
+  white-space: pre-line;
+}
+
+/* multi-line messages from the board (e.g. why Bluetooth can't scan) */
+.pre-line {
+  white-space: pre-line;
 }
 
 .settings-banner {

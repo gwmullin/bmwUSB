@@ -783,15 +783,135 @@ class BleTest(EnvTest):
                    "Device F0:99:B6:44:55:66 Phone\n") if cmd[-1] == "devices" else ""
             return subprocess.CompletedProcess(cmd, 0, out, "")
         bmwobd.subprocess.run = fake_run
+        real_ready, bmwobd.bt_ready = bmwobd.bt_ready, (lambda: ["hci0"])
         try:
             devices = {d["address"]: d for d in bmwobd.bt_devices(scan_seconds=1)}
         finally:
             bmwobd.subprocess.run = real_run
+            bmwobd.bt_ready = real_ready
         self.assertEqual(devices["00:04:3E:9A:BC:DE"],
                          {"address": "00:04:3E:9A:BC:DE", "name": "OBDLink CX", "ble": True, "likely_obd": True})
         self.assertFalse(devices["00:1D:A5:68:98:8B"]["ble"])
         self.assertFalse(devices["F0:99:B6:44:55:66"]["likely_obd"])
 
+
+
+class BluetoothReadyTest(unittest.TestCase):
+    """bt_ready() against a fake sysfs and fake bluetoothctl/systemctl."""
+
+    def setUp(self):
+        import subprocess
+        self.sp = subprocess
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bt = os.path.join(self.tmp.name, "bluetooth")
+        self.rfkill = os.path.join(self.tmp.name, "rfkill")
+        os.makedirs(os.path.join(self.bt, "hci0"))
+        os.makedirs(self.rfkill)
+        self.calls = []
+        self.show = "Controller 11:22:33:44:55:66 (public)\n\tPowered: yes\n"
+        self.daemon_up = True
+        self.state = os.path.join(self.tmp.name, "var-lib-bluetooth")
+        os.makedirs(self.state)
+        self.saved = (bmwobd.BT_SYSFS, bmwobd.RFKILL_SYSFS, bmwobd.BT_STATE,
+                      bmwobd.subprocess.run, bmwobd.shutil.which)
+        bmwobd.BT_SYSFS, bmwobd.RFKILL_SYSFS, bmwobd.BT_STATE = self.bt, self.rfkill, self.state
+        bmwobd.subprocess.run = self.fake_run
+        bmwobd.shutil.which = lambda name: "/usr/bin/" + name
+
+    def tearDown(self):
+        (bmwobd.BT_SYSFS, bmwobd.RFKILL_SYSFS, bmwobd.BT_STATE,
+         bmwobd.subprocess.run, bmwobd.shutil.which) = self.saved
+        self.tmp.cleanup()
+
+    def fake_run(self, cmd, timeout=None, **kw):
+        self.calls.append(cmd)
+        if cmd[0] == "systemctl" and cmd[1] == "start":
+            return self.sp.CompletedProcess(cmd, 0, b"", b"")
+        if cmd[0] == "systemctl":
+            return self.sp.CompletedProcess(cmd, 3, "x bluetooth.service\n  Active: failed (Result: exit-code)\n"
+                                            "  Process: 300 ExecStart=bluetoothd (code=exited, status=226/NAMESPACE)\n", "")
+        if not self.daemon_up:
+            raise self.sp.TimeoutExpired(cmd, timeout, output=b"Waiting to connect to bluetoothd...")
+        if cmd[1:] == ["show"]:
+            return self.sp.CompletedProcess(cmd, 0, self.show, "")
+        if cmd[1:] == ["power", "on"]:
+            return self.sp.CompletedProcess(cmd, 0, "Changing power on succeeded\n", "")
+        return self.sp.CompletedProcess(cmd, 0, "", "")
+
+    def rfkill_switch(self, soft, hard):
+        d = os.path.join(self.rfkill, "rfkill0")
+        os.makedirs(d)
+        for name, value in (("type", "bluetooth"), ("soft", soft), ("hard", hard)):
+            with open(os.path.join(d, name), "w") as f:
+                f.write(f"{value}\n")
+        return d
+
+    def test_ready(self):
+        self.assertEqual(bmwobd.bt_ready(), ["hci0"])
+        self.assertNotIn(["bluetoothctl", "power", "on"], self.calls)
+
+    def test_no_bluetoothctl(self):
+        bmwobd.shutil.which = lambda name: None
+        with self.assertRaisesRegex(bmwobd.BluetoothUnavailable, "bluez"):
+            bmwobd.bt_ready()
+
+    def test_no_adapter(self):
+        os.rmdir(os.path.join(self.bt, "hci0"))
+        with self.assertRaisesRegex(bmwobd.BluetoothUnavailable, "no Bluetooth adapter"):
+            bmwobd.bt_ready()
+        self.assertEqual(self.calls, [])
+
+    def test_daemon_down_says_why(self):
+        self.daemon_up = False
+        with self.assertRaisesRegex(bmwobd.BluetoothUnavailable, "(?s)isn't running.*226/NAMESPACE"):
+            bmwobd.bt_ready()
+        self.assertIn(["systemctl", "start", "bluetooth"], self.calls)
+        # a start limit from earlier failures is cleared first
+        self.assertLess(self.calls.index(["systemctl", "reset-failed", "bluetooth"]),
+                        self.calls.index(["systemctl", "start", "bluetooth"]))
+
+    def test_state_dir_link_gets_its_target_and_a_hint(self):
+        os.rmdir(self.state)
+        target = os.path.join(self.tmp.name, "mutable", "var", "lib", "bluetooth")
+        os.symlink(target, self.state)
+        self.daemon_up = False
+        with self.assertRaisesRegex(bmwobd.BluetoothUnavailable, "re-run setup"):
+            bmwobd.bt_ready()
+        self.assertTrue(os.path.isdir(target))
+
+    def test_no_controller(self):
+        self.show = "No default controller available\n"
+        with self.assertRaisesRegex(bmwobd.BluetoothUnavailable, "doesn't see the adapter"):
+            bmwobd.bt_ready()
+
+    def test_powers_on(self):
+        self.show = "Controller 11:22:33:44:55:66 (public)\n\tPowered: no\n"
+        bmwobd.bt_ready()
+        self.assertIn(["bluetoothctl", "power", "on"], self.calls)
+
+    def test_soft_block_is_lifted(self):
+        d = self.rfkill_switch(1, 0)
+        bmwobd.bt_ready()
+        with open(os.path.join(d, "soft")) as f:
+            self.assertEqual(f.read(), "0")
+
+    def test_hard_block(self):
+        self.rfkill_switch(0, 1)
+        with self.assertRaisesRegex(bmwobd.BluetoothUnavailable, "hardware switch"):
+            bmwobd.bt_ready()
+
+    def test_scan_reports_the_problem(self):
+        os.rmdir(os.path.join(self.bt, "hci0"))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = bmwobd.cmd_web(types_ns(action="scan", seconds=1))
+        self.assertEqual(code, 1)
+        self.assertIn("no Bluetooth adapter", json.loads(out.getvalue())["error"])
+
+
+def types_ns(**kw):
+    import types
+    return types.SimpleNamespace(**kw)
 
 class BmwcamHooksTest(EnvTest):
     def test_build_command_with_burnin(self):

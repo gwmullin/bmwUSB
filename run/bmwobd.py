@@ -49,6 +49,7 @@ import math
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -678,7 +679,8 @@ def ble_scan(seconds=6):
     if bleak is None:
         return []
     try:
-        found = asyncio.run(bleak.BleakScanner.discover(timeout=seconds))
+        found = asyncio.run(asyncio.wait_for(bleak.BleakScanner.discover(timeout=seconds),
+                                             seconds + 10))
     except Exception as e:
         detail(f"BLE scan failed: {e}")
         return []
@@ -1496,28 +1498,155 @@ class Daemon:
 OBD_NAME_RE = re.compile(r"obd|elm|vgate|v-link|vlink|icar|konnwei|veepeak|carista|scan", re.I)
 
 
-def bt_power_on():
+BT_SYSFS = "/sys/class/bluetooth"
+RFKILL_SYSFS = "/sys/class/rfkill"
+BT_STATE = "/var/lib/bluetooth"
+BT_DAEMON_WAIT = "Waiting to connect to bluetoothd"
+NO_CONTROLLER = "No default controller available"
+
+
+class BluetoothUnavailable(OSError):
+    """Bluetooth can't be used; the message says why and what to check."""
+
+
+def bluetoothctl(*args, timeout=10):
+    """Run one bluetoothctl command: (exit code, output). An exit code of
+    None means it timed out; bluetoothctl waits forever when bluetoothd
+    isn't running, so the timeout is what ends it then."""
     try:
-        subprocess.run(["bluetoothctl", "power", "on"], capture_output=True, timeout=10)
+        r = subprocess.run(["bluetoothctl", *args], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=timeout)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout or b""
+        return None, out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+
+
+def bt_adapters(root=None):
+    """The kernel's Bluetooth adapters (hci0, ...)."""
+    try:
+        return sorted(n for n in os.listdir(root or BT_SYSFS) if re.fullmatch(r"hci\d+", n))
+    except OSError:
+        return []
+
+
+def bt_rfkill(root=None):
+    """[(switch directory, soft blocked, hard blocked)] for Bluetooth."""
+    root = root or RFKILL_SYSFS
+    switches = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return switches
+    for n in names:
+        d = os.path.join(root, n)
+        try:
+            with open(os.path.join(d, "type")) as f:
+                if f.read().strip() != "bluetooth":
+                    continue
+            flags = []
+            for flag in ("soft", "hard"):
+                with open(os.path.join(d, flag)) as f:
+                    flags.append(f.read().strip() == "1")
+        except OSError:
+            continue
+        switches.append((d, *flags))
+    return switches
+
+
+def bt_state_dir():
+    """bluetoothd won't start without its state directory. If it's a link
+    into /mutable (older setups) whose target is missing, create the target."""
+    try:
+        if os.path.islink(BT_STATE) and not os.path.exists(BT_STATE):
+            os.makedirs(os.path.realpath(BT_STATE), mode=0o700, exist_ok=True)
+            detail(f"created {os.path.realpath(BT_STATE)} for bluetoothd")
+    except OSError as e:
+        detail(f"couldn't create bluetoothd's state directory: {e}")
+
+
+def bt_service_status():
+    """A few lines on why bluetooth.service isn't running, for error messages."""
+    try:
+        r = subprocess.run(["systemctl", "status", "bluetooth", "--no-pager", "--lines", "4"],
+                           capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
+        return ""
+    lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    keep = [ln for ln in lines if ln.startswith(("Active:", "Process:", "Main PID:"))] + lines[-4:]
+    return "\n".join(dict.fromkeys(keep))
+
+
+def bt_ready():
+    """Check that Bluetooth can scan and pair, fixing what can be fixed
+    (a soft rfkill block, a stopped bluetoothd, a powered-off adapter).
+    Returns the adapter names; raises BluetoothUnavailable saying what's wrong."""
+    if not shutil.which("bluetoothctl"):
+        raise BluetoothUnavailable("Bluetooth tools aren't installed (bluetoothctl is missing; "
+                                   "install the bluez package)")
+    for d, soft, hard in bt_rfkill():
+        if hard:
+            raise BluetoothUnavailable(f"Bluetooth is turned off by a hardware switch ({d} hard block)")
+        if soft:
+            try:
+                with open(os.path.join(d, "soft"), "w") as f:
+                    f.write("0")
+                detail(f"unblocked Bluetooth ({d})")
+            except OSError as e:
+                raise BluetoothUnavailable(f"Bluetooth is blocked by rfkill and unblocking failed: {e}")
+    adapters = bt_adapters()
+    if not adapters:
+        raise BluetoothUnavailable(
+            "The board has no Bluetooth adapter: the kernel lists none in /sys/class/bluetooth. "
+            "The Bluetooth chip may need a driver, firmware or a loader service "
+            "(on some boards it shares the Wi-Fi chip and is attached over a serial port).")
+    code, out = bluetoothctl("show", timeout=6)
+    if code is None or BT_DAEMON_WAIT in out:
+        # bluetoothd isn't answering: start it once and ask again
+        bt_state_dir()
+        for cmd in (["systemctl", "reset-failed", "bluetooth"], ["systemctl", "start", "bluetooth"]):
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=20)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        code, out = bluetoothctl("show", timeout=6)
+        if code is None or BT_DAEMON_WAIT in out:
+            why = bt_service_status()
+            hint = ""
+            if "STATE_DIRECTORY" in why or os.path.islink(BT_STATE):
+                hint = (f"\n{BT_STATE} has to be a directory (setup bind-mounts it from /mutable); "
+                        "re-run setup to fix it.")
+            raise BluetoothUnavailable("The Bluetooth service (bluetoothd) isn't running"
+                                       + (f":\n{why}" if why else "; check 'systemctl status bluetooth'")
+                                       + hint)
+    if NO_CONTROLLER in out:
+        raise BluetoothUnavailable(
+            f"bluetoothd doesn't see the adapter ({', '.join(adapters)}); "
+            "try 'systemctl restart bluetooth' or check 'btmgmt info'")
+    if re.search(r"Powered:\s*no", out):
+        code, out = bluetoothctl("power", "on", timeout=10)
+        if code != 0 and "succeeded" not in out:
+            raise BluetoothUnavailable(f"Couldn't turn the Bluetooth adapter on: {out.strip()[-200:]}")
+    return adapters
+
+
+def bt_power_on():
+    """Best effort, for the daemon: never raises."""
+    try:
+        bluetoothctl("power", "on", timeout=10)
+    except OSError:
         pass
 
 
 def bt_devices(scan_seconds=8):
     """Nearby and known Bluetooth devices: [{address, name, likely_obd, ble}].
-    ble is True for devices found by a Bluetooth LE scan (needs bleak)."""
-    bt_power_on()
+    ble is True for devices found by a Bluetooth LE scan (needs bleak).
+    Raises BluetoothUnavailable when Bluetooth can't be used."""
+    bt_ready()
     if scan_seconds:
-        try:
-            subprocess.run(["bluetoothctl", "--timeout", str(int(scan_seconds)), "scan", "on"],
-                           capture_output=True, timeout=scan_seconds + 15)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    try:
-        out = subprocess.run(["bluetoothctl", "devices"], capture_output=True, text=True,
-                             timeout=15).stdout
-    except (OSError, subprocess.SubprocessError):
-        out = ""
+        bluetoothctl("--timeout", str(max(1, int(scan_seconds))), "scan", "on",
+                     timeout=scan_seconds + 5)
+    code, out = bluetoothctl("devices", timeout=6)
     devices = {}
     for line in out.splitlines():
         m = re.match(r"^Device\s+([0-9A-F:]{17})\s*(.*)$", line.strip(), re.I)
@@ -1545,7 +1674,7 @@ def bt_pair(mac, pin="1234", timeout=40):
         raise ValueError(f"not a Bluetooth address: {mac!r}")
     if not re.fullmatch(r"\d{4,16}", pin or ""):
         raise ValueError("the PIN must be 4-16 digits")
-    bt_power_on()
+    bt_ready()
     p = subprocess.Popen(["bluetoothctl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT)
     buf = b""

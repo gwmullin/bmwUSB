@@ -451,8 +451,15 @@ export class TelemetrySettingsController {
     this.scanBtn.textContent = 'Scanning...';
     this.devicesEl.replaceChildren();
     try {
-      const data = await fetchJson('cgi-bin/obd.sh?scan');
-      if (data.error) throw new Error(data.error);
+      // the board answers 400 with {"error": ...} saying why it can't scan
+      const res = await fetch('cgi-bin/obd.sh?scan', { cache: 'no-store' });
+      let data;
+      try {
+        data = await res.json();
+      } catch {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
       const devices = data.devices || [];
       if (devices.length === 0) {
         this.devicesEl.append(
@@ -477,7 +484,7 @@ export class TelemetrySettingsController {
         );
       }
     } catch (e) {
-      this.devicesEl.append(el('p', { className: 'muted-text' }, `Scan failed: ${e.message}`));
+      this.devicesEl.append(el('p', { className: 'muted-text pre-line' }, `Scan failed: ${e.message}`));
     } finally {
       this.scanBtn.disabled = false;
       this.scanBtn.textContent = 'Scan';

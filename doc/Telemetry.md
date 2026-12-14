@@ -25,6 +25,8 @@ for how they're made while driving.
   (unless `BMW_OBD=false`).
   On a Radxa Zero 3W check that `bluetoothctl list` shows a controller; if
   it doesn't, the board's Bluetooth needs enabling in its overlays first.
+  Scan checks this first and says what's missing instead of returning an
+  empty list.
 
 ## Setting it up
 
@@ -220,6 +222,9 @@ ls -l /backingfiles/bmw_obd/             # one log file per hour of driving
 
 | Symptom | Check |
 |---|---|
+| Scan: "no Bluetooth adapter" | The kernel has no `hci` device (`ls /sys/class/bluetooth`). The Bluetooth chip needs its driver, firmware or loader service, or enabling in the board's overlays. |
+| Scan: "bluetoothd isn't running" | The message includes `systemctl status bluetooth`. `status=238/STATE_DIRECTORY` means `/var/lib/bluetooth` is a link into `/mutable`, which systemd refuses (older setups made it one); re-run setup, which bind-mounts it instead. |
+| Scan: "doesn't see the adapter" / "hardware switch" | `sudo btmgmt info`, `rfkill list`. A soft rfkill block is lifted automatically. |
 | "No dongle set" | Pick one on the System tab and Save. |
 | "Not connected": `Host is down` / `No route to host` | Dongle unpowered (ignition off), out of range, or another phone is connected to it. |
 | "Not connected": `Permission denied` / `Connection refused` | Pair it (Pair button, PIN 1234 or 0000), or try channel 2: `bt:AA:BB:CC:DD:EE:FF@2`. |

@@ -425,14 +425,38 @@ function install_bmw_dependencies () {
         log_progress "couldn't install python3-bleak; Bluetooth LE dongles won't work (Classic ones will)"
     fi
     # pairings are kept in /var/lib/bluetooth, which has to survive the
-    # read-only root filesystem
-    if [ -d /var/lib/bluetooth ] && [ ! -L /var/lib/bluetooth ] && findmnt --mountpoint /mutable > /dev/null
+    # read-only root filesystem, so /mutable/var/lib/bluetooth is bind-mounted
+    # there. Older setups made it a symlink into /mutable instead, but
+    # bluetooth.service declares StateDirectory=bluetooth and systemd won't
+    # start it on such a link (status=238/STATE_DIRECTORY), so Bluetooth
+    # never worked on those boards.
+    if findmnt --mountpoint /mutable > /dev/null
     then
-      log_progress "Moving /var/lib/bluetooth to mutable"
       mkdir -p /mutable/var/lib
-      rm -rf /mutable/var/lib/bluetooth
-      mv /var/lib/bluetooth /mutable/var/lib/
-      ln -s /mutable/var/lib/bluetooth /var/lib/bluetooth
+      if [ -L /var/lib/bluetooth ]
+      then
+        log_progress "Replacing the /var/lib/bluetooth link with a bind mount from /mutable"
+        rm /var/lib/bluetooth
+      elif [ -d /var/lib/bluetooth ] && ! findmnt --mountpoint /var/lib/bluetooth > /dev/null &&
+           [ ! -e /mutable/var/lib/bluetooth ]
+      then
+        log_progress "Moving /var/lib/bluetooth to mutable"
+        mv /var/lib/bluetooth /mutable/var/lib/
+      fi
+      mkdir -p -m 0700 /mutable/var/lib/bluetooth /var/lib/bluetooth
+      if ! grep -q '^[^#]*[[:space:]]/var/lib/bluetooth[[:space:]]' /etc/fstab
+      then
+        echo "/mutable/var/lib/bluetooth /var/lib/bluetooth none bind,nofail,x-systemd.requires=/mutable 0 0" >> /etc/fstab
+      fi
+      systemctl daemon-reload &> /dev/null || true
+      findmnt --mountpoint /var/lib/bluetooth > /dev/null || mount /var/lib/bluetooth ||
+        log_progress "couldn't mount /var/lib/bluetooth; Bluetooth pairings won't be kept"
+      # bluetoothd waits for that mount
+      mkdir -p /etc/systemd/system/bluetooth.service.d
+      printf '[Unit]\nRequiresMountsFor=/var/lib/bluetooth\n' > /etc/systemd/system/bluetooth.service.d/dashcam-usb.conf
+      systemctl daemon-reload &> /dev/null || true
+      systemctl reset-failed bluetooth &> /dev/null || true
+      systemctl restart bluetooth &> /dev/null || log_progress "bluetooth.service didn't start; see 'systemctl status bluetooth'"
     fi
     systemctl enable bluetooth &> /dev/null || true
   fi

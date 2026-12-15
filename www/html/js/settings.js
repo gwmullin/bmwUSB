@@ -932,8 +932,8 @@ export class SettingsController {
             type: 'button', className: 'btn btn-sm', text: 'Use as dongle',
             onclick: () => { this.setEdit('BMW_OBD_DEVICE', dongleAddress(d)); this.render(); },
           }),
-          d.paired ? null : el('button', {
-            type: 'button', className: 'btn btn-sm', text: 'Pair…',
+          el('button', {
+            type: 'button', className: 'btn btn-sm', text: d.paired ? 'Re-pair…' : 'Pair…',
             onclick: async (e) => {
               const pin = await this.promptDialog(pinPrompt(d.name || d.address, d.ble));
               if (pin == null) return;

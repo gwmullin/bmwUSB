@@ -475,10 +475,10 @@ class Transport:
             pass
 
 
-def open_transport(spec, timeout=10.0):
+def open_transport(spec, timeout=10.0, abort_if=None):
     kind, a, b = parse_device(spec)
     if kind == "ble":
-        return BleTransport(a, timeout=max(timeout, 20.0))
+        return BleTransport(a, timeout=max(timeout, 20.0), abort_if=abort_if)
     if kind == "bt":
         if not hasattr(socket, "AF_BLUETOOTH"):
             raise OSError("this Python has no Bluetooth socket support")
@@ -525,6 +525,10 @@ STANDARD_SERVICES = {f"0000{x}-0000-1000-8000-00805f9b34fb" for x in ("1800", "1
 # services BLE OBD dongles commonly use for their serial data, tried first
 KNOWN_SERVICES = [f"0000{x}-0000-1000-8000-00805f9b34fb" for x in ("fff0", "ffe0", "18f0")]
 BLE_CHUNK = 20          # bytes per write: fits the smallest BLE packet
+
+
+class BlePaused(OSError):
+    """Connection attempt aborted so pairing (or shutdown) can use the adapter."""
 
 
 def import_bleak():
@@ -598,6 +602,15 @@ def ble_error(address, e):
         return OSError(f"BLE connection to {address} failed: {msg}. The dongle wants pairing: "
                        "use Pair (an OBDLink CX accepts it in the first 5 minutes after it's "
                        "powered on; passkey 123456)")
+    # When a BLE dongle like the OBDLink CX drops an unencrypted or stale-bonded
+    # connection during StartNotify/Connect, bleak's BlueZ D-Bus backend closes
+    # its method-call bus on the disconnect signal and aborts in-flight calls
+    # with EOFError (or "failed to discover services, device disconnected").
+    if isinstance(e, EOFError) or msg == "EOFError" or "device disconnected" in msg.lower():
+        return OSError(f"BLE connection to {address} dropped during setup ({msg}). "
+                       "The dongle likely refused an unpaired or stale bond: use Pair "
+                       "(an OBDLink CX accepts pairing only in the first 5 minutes after it's "
+                       "powered on; unplug it, plug it back in and pair with passkey 123456)")
     if isinstance(e, OSError) and not msg.startswith("BLE"):
         return OSError(f"BLE connection to {address} failed: {msg}")
     if isinstance(e, OSError):
@@ -605,17 +618,31 @@ def ble_error(address, e):
     return OSError(f"BLE connection to {address} failed: {msg}")
 
 
+def bt_disconnect_stale(address):
+    """If bluetoothd itself holds an open connection to address, disconnect it
+    so a single-connection BLE dongle resumes advertising for bleak."""
+    if not shutil.which("bluetoothctl"):
+        return False
+    code, info = bluetoothctl("info", address, timeout=4)
+    if code != 0 or not re.search(r"^\s*Connected:\s*yes\b", info, re.I | re.M):
+        return False
+    bluetoothctl("disconnect", address, timeout=5)
+    detail(f"disconnected stale BlueZ link to {address}")
+    return True
+
+
 class BleTransport:
     """The Transport interface over a BLE dongle: commands are written to one
     GATT characteristic and the answers arrive as notifications on another.
     bleak is asyncio-based, so it runs in an event loop on its own thread."""
 
-    def __init__(self, address, timeout=20.0):
+    def __init__(self, address, timeout=20.0, abort_if=None):
         bleak = import_bleak()
         if bleak is None:
             raise OSError("Bluetooth LE dongles need the bleak Python module "
                           "(apt-get install python3-bleak)")
         self.address = address
+        self.abort_if = abort_if
         self.buf = bytearray()
         self.cond = threading.Condition()
         self.closed = False
@@ -624,30 +651,66 @@ class BleTransport:
         self.thread = threading.Thread(target=self.loop.run_forever, name="bmwobd-ble", daemon=True)
         self.thread.start()
         try:
-            self._run(self._connect(bleak), timeout)
+            self._run(self._connect(bleak), timeout, abort_if=abort_if)
+        except BlePaused:
+            self.close()
+            raise
         except Exception as e:
             self.close()
             raise ble_error(address, e) from e
 
-    def _run(self, coro, timeout):
+    def _run(self, coro, timeout, abort_if=None):
         fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        deadline = time.monotonic() + timeout
         try:
-            return fut.result(timeout)
-        except concurrent.futures.TimeoutError:
-            # stop the attempt, or bluetoothd stays busy connecting and the
-            # next try fails with "InProgress"
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise concurrent.futures.TimeoutError()
+                if abort_if and abort_if():
+                    raise BlePaused("paused for pairing")
+                try:
+                    return fut.result(min(0.5, left))
+                except concurrent.futures.TimeoutError:
+                    continue
+        except BaseException:
+            # stop the attempt and let BleakClient's cancellation handler send
+            # Disconnect to bluetoothd before close() stops the event loop, or
+            # bluetoothd stays busy connecting and the next try fails with "InProgress"
             fut.cancel()
+            try:
+                fut.result(3)
+            except BaseException:
+                pass
             raise
 
     async def _connect(self, bleak):
-        client = bleak.BleakClient(self.address, disconnected_callback=self._on_disconnect)
-        await client.connect()
-        self.client = client
-        services = getattr(client, "services", None)
-        if not services:
-            services = await client.get_services()     # bleak < 0.20
-        self.write_char, self.notify_char, self.response = pick_characteristics(list(services))
-        await client.start_notify(self.notify_char, self._on_notify)
+        for attempt in (0, 1):
+            self.closed = False
+            client = bleak.BleakClient(self.address, disconnected_callback=self._on_disconnect)
+            self.client = client
+            try:
+                await client.connect()
+                services = getattr(client, "services", None)
+                if not services:
+                    services = await client.get_services()     # bleak < 0.20
+                self.write_char, self.notify_char, self.response = pick_characteristics(list(services))
+                await client.start_notify(self.notify_char, self._on_notify)
+                break
+            except Exception as e:
+                msg = str(e) or e.__class__.__name__
+                if attempt == 0 and "was not found" in msg and bt_disconnect_stale(self.address):
+                    await asyncio.sleep(0.5)
+                    continue
+                if attempt == 0 and (isinstance(e, EOFError) or "le-connection-abort" in msg
+                                     or "InProgress" in msg):
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+                    await asyncio.sleep(1.0)
+                    continue
+                raise
         detail(f"BLE {self.address}: writing to {self.write_char.uuid if hasattr(self.write_char, 'uuid') else self.write_char}, "
                f"answers from {self.notify_char.uuid if hasattr(self.notify_char, 'uuid') else self.notify_char}")
 
@@ -705,13 +768,18 @@ def ble_scan(seconds=6):
     bleak = import_bleak()
     if bleak is None:
         return []
-    try:
-        found = asyncio.run(asyncio.wait_for(bleak.BleakScanner.discover(timeout=seconds),
-                                             seconds + 10))
-    except Exception as e:
-        detail(f"BLE scan failed: {e}")
-        return []
-    return [{"address": d.address.upper(), "name": d.name or ""} for d in found]
+    for attempt in (0, 1):
+        try:
+            found = asyncio.run(asyncio.wait_for(bleak.BleakScanner.discover(timeout=seconds),
+                                                 seconds + 10))
+            return [{"address": d.address.upper(), "name": d.name or ""} for d in found]
+        except Exception as e:
+            if attempt == 0 and "InProgress" in str(e):
+                time.sleep(0.5)
+                continue
+            detail(f"BLE scan failed: {e or e.__class__.__name__}")
+            return []
+    return []
 
 
 class ObdError(Exception):
@@ -1692,7 +1760,11 @@ class Daemon:
                 try:
                     self.session()
                     backoff = 5
+                except BlePaused:
+                    continue
                 except (OSError, ObdError, ConnectionError) as e:
+                    if self.stopping or daemon_paused():
+                        continue
                     msg = str(e) or e.__class__.__name__
                     if self.status.get("error") != msg:
                         log(f"{self.settings['device']}: {msg}; retrying")
@@ -1711,7 +1783,7 @@ class Daemon:
         self.set_status("connecting", force=True, error=None)
         if kind in ("bt", "ble"):
             bt_power_on()
-        t = open_transport(dev)
+        t = open_transport(dev, abort_if=lambda: self.stopping or daemon_paused())
         try:
             elm = ELM327(t)
             elm.init()
@@ -1790,6 +1862,7 @@ class Daemon:
 # ---------------------------------------------------------------------------
 
 OBD_NAME_RE = re.compile(r"obd|elm|vgate|v-link|vlink|icar|konnwei|veepeak|carista|scan", re.I)
+BLE_NAME_RE = re.compile(r"obdlink\s*cx|\bble\b", re.I)
 
 
 BT_SYSFS = "/sys/class/bluetooth"
@@ -1932,9 +2005,28 @@ def bt_power_on():
         pass
 
 
+def bt_info_is_ble(info, name=""):
+    """Whether bluetoothctl's 'info' output (or device name) identifies a BLE-only
+    dongle even when it wasn't heard in a live bleak scan (e.g. while connected)."""
+    if BLE_NAME_RE.search(name or ""):
+        return True
+    if not info:
+        return False
+    if re.search(r"00001101-0000-1000-8000-00805f9b34fb|^\s*Class:\s*0x", info, re.I | re.M):
+        return False
+    low = info.lower()
+    if re.search(r"^device\s+[0-9a-f:]{17}\s+\(random\)", low, re.M):
+        return True
+    if re.search(r"^\s*advertising(flags|data):", low, re.M):
+        return True
+    return any(u in low for u in (*KNOWN_SERVICES, "00001800-0000-1000-8000-00805f9b34fb",
+                                  "00001801-0000-1000-8000-00805f9b34fb"))
+
+
 def bt_devices(scan_seconds=8):
     """Nearby and known Bluetooth devices: [{address, name, likely_obd, ble}].
-    ble is True for devices found by a Bluetooth LE scan (needs bleak).
+    ble is True for devices found by a Bluetooth LE scan (needs bleak) or known
+    from BlueZ's cached GATT/advertising info.
     Raises BluetoothUnavailable when Bluetooth can't be used."""
     bt_ready()
     if scan_seconds:
@@ -1957,6 +2049,11 @@ def bt_devices(scan_seconds=8):
     devices = list(devices.values())
     for d in devices:
         d["likely_obd"] = bool(OBD_NAME_RE.search(d["name"]))
+        if not d["ble"] and BLE_NAME_RE.search(d["name"]):
+            d["ble"] = True
+        elif not d["ble"] and d["likely_obd"]:
+            _, info = bluetoothctl("info", d["address"], timeout=3)
+            d["ble"] = bt_info_is_ble(info, d["name"])
     devices.sort(key=lambda d: (not d["likely_obd"], d["name"] == "", d["name"].lower()))
     return devices
 
@@ -1999,7 +2096,7 @@ def pair_hint(text, ble, seen):
     if not seen:
         return ("The dongle wasn't seen. It has to be awake (plugged in, ignition on) and not "
                 "connected to a phone or another app. An OBDLink CX sleeps when the car is off.")
-    if ble and AUTH_ERRORS.search(text):
+    if ble and (AUTH_ERRORS.search(text) or "Failed to pair" in text):
         return ("Bluetooth LE dongles only accept a new pairing for a short time after they're "
                 "powered on (the OBDLink CX: 5 minutes). Unplug the dongle, plug it back in and "
                 "pair straight away. Its passkey is 123456. Close phone apps that use it first.")
@@ -2027,21 +2124,26 @@ def bt_pair(mac, pin="1234", timeout=25, ble=None, find_seconds=15):
     bt_ready()
     # the logger retries its dongle every few seconds; a connection attempt of
     # its own would make this pairing fail with "InProgress"
-    pause_daemon(find_seconds + timeout + 30)
+    pause_daemon(find_seconds + timeout + 40)
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 25
         while read_status().get("state") == "connecting" and time.monotonic() < deadline:
-            time.sleep(0.5)
+            time.sleep(0.3)
         return _bt_pair_session(mac, pin, timeout, ble, find_seconds)
     finally:
         resume_daemon()
 
 
 def _bt_pair_session(mac, pin, timeout, ble, find_seconds):
-    p = subprocess.Popen(["bluetoothctl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT)
+    # Pass --agent KeyboardOnly at startup: without --agent, bluetoothctl auto-registers
+    # its default agent on D-Bus startup, making an immediate "agent KeyboardOnly" +
+    # "default-agent" race fail with "Failed to register agent object" / "No agent is registered".
+    p = subprocess.Popen(["bluetoothctl", "--agent", "KeyboardOnly"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = b""
-    sent_upto = 0        # transcript already answered (prompts repeat in the scrollback)
+    sent_upto = 0        # transcript already checked for prompts
+    pin_sent = False
+    answered_yes = set()
 
     def send(line):
         try:
@@ -2055,41 +2157,68 @@ def _bt_pair_session(mac, pin, timeout, ble, find_seconds):
 
     def pump(until, seconds):
         """Read output until until(text) is true or the time is up."""
-        nonlocal buf, sent_upto
+        nonlocal buf, sent_upto, pin_sent
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             t = text()
-            new = t[sent_upto:]
-            if re.search(r"Enter PIN code|PIN code:|Enter passkey", new, re.I):
+            pm = None if pin_sent else re.search(r"Enter PIN code:|Enter passkey", t[sent_upto:], re.I)
+            if pm:
                 send(pin)
-                sent_upto = len(t)
-            elif re.search(r"Confirm passkey|Request confirmation|Authorize service|"
-                           r"Accept pairing|\(yes/no\)", new, re.I):
-                send("yes")
-                sent_upto = len(t)
+                pin_sent = True
+                sent_upto += pm.end()
+            # Only answer armed "(yes/no):" prompts (not the preceding "Request confirmation"
+            # notice, before bt_shell_prompt_input sets saved_prompt), and deduplicate readline
+            # redraws of the same prompt line caused by interleaved [CHG] lines.
+            base = sent_upto
+            for m in re.finditer(r"([^\r\n]*\(yes/no\):)", t[base:], re.I):
+                prompt = re.sub(r"\s+", " ", m[1]).strip().lower()
+                if prompt not in answered_yes:
+                    answered_yes.add(prompt)
+                    send("yes")
+                sent_upto = base + m.end()
             if until(t):
                 return True
-            r, _, _ = select.select([p.stdout], [], [], 0.3)
+            r, _, _ = select.select([p.stdout], [], [], min(0.3, max(0.0, end - time.monotonic())))
             if r:
                 chunk = os.read(p.stdout.fileno(), 4096)
                 if not chunk:
-                    return until(text())
+                    return bool(until(text()))
                 buf += chunk
-        return False
+        return bool(until(text()))
 
     mac_re = re.escape(mac)
     ok = seen = False
     try:
-        send("agent KeyboardOnly")
+        if not pump(lambda t: "Agent registered" in t, 2):
+            send("agent KeyboardOnly")
+            pump(lambda t: "Agent registered" in t or "already registered" in t, 2)
+        start = len(text())
         send("default-agent")
-        pump(lambda t: "Default agent request successful" in t or "No agent is registered" in t, 3)
+        pump(lambda t: "Default agent request successful" in t[start:], 3)
+        # Clear any stale or partial bond first: an old LE bond makes BlueZ return
+        # AlreadyExists without re-pairing or page Classic BR/EDR (Page Timeout),
+        # and removing also drops any leftover BlueZ connection to the dongle.
+        start = len(text())
+        send(f"remove {mac}")
+        pump(lambda t: re.search(r"Device has been removed|not available|Failed to remove",
+                                 t[start:], re.I), 3)
         # make sure bluetoothd knows the device and it's awake: wait for its advertising
         start = len(text())
-        send("scan on")
+        send("scan le" if ble else "scan on")
+        if ble:
+            pump(lambda t: re.search(rf"Discovery started|Invalid argument|Failed to set scan|"
+                                     rf"(NEW|CHG)\]\s+Device\s+{mac_re}", t[start:], re.I), 2)
+            if re.search(r"Invalid argument|Failed to set scan", text()[start:], re.I):
+                start = len(text())
+                send("scan on")
         seen = pump(lambda t: re.search(rf"(NEW|CHG)\]\s+Device\s+{mac_re}", t[start:], re.I),
                     find_seconds)
+        if seen and ble is None and BLE_NAME_RE.search(text()[start:]):
+            ble = True
+        stop = len(text())
         send("scan off")
-        pump(lambda t: False, 1)
+        pump(lambda t: re.search(r"Discovery stopped|Failed to stop|Failed to set scan",
+                                 t[stop:], re.I), 2)
         if seen:
             start = len(text())
             send(f"pair {mac}")
@@ -2097,8 +2226,17 @@ def _bt_pair_session(mac, pin, timeout, ble, find_seconds):
                                      r"not available", t[start:]), timeout)
             ok = bool(re.search(r"Pairing successful|AlreadyExists", text()[start:]))
             if ok:
+                t_start = len(text())
                 send(f"trust {mac}")
-                pump(lambda t: re.search(r"trust succeeded|Trusted: yes", t[start:]), 5)
+                pump(lambda t: re.search(r"trust succeeded|Trusted: yes", t[t_start:]), 5)
+                # bluetoothd keeps the BLE link connected after pairing; single-connection
+                # dongles like the OBDLink CX stop advertising while connected, which makes
+                # bleak's connection scan fail with "was not found".
+                d_start = len(text())
+                send(f"disconnect {mac}")
+                pump(lambda t: re.search(r"Successful disconnected|Connected: no|"
+                                         r"Failed to disconnect|not available",
+                                         t[d_start:], re.I), 5)
         send("quit")
         try:
             p.wait(5)
@@ -2116,7 +2254,8 @@ def _bt_pair_session(mac, pin, timeout, ble, find_seconds):
     t = text()
     tail = [ln for ln in t.strip().splitlines()
             if ln.strip() and not re.search(r"RSSI|TxPower|ManufacturerData|ServiceData|"
-                                            r"^\s*[0-9a-f]{2}( [0-9a-f]{2})+", ln, re.I)][-8:]
+                                            r"Advertising(Flags|Data)|\[DEL\]\s+Controller|"
+                                            r"^\s*[0-9a-f]{2}( [0-9a-f]{2})+", ln, re.I)][-12:]
     message = "\n".join(tail)
     if not ok:
         hint = pair_hint(t, ble, seen)
@@ -2305,7 +2444,10 @@ def cmd_web(args):
         else:
             raise ValueError(f"unknown action {args.action}")
     except (ValueError, OSError, subprocess.SubprocessError) as e:
-        print(json.dumps({"error": str(e)}))
+        print(json.dumps({"error": str(e) or type(e).__name__}))
+        return 1
+    except Exception as e:
+        print(json.dumps({"error": f"internal error: {type(e).__name__}: {e}"}))
         return 1
     print(json.dumps(out))
     return 0

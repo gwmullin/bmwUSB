@@ -917,6 +917,120 @@ class BleTest(EnvTest):
         self.assertFalse(devices["00:1D:A5:68:98:8B"]["ble"])
         self.assertFalse(devices["F0:99:B6:44:55:66"]["likely_obd"])
 
+    def test_scan_marks_cached_ble_when_not_advertising(self):
+        # When bleak sees nothing (e.g. a single-connection BLE dongle is still held
+        # open by BlueZ and stopped advertising), bt_devices still recognizes OBDLink CX
+        # by name and BLE GATT dongles from bluetoothctl info without misclassifying Classic SPP.
+        sys.modules["bleak"] = None
+        import subprocess
+        real_run = bmwobd.subprocess.run
+        infos = {
+            "AA:BB:CC:DD:EE:02": ("Device AA:BB:CC:DD:EE:02 (public)\n"
+                                  "\tUUID: Vendor specific (0000fff0-0000-1000-8000-00805f9b34fb)\n"),
+            "AA:BB:CC:DD:EE:03": ("Device AA:BB:CC:DD:EE:03 (public)\n"
+                                  "\tClass: 0x00001f00\n"
+                                  "\tUUID: Serial Port (00001101-0000-1000-8000-00805f9b34fb)\n"),
+        }
+
+        def fake_run(cmd, **kw):
+            if cmd[-1] == "devices":
+                out = ("Device AA:BB:CC:DD:EE:01 OBDLink CX\n"
+                       "Device AA:BB:CC:DD:EE:02 Vgate iCar\n"
+                       "Device AA:BB:CC:DD:EE:03 OBDII\n")
+            elif len(cmd) >= 3 and cmd[-2] == "info":
+                out = infos.get(cmd[-1], "")
+            else:
+                out = ""
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        bmwobd.subprocess.run = fake_run
+        real_ready, bmwobd.bt_ready = bmwobd.bt_ready, (lambda: ["hci0"])
+        try:
+            devices = {d["address"]: d for d in bmwobd.bt_devices(scan_seconds=0)}
+        finally:
+            bmwobd.subprocess.run = real_run
+            bmwobd.bt_ready = real_ready
+        self.assertTrue(devices["AA:BB:CC:DD:EE:01"]["ble"])
+        self.assertTrue(devices["AA:BB:CC:DD:EE:02"]["ble"])
+        self.assertFalse(devices["AA:BB:CC:DD:EE:03"]["ble"])
+
+    def test_eof_retry_and_error_hint(self):
+        # Transient D-Bus EOFError on first start_notify succeeds on retry;
+        # persistent EOFError (dongle dropping an unpaired/stale bond) gives a clear hint.
+        mod = fake_bleak()
+        attempts = {"n": 0, "limit": 1}
+        orig_start = mod.BleakClient.start_notify
+
+        async def flaky_notify(client, char, cb):
+            attempts["n"] += 1
+            if attempts["n"] <= attempts["limit"]:
+                raise EOFError()
+            await orig_start(client, char, cb)
+
+        mod.BleakClient.start_notify = flaky_notify
+        sys.modules["bleak"] = mod
+        t = bmwobd.open_transport("ble:00:04:3E:9A:BC:DE")
+        t.close()
+        self.assertEqual(attempts["n"], 2)
+
+        attempts["n"] = 0
+        attempts["limit"] = 5
+        with self.assertRaisesRegex(OSError, r"dropped during setup \(EOFError\).*5 minutes.*123456"):
+            bmwobd.open_transport("ble:00:04:3E:9A:BC:DE")
+
+    def test_disconnects_stale_bluez_link_when_not_found(self):
+        import subprocess
+        state = {"bluez_connected": True, "disconnects": 0}
+        mod = fake_bleak()
+        orig_connect = mod.BleakClient.connect
+
+        async def connect_when_free(client):
+            if state["bluez_connected"]:
+                raise RuntimeError(f"Device with address {client.address} was not found.")
+            await orig_connect(client)
+
+        mod.BleakClient.connect = connect_when_free
+        sys.modules["bleak"] = mod
+        real_run, real_which = bmwobd.subprocess.run, bmwobd.shutil.which
+
+        def fake_run(cmd, **kw):
+            if cmd[1:2] == ["info"]:
+                out = f"Device {cmd[2]} (public)\n\tConnected: {'yes' if state['bluez_connected'] else 'no'}\n"
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+            if cmd[1:2] == ["disconnect"]:
+                state["bluez_connected"] = False
+                state["disconnects"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "Successful disconnected\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        bmwobd.subprocess.run = fake_run
+        bmwobd.shutil.which = lambda name: "/usr/bin/" + name
+        try:
+            t = bmwobd.open_transport("ble:00:04:3E:9A:BC:DE")
+            t.close()
+        finally:
+            bmwobd.subprocess.run, bmwobd.shutil.which = real_run, real_which
+        self.assertEqual(state["disconnects"], 1)
+
+    def test_pause_aborts_inflight_ble_connect(self):
+        import asyncio
+        mod = fake_bleak()
+
+        async def slow_connect(client):
+            await asyncio.sleep(10)
+
+        mod.BleakClient.connect = slow_connect
+        sys.modules["bleak"] = mod
+        t0 = time.monotonic()
+        threading.Timer(0.15, lambda: bmwobd.pause_daemon(30)).start()
+        try:
+            with self.assertRaises(bmwobd.BlePaused):
+                bmwobd.open_transport("ble:00:04:3E:9A:BC:DE", abort_if=bmwobd.daemon_paused)
+        finally:
+            bmwobd.resume_daemon()
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertTrue(mod.log["disconnected"])
+
 
 
 class BluetoothReadyTest(unittest.TestCase):
@@ -1035,32 +1149,101 @@ class BluetoothReadyTest(unittest.TestCase):
 
 FAKE_BLUETOOTHCTL = r"""#!/usr/bin/env python3
 # a stand-in for bluetoothctl's interactive mode; FAKE_BT says how the dongle behaves
-import os, sys
+import os, sys, time
 mode = os.environ.get("FAKE_BT", "ok")
+log_path = os.environ.get("FAKE_BT_LOG", "")
 mac = "48:23:35:E5:0C:FC"
+# BlueZ bluetoothctl always registers an agent at startup (KeyboardDisplay unless --agent is given),
+# so a later "agent KeyboardOnly" fails with "Failed to register agent object".
+agent_cap = sys.argv[sys.argv.index("--agent") + 1] if "--agent" in sys.argv else "KeyboardDisplay"
+default_agent = False
+stale = mode == "stale-bond"
+connected = mode == "stale-bond"
 def say(text):
     sys.stdout.write("\x1b[0;94m" + text + "\x1b[0m\n"); sys.stdout.flush()
+def rec(line):
+    if log_path:
+        with open(log_path, "a") as f:
+            f.write(line + "\n")
+rec("ARGV " + " ".join(sys.argv[1:]))
+say("Agent registered")
 for line in sys.stdin:
     cmd = line.strip()
-    if cmd == "default-agent":
+    rec(cmd)
+    if cmd.startswith("agent "):
+        say("Failed to register agent object")
+    elif cmd == "default-agent":
+        default_agent = True
         say("Default agent request successful")
-    elif cmd == "scan on":
-        say("Discovery started")
-        if mode != "asleep":
+    elif cmd == f"remove {mac}":
+        if stale:
+            stale = False
+            connected = False
+            say("Device has been removed")
+        else:
+            say(f"Device {mac} not available")
+    elif cmd in ("scan le", "scan on"):
+        if cmd == "scan le" and mode == "no-scan-le":
+            say("Invalid argument le")
+            continue
+        say("SetDiscoveryFilter success" if cmd == "scan le" else "Discovery started")
+        if cmd == "scan le":
+            say("Discovery started")
+        if mode != "asleep" and not connected:
             say(f"[NEW] Device {mac} OBDLink CX")
             say(f"[CHG] Device {mac} RSSI: -60")
+    elif cmd == "scan off":
+        say("Discovery stopped")
     elif cmd.startswith("pair "):
         say(f"Attempting to pair with {mac}")
+        if not default_agent or agent_cap != "KeyboardOnly":
+            say("Failed to pair: org.bluez.Error.AuthenticationRejected")
+            continue
+        if stale:
+            say("Failed to pair: org.bluez.Error.PageTimeout")
+            continue
         if mode == "window-closed":
             say("Failed to pair: org.bluez.Error.AuthenticationFailed")
             continue
+        if mode == "generic-fail":
+            say("Failed to pair: org.bluez.Error.Failed")
+            continue
+        if mode == "confirm-redraw":
+            # BlueZ prints "Request confirmation" before arming the "(yes/no):" prompt,
+            # and redraws the prompt when [CHG] lines arrive.
+            say("Request confirmation")
+            time.sleep(0.05)
+            sys.stdout.write("[agent] Confirm passkey 123456 (yes/no): ")
+            sys.stdout.write(f"\r\x1b[K[CHG] Device {mac} RSSI: -58\n[agent] Confirm passkey 123456 (yes/no): ")
+            sys.stdout.flush()
+            ans1 = sys.stdin.readline().strip()
+            rec("ANS1 " + ans1)
+            say("Authorize service")
+            time.sleep(0.05)
+            sys.stdout.write("[agent] Authorize service 0000fff0-0000-1000-8000-00805f9b34fb (yes/no): ")
+            sys.stdout.flush()
+            ans2 = sys.stdin.readline().strip()
+            rec("ANS2 " + ans2)
+            connected = ans1 == "yes" and ans2 == "yes"
+            say("Pairing successful" if connected else "Failed to pair: org.bluez.Error.AuthenticationFailed")
+            continue
+        say("Request passkey")
         sys.stdout.write("[agent] Enter passkey (number in 0-999999): "); sys.stdout.flush()
         key = sys.stdin.readline().strip()
-        say("Pairing successful" if key == "123456" else "Failed to pair: org.bluez.Error.AuthenticationFailed")
+        rec("KEY " + key)
+        connected = key == "123456"
+        say("Pairing successful" if connected else "Failed to pair: org.bluez.Error.AuthenticationFailed")
     elif cmd.startswith("trust "):
         say(f"Changing {mac} trust succeeded")
+    elif cmd == f"disconnect {mac}":
+        connected = False
+        say(f"Attempting to disconnect from {mac}")
+        say("Successful disconnected")
     elif cmd == "quit":
+        say("[DEL] Controller 11:22:33:44:55:66 BlueZ [default]")
         break
+    else:
+        say(f"Invalid command in menu main: {cmd}")
 """
 
 
@@ -1076,21 +1259,57 @@ class PairTest(EnvTest):
             f.write(FAKE_BLUETOOTHCTL)
         os.chmod(exe, 0o755)
         os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+        self.bt_log = os.path.join(self.d, "bt.log")
+        os.environ["FAKE_BT_LOG"] = self.bt_log
         self.real_ready, bmwobd.bt_ready = bmwobd.bt_ready, (lambda: ["hci0"])
 
     def tearDown(self):
         bmwobd.bt_ready = self.real_ready
+        os.environ.pop("FAKE_BT_LOG", None)
         super().tearDown()
 
-    def pair(self, mode, pin="123456"):
+    def pair(self, mode, pin="123456", ble=True):
+        if os.path.exists(self.bt_log):
+            os.unlink(self.bt_log)
         os.environ["FAKE_BT"] = mode
-        return bmwobd.bt_pair(self.MAC, pin, ble=True, find_seconds=2, timeout=5)
+        return bmwobd.bt_pair(self.MAC, pin, ble=ble, find_seconds=2, timeout=5)
+
+    def bt_commands(self):
+        return read(self.bt_log).splitlines() if os.path.exists(self.bt_log) else []
 
     def test_pairs_with_passkey(self):
         ok, text = self.pair("ok")
         self.assertTrue(ok, text)
         self.assertIn("Pairing successful", text)
         self.assertFalse(os.path.exists(bmwobd.pause_path()))      # logger resumed
+        cmds = self.bt_commands()
+        self.assertIn("ARGV --agent KeyboardOnly", cmds)
+        self.assertNotIn("agent KeyboardOnly", cmds)
+        self.assertIn(f"remove {self.MAC}", cmds)
+        self.assertIn("scan le", cmds)
+        self.assertIn(f"disconnect {self.MAC}", cmds)
+
+    def test_replaces_stale_bond_and_disconnects(self):
+        ok, text = self.pair("stale-bond")
+        self.assertTrue(ok, text)
+        self.assertIn("Pairing successful", text)
+        cmds = self.bt_commands()
+        self.assertLess(cmds.index(f"remove {self.MAC}"), cmds.index("scan le"))
+        self.assertLess(cmds.index(f"trust {self.MAC}"), cmds.index(f"disconnect {self.MAC}"))
+
+    def test_confirmation_and_redraw_prompts(self):
+        ok, text = self.pair("confirm-redraw")
+        self.assertTrue(ok, text)
+        cmds = self.bt_commands()
+        self.assertEqual([c for c in cmds if c.startswith("ANS")], ["ANS1 yes", "ANS2 yes"])
+        self.assertFalse(any(c == "yes" for c in cmds))             # never sent as a shell command
+
+    def test_scan_le_falls_back_to_scan_on(self):
+        ok, text = self.pair("no-scan-le")
+        self.assertTrue(ok, text)
+        cmds = self.bt_commands()
+        self.assertIn("scan le", cmds)
+        self.assertIn("scan on", cmds)
 
     def test_wrong_passkey(self):
         ok, text = self.pair("ok", pin="1234")
@@ -1101,6 +1320,13 @@ class PairTest(EnvTest):
         ok, text = self.pair("window-closed")
         self.assertFalse(ok)
         self.assertIn("plug it back in", text)
+
+    def test_generic_pair_failure_gives_ble_hint(self):
+        # bluetoothctl prints org.bluez.Error.Failed (without the underlying
+        # le-connection-abort message) when an OBDLink CX rejects pairing.
+        ok, text = self.pair("generic-fail", ble=None)
+        self.assertFalse(ok)
+        self.assertIn("5 minutes", text)
 
     def test_dongle_asleep(self):
         ok, text = self.pair("asleep")
@@ -1131,6 +1357,10 @@ class BleErrorTest(unittest.TestCase):
         self.assertIn("timed out", str(bmwobd.ble_error(a, TimeoutError())))
         self.assertIn("wants pairing", str(bmwobd.ble_error(a, RuntimeError("[org.bluez.Error.NotPermitted] Insufficient Authentication"))))
         self.assertIn("asleep", str(bmwobd.ble_error(a, RuntimeError(f"Device with address {a} was not found."))))
+        eof_msg = str(bmwobd.ble_error(a, EOFError()))
+        self.assertIn("dropped during setup (EOFError)", eof_msg)
+        self.assertIn("123456", eof_msg)
+        self.assertIn("dropped during setup", str(bmwobd.ble_error(a, RuntimeError("failed to discover services, device disconnected"))))
         self.assertEqual(str(bmwobd.ble_error(a, RuntimeError("boom"))), f"BLE connection to {a} failed: boom")
 
 def types_ns(**kw):

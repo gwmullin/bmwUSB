@@ -490,7 +490,7 @@ export class TelemetrySettingsController {
   async pair() {
     const m = this.deviceEl.value.trim().match(/^(?:bt:|ble:)?([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/);
     if (!m) {
-      this.msgEl.textContent = 'Enter or pick a Bluetooth dongle (bt:AA:BB:CC:DD:EE:FF) first.';
+      this.msgEl.textContent = 'Enter or pick a Bluetooth dongle (bt:AA:BB:CC:DD:EE:FF or ble:AA:BB:CC:DD:EE:FF) first.';
       return;
     }
     const ble = /^ble:/i.test(this.deviceEl.value.trim());
@@ -510,9 +510,14 @@ export class TelemetrySettingsController {
     this.msgEl.textContent = 'Looking for the dongle and pairing (up to a minute)...';
     try {
       const data = await this.post('cgi-bin/obd.sh?pair', { address: m[1].toUpperCase(), pin, ble });
-      this.msgEl.textContent = data.ok
-        ? 'Paired. Save to start using it.'
-        : `Pairing failed: ${data.output || 'no answer'}`;
+      if (data.ok) {
+        this.msgEl.textContent = this.dirty
+          ? 'Paired. Save to start using it.'
+          : 'Paired. The logger will connect within a few seconds.';
+        if (!this.dirty) this.refresh();
+      } else {
+        this.msgEl.textContent = `Pairing failed: ${data.output || 'no answer'}`;
+      }
     } catch (e) {
       this.msgEl.textContent = `Pairing failed: ${e.message}`;
     } finally {

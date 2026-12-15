@@ -449,6 +449,70 @@ class MockState:
             wifi_backend=lambda: netcaps.wifi_backend(self.net_system),
             detect=lambda: netcaps.detect(self.net_system))
         self.start_board_stats()
+        self.start_obd_log()
+
+    def start_obd_log(self):
+        """OBD tab: bmwobd's log files, as the daemon writes them, for two
+        earlier drives (each its own boot), then the fake car's values five
+        times a second while the mock logger is connected."""
+        self.obd_dir = str(self.base / "bmw_obd")
+        os.makedirs(self.obd_dir, exist_ok=True)
+        now = time.time()
+
+        def drive(boot, start, seconds, hz=5, t0=0.0):
+            path = os.path.join(self.obd_dir, f"obd_{boot}_{100:08d}.jsonl")
+            if os.path.exists(path):
+                return
+            car, brake, last = bmwobd.FakeCar(), bmwobd.BrakeEstimator(), {}
+            with open(path, "w") as f:
+                f.write(json.dumps({"boot": boot, "m": 100, "t": start, "fields": []}) + "\n")
+                for i in range(int(seconds * hz)):
+                    dt = i / hz
+                    f.write(json.dumps({"m": round(100 + dt, 3), "t": round(start + dt, 3),
+                                        "v": self.obd_row(car, brake, last, dt, t0 + dt)},
+                                       separators=(",", ":")) + "\n")
+            os.utime(path, (start + seconds, start + seconds))
+
+        drive("devdrive1", now - 6 * 3600, 40 * 60)
+        drive("devdrive2", now - 2 * 3600, 25 * 60, t0=17)
+        self.obd_live_path = os.path.join(self.obd_dir, f"obd_devlive{int(now)}_{100:08d}.jsonl")
+
+        def tick():
+            car, brake, last = self.fake_car, bmwobd.BrakeEstimator(), {}
+            m0 = now - 100
+            with open(self.obd_live_path, "a") as f:
+                f.write(json.dumps({"boot": f"devlive{int(now)}", "m": 100, "t": now, "fields": []}) + "\n")
+                while True:
+                    time.sleep(0.2)
+                    s = self.obd_settings
+                    if not (s["enabled"] and s["device"]):
+                        continue
+                    t = time.time()
+                    row = self.obd_row(car, brake, last, t - now, None)
+                    f.write(json.dumps({"m": round(t - m0, 3), "t": round(t, 3), "v": row},
+                                       separators=(",", ":")) + "\n")
+                    f.flush()
+
+        threading.Thread(target=tick, daemon=True).start()
+
+    def obd_row(self, car, brake, last, t, car_t):
+        """One logged sample: the recorded fields due at t (each at its own
+        rate, like the daemon), and the braking estimate."""
+        record = set(self.obd_settings["record"])
+        values = fake_values(car, car_t)
+        row = {}
+        for f in bmwobd.FIELDS:
+            if f.key not in record or f.key not in values:
+                continue
+            if f.every and t - last.get(f.key, -1e9) < f.every:
+                continue
+            last[f.key] = t
+            row[f.key] = round(values[f.key], 3)
+        if "braking" in record:
+            b = brake.update(t, {"speed": values["speed"], "accel_pedal": values["accel_pedal"]})
+            if b is not None:
+                row["braking"] = b
+        return row
 
     def start_board_stats(self):
         """Board tab: boardstats' own Recorder fed by its FakeBoard, with the
@@ -885,6 +949,14 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/cgi-bin/obd.sh":
+            if parsed.query.startswith(("since=", "minutes=")):
+                try:
+                    self.send_json(bmwobd.web_chart(parsed.query, directory=self.state.obd_dir,
+                                                    status=self.state.obd_response()["status"],
+                                                    settings=self.state.obd_settings))
+                except ValueError as e:
+                    self.send_json({"error": str(e)}, status=400)
+                return
             if parsed.query == "scan":
                 time.sleep(1.5)
                 self.send_json({"devices": [

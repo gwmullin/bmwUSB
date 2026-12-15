@@ -1,12 +1,13 @@
-// OBD-II telemetry: the settings card (System tab) and the overlay drawn
-// over the viewer from a recording's _Telemetry.json sidecar.
+// OBD-II telemetry: the data collection settings (Settings › Vehicle
+// telemetry) and the overlay drawn over the viewer from a recording's
+// _Telemetry.json sidecar. The OBD tab's charts are in obdlive.js.
 // See doc/Telemetry.md and run/bmwobd.py.
 
 import { fetchJson } from './api.js';
 
 const STALE_SEC = 5;
 const UNITS_KEY = 'dashcam_obd_units';
-const STATE_TEXT = {
+export const STATE_TEXT = {
   connected: 'Connected',
   connecting: 'Connecting...',
   error: 'Not connected',
@@ -18,7 +19,7 @@ const STATE_TEXT = {
   stopped: 'Stopped',
   starting: 'Starting...',
 };
-const STATE_BADGE = { connected: 'ok', connecting: 'warn', error: 'danger' };
+export const STATE_BADGE = { connected: 'ok', connecting: 'warn', error: 'danger' };
 
 export function displayValue(field, value, units) {
   if (value == null || !Number.isFinite(Number(value))) return null;
@@ -224,12 +225,15 @@ export class TelemetryOverlay {
 }
 
 // ---------------------------------------------------------------------------
-// Settings card
+// Data collection settings (bmw_obd.json, saved through cgi-bin/obd.sh).
+// The controls live in index.html; SettingsController puts them into the
+// Vehicle telemetry group's "Data collection" card (settings.js).
 // ---------------------------------------------------------------------------
 
 export class TelemetrySettingsController {
   constructor(cardEl, { promptDialog } = {}) {
     this.card = cardEl;
+    this.el = cardEl;
     this.promptDialog = promptDialog;
     this.data = null;
     this.dirty = false;
@@ -238,7 +242,6 @@ export class TelemetrySettingsController {
     const q = (sel) => cardEl.querySelector(sel);
     this.badgeEl = q('#obdStateBadge');
     this.statusEl = q('#obdStatusText');
-    this.liveEl = q('#obdLiveValues');
     this.enabledEl = q('#obdEnabled');
     this.deviceEl = q('#obdDevice');
     this.scanBtn = q('#obdScanBtn');
@@ -274,14 +277,21 @@ export class TelemetrySettingsController {
   }
 
   setActive(active) {
+    if (active === this.active) return;
     this.active = active;
     clearTimeout(this.pollTimer);
     if (active) this.refresh();
   }
 
+  get isDirty() {
+    return this.dirty;
+  }
+
   markDirty() {
+    const was = this.dirty;
     this.dirty = true;
     this.msgEl.textContent = 'Unsaved changes';
+    if (!was) this.onChange?.();
   }
 
   async refresh() {
@@ -290,11 +300,12 @@ export class TelemetrySettingsController {
       const data = await fetchJson('cgi-bin/obd.sh');
       if (data.error) throw new Error(data.error);
       this.data = data;
-      this.card.hidden = false;
       if (!this.dirty) this.renderSettings();
       this.renderStatus();
-    } catch {
-      if (!this.data) this.card.hidden = true;
+    } catch (e) {
+      this.badgeEl.textContent = 'Unavailable';
+      this.badgeEl.dataset.state = 'danger';
+      this.statusEl.textContent = `Couldn't load the telemetry settings: ${e.message}`;
     } finally {
       if (this.active) {
         this.pollTimer = setTimeout(() => this.refresh(), 3000);
@@ -362,6 +373,7 @@ export class TelemetrySettingsController {
     if (state === 'connected') {
       parts.push([s.elm, s.protocol].filter(Boolean).join(' • '));
       if (s.queries_per_second) parts.push(`${s.queries_per_second} readings/s`);
+      parts.push('live values on the OBD tab');
     } else if (state === 'error' && s.error) {
       parts.push(s.error);
     } else if (state === 'no-device') {
@@ -374,24 +386,6 @@ export class TelemetrySettingsController {
       parts.push('Bluetooth LE dongles need python3-bleak, which isn\'t installed.');
     }
     this.statusEl.textContent = parts.filter(Boolean).join(' — ');
-
-    const fieldMap = new Map(this.data.fields.map((f) => [f.key, f]));
-    const units = this.data.settings.units;
-    const chips = [];
-    for (const [key, value] of Object.entries(s.values || {})) {
-      const f = fieldMap.get(key);
-      if (!f) continue;
-      let text;
-      if (key === 'braking') text = value ? 'Braking' : 'Not braking';
-      else {
-        const d = displayValue(f, value, units);
-        if (!d) continue;
-        text = `${f.label}: ${d.text} ${d.unit}`.trim();
-      }
-      chips.push(el('span', { className: 'status-chip' }, text));
-    }
-    this.liveEl.replaceChildren(...chips);
-    this.liveEl.hidden = state !== 'connected' || chips.length === 0;
   }
 
   collect() {
@@ -437,9 +431,10 @@ export class TelemetrySettingsController {
     try {
       this.data = await this.post('cgi-bin/obd.sh', this.collect());
       this.dirty = false;
+      this.onChange?.();
       this.renderSettings();
       this.renderStatus();
-      this.msgEl.textContent = 'Saved. Applies to recordings from now on.';
+      this.msgEl.textContent = 'Saved. The logger picks it up within seconds; it applies to recordings from now on.';
     } catch (e) {
       this.msgEl.textContent = `Couldn't save: ${e.message}`;
     } finally {

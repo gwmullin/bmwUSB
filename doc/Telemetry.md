@@ -31,7 +31,7 @@ for how they're made while driving.
 ## Setting it up
 
 1. Plug the dongle in and switch the ignition on.
-2. In the web UI open **System → Vehicle Telemetry (OBD-II)**.
+2. In the web UI open **Settings → Vehicle telemetry → Data collection**.
 3. Press **Scan**. Likely OBD dongles are highlighted, and Bluetooth LE
    ones are marked "· BLE". Click one to fill in the **Dongle** field
    (`bt:...` or `ble:...`). A dongle that does both Classic and LE shows as
@@ -40,11 +40,27 @@ for how they're made while driving.
    **Pair**. BLE dongles usually connect without pairing; if one is refused,
    press Pair (no PIN is asked for).
 5. Tick what to **Record**, and optionally what to **Burn into video**,
-   then press **Save**. The badge turns **Connected** within a few seconds
-   and the live values appear on the card.
+   then press **Save** (the one in the Data collection card: these settings
+   are kept apart from the settings file). The badge turns **Connected**
+   within a few seconds, and the values show on the **OBD** tab.
 
 Settings take effect immediately (no reboot) and apply to recordings from
 then on. They're kept in `/mutable/bmw_obd.json`.
+
+## The OBD tab
+
+The **OBD** tab shows the recorded values the way the Board tab shows the
+board's health: tiles with the newest values, and a chart per kind of value
+(speed, engine speed, pedals and load, temperatures, ...) on one time axis,
+with a shared crosshair. **Live** shows the last 10 minutes, one point per
+second, updated every second; 15 min to 7 d show the log averaged down to at
+most 720 points. The estimated braking is shaded on every chart.
+
+Only recorded values are logged, so only they are charted. The charts read
+the same log files the sidecars are cut from (`/backingfiles/bmw_obd/`, kept
+for `BMW_OBD_KEEP_DAYS`). For the longer ranges a summary of each finished
+log file (5 s averages) is cached next to it as `obd_*.sum.json`, and
+deleted with it.
 
 ## What gets recorded
 
@@ -171,7 +187,7 @@ When a recording has telemetry, the Viewer shows a **Telemetry: On/Off**
 button. The overlay (speed and RPM, BRAKE, bars for percentages, and the
 other values) follows playback and seeking in both Multi-View and Composed
 mode. The choice is remembered by the browser. The units follow the
-setting on the System tab.
+setting under Settings → Vehicle telemetry.
 
 ## How Bluetooth LE dongles are reached
 
@@ -225,7 +241,7 @@ ls -l /backingfiles/bmw_obd/             # one log file per hour of driving
 | Scan: "no Bluetooth adapter" | The kernel has no `hci` device (`ls /sys/class/bluetooth`). The Bluetooth chip needs its driver, firmware or loader service, or enabling in the board's overlays. |
 | Scan: "bluetoothd isn't running" | The message includes `systemctl status bluetooth`. `status=238/STATE_DIRECTORY` means `/var/lib/bluetooth` is a link into `/mutable`, which systemd refuses (older setups made it one); re-run setup, which bind-mounts it instead. |
 | Scan: "doesn't see the adapter" / "hardware switch" | `sudo btmgmt info`, `rfkill list`. A soft rfkill block is lifted automatically. |
-| "No dongle set" | Pick one on the System tab and Save. |
+| "No dongle set" | Pick one under Settings → Vehicle telemetry → Data collection and Save. |
 | "Not connected": `Host is down` / `No route to host` | Dongle unpowered (ignition off), out of range, or another phone is connected to it. |
 | OBDLink CX (BLE) won't pair or connect | It's BLE only and always encrypts, so it must be paired. It accepts a new pairing only in the first 5 minutes after it's powered on: unplug it, plug it back in, then press Pair straight away with passkey 123456. Close phone apps that use it (BLE dongles take one connection at a time). The logger pauses its own connection attempts while pairing. |
 | "Not connected": `Permission denied` / `Connection refused` | Pair it (Pair button, PIN 1234 or 0000), or try channel 2: `bt:AA:BB:CC:DD:EE:FF@2`. |

@@ -278,16 +278,21 @@ GROUPS = [
     },
     {
         "id": "telemetry", "title": "Vehicle telemetry",
-        "help": "OBD-II data from a Bluetooth ELM327 dongle (doc/Telemetry.md). Which values are "
-                "recorded and burned into the video is chosen on the System tab.",
+        "help": "OBD-II data from a Bluetooth ELM327 dongle (doc/Telemetry.md), charted on the "
+                "OBD tab and kept with each recording.",
         "sections": [
-            {"id": "obd", "title": "OBD-II", "fields": [
+            {"id": "obd-collect", "title": "Data collection",
+             "help": "The dongle, which values are recorded and which are burned into the video. "
+                     "Saved on its own (in bmw_obd.json, not the settings file) and picked up by "
+                     "the logger within seconds.",
+             "fields": [], "widget": "obd-collection"},
+            {"id": "obd", "title": "Logger and Bluetooth", "fields": [
                 onoff("BMW_OBD", "Record OBD-II telemetry", True, apply="setup",
                       help="Turning it on installs Bluetooth support when setup runs."),
                 F("BMW_OBD_DEVICE", "Default dongle", discover="bluetooth",
                   placeholder="bt:00:1D:A5:00:00:00",
                   pattern=r"^((bt|ble):([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|tcp:\S+:\d+|/dev/\S+)$",
-                  help="Used until a dongle is picked on the System tab."),
+                  help="Used until a dongle is chosen under Data collection above."),
                 F("BMW_OBD_KEEP_DAYS", "Delete raw logs older than (days)", "int", placeholder="30", min=1),
                 F("BMW_OBD_MAX_MB", "Keep raw logs under (MB)", "int", placeholder="500", min=1),
                 F("BMW_OBD_BRAKE_DECEL", "Braking threshold (km/h per second)", "int",

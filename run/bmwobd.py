@@ -36,7 +36,7 @@ Subcommands:
     run                      the logging daemon
     status                   what the daemon is doing
     sidecar ...              write the sidecar files for a time range
-    web get|set|scan|pair    JSON interface for cgi-bin/obd.sh
+    web get|set|scan|pair|chart  JSON interface for cgi-bin/obd.sh
     emulate                  a fake ELM327 on TCP, for testing without a car
 
 """
@@ -57,6 +57,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bmwcam  # noqa: E402
@@ -962,6 +963,21 @@ def prune_logs(directory, keep_days=None, max_mb=None, keep=None):
                 total -= size
             except OSError:
                 pass
+    # chart summaries (summary_path()) of logs that are gone
+    for n in names_or_empty(directory):
+        if n.startswith("obd_") and n.endswith(SUMMARY_SUFFIX) and \
+                not os.path.exists(os.path.join(directory, n[:-len(SUMMARY_SUFFIX)] + ".jsonl")):
+            try:
+                os.unlink(os.path.join(directory, n))
+            except OSError:
+                pass
+
+
+def names_or_empty(directory):
+    try:
+        return os.listdir(directory)
+    except OSError:
+        return []
 
 
 def _first_lines(path, n=2):
@@ -998,14 +1014,14 @@ class TelemetryLog:
     (bmwlive.py sets it from the car's first recording). A sample's time is
     its boottime plus the boot's newest (wall clock - boottime) offset."""
 
-    def __init__(self, directory=None):
+    def __init__(self, directory=None, newer_than=None):
         self.dir = directory or log_dir()
-        self.files = []         # dicts: path, boot, first_m, last_m, last_t
+        self.files = []         # dicts: path, boot, first_m, last_m, last_t, mtime
         self.offsets = {}       # boot -> wall - boottime
         self._parsed = {}       # path -> [(m, values)]
-        self._scan()
+        self._scan(newer_than)
 
-    def _scan(self):
+    def _scan(self, newer_than=None):
         try:
             names = sorted(n for n in os.listdir(self.dir)
                            if n.startswith("obd_") and n.endswith(".jsonl"))
@@ -1015,6 +1031,9 @@ class TelemetryLog:
         for n in names:
             p = os.path.join(self.dir, n)
             try:
+                mtime = os.stat(p).st_mtime
+                if newer_than is not None and mtime < newer_than - 60:
+                    continue        # last written before the time asked about
                 head = [json.loads(l) for l in _first_lines(p, 2)]
                 last = _last_json_line(p)
             except (OSError, ValueError):
@@ -1023,7 +1042,7 @@ class TelemetryLog:
                 continue
             first = head[1] if len(head) > 1 else last
             info = {"path": p, "boot": head[0]["boot"], "first_m": first["m"],
-                    "last_m": last["m"], "last_t": last["t"]}
+                    "last_m": last["m"], "last_t": last["t"], "mtime": mtime}
             self.files.append(info)
             cur = newest.get(info["boot"])
             if cur is None or info["last_m"] > cur["last_m"]:
@@ -1047,8 +1066,8 @@ class TelemetryLog:
             self._parsed[path] = rows
         return self._parsed[path]
 
-    def samples(self, start, end):
-        """[(epoch, {field: value})] between start and end (epoch seconds)."""
+    def files_between(self, start, end):
+        """[(file info, offset)] of the files with samples between start and end."""
         out = []
         for info in self.files:
             off = self.offsets.get(info["boot"])
@@ -1056,12 +1075,257 @@ class TelemetryLog:
                 continue
             if info["last_m"] + off < start or info["first_m"] + off > end:
                 continue
+            out.append((info, off))
+        return out
+
+    def samples(self, start, end):
+        """[(epoch, {field: value})] between start and end (epoch seconds)."""
+        out = []
+        for info, off in self.files_between(start, end):
             for m, values in self._samples(info["path"]):
                 t = m + off
                 if start <= t <= end:
                     out.append((t, values))
         out.sort(key=lambda r: r[0])
         return out
+
+
+# ---------------------------------------------------------------------------
+# Charts (the web UI's OBD tab)
+# ---------------------------------------------------------------------------
+
+LIVE_SECONDS = 600          # what the Live view shows
+MAX_POINTS = 720            # default most points a history answer has
+SUMMARY_STEP = 5            # seconds per bucket in a log file's cached summary
+SUMMARY_SUFFIX = ".sum.json"
+# id, title, fields, y axis: "zero" (from 0), "percent" (0-100) or "float"
+# (fitted to the values). Fields not listed get a chart of their own; the
+# "status" group (braking) is drawn as shading, not as a chart.
+CHART_GROUPS = [
+    ("speed", "Speed", ["speed"], "zero"),
+    ("rpm", "Engine speed", ["rpm"], "zero"),
+    ("pedals", "Pedals and load", ["accel_pedal", "throttle", "engine_load"], "percent"),
+    ("temp", "Temperatures", ["coolant_temp", "oil_temp", "intake_temp", "ambient_temp"], "float"),
+    ("pressure", "Pressure", ["map", "baro"], "zero"),
+    ("maf", "Air flow", ["maf"], "zero"),
+    ("timing", "Timing advance", ["timing_advance"], "float"),
+    ("fuel_rate", "Fuel rate", ["fuel_rate"], "zero"),
+    ("levels", "Fuel and charge", ["fuel_level", "hv_soc"], "percent"),
+    ("voltage", "12 V battery", ["voltage"], "float"),
+    ("hv_voltage", "High-voltage battery", ["hv_voltage"], "float"),
+    ("hv_current", "High-voltage current", ["hv_current"], "float"),
+    ("hv_power", "High-voltage power", ["hv_power"], "float"),
+    ("odometer", "Odometer", ["odometer"], "float"),
+    ("status", "Braking", ["braking"], None),
+]
+
+
+def chart_groups():
+    """[(id, title, keys, axis)] covering every field."""
+    groups = [(g, t, list(keys), a) for g, t, keys, a in CHART_GROUPS]
+    listed = {k for _, _, keys, _ in groups for k in keys}
+    groups[-1:-1] = [(f.key, f.label, [f.key], "float") for f in FIELDS if f.key not in listed]
+    return groups
+
+
+class Buckets:
+    """Values summed into buckets of `step` seconds; each answer row is timed
+    at its bucket's start, so a bucket keeps its time between refreshes."""
+
+    def __init__(self, step):
+        self.step = step
+        self.rows = {}          # bucket -> {key: [sum, count]}
+
+    def add(self, t, key, total, count):
+        slot = self.rows.setdefault(int(t // self.step), {})
+        cur = slot.get(key)
+        if cur is None:
+            slot[key] = [total, count]
+        else:
+            cur[0] += total
+            cur[1] += count
+
+    def add_values(self, t, values):
+        for k, v in values.items():
+            if isinstance(v, (int, float)) and math.isfinite(v):
+                self.add(t, k, float(v), 1)
+
+    def keys(self):
+        return {k for slot in self.rows.values() for k in slot}
+
+
+def _tail_rows(path, m_from):
+    """[(m, values)] of a log file with m >= m_from, reading only as much of
+    the end of the file as that needs (the Live view asks every second)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            chunk = 32768
+            while True:
+                pos = max(0, size - chunk)
+                f.seek(pos)
+                lines = f.read(size - pos).split(b"\n")
+                if pos > 0:
+                    lines = lines[1:]           # probably cut in the middle
+                rows = []
+                for line in lines:
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(d, dict) and "v" in d and "m" in d:
+                        rows.append((d["m"], d["v"]))
+                if pos == 0 or (rows and rows[0][0] < m_from):
+                    return [r for r in rows if r[0] >= m_from]
+                chunk *= 4
+    except OSError:
+        return []
+
+
+def summary_path(path):
+    return path[:-len(".jsonl")] + SUMMARY_SUFFIX
+
+
+def file_summary(info):
+    """[[m, {key: [sum, count]}]] of one log file in SUMMARY_STEP
+    buckets of boottime. Kept next to files that aren't written any more, so
+    long time ranges don't parse days of samples on every refresh."""
+    path = info["path"]
+    cache = summary_path(path)
+    try:
+        if os.stat(cache).st_mtime >= info["mtime"]:
+            with open(cache) as f:
+                return json.load(f)
+    except (OSError, ValueError):
+        pass
+    acc = Buckets(SUMMARY_STEP)
+    for m, values in _tail_rows(path, float("-inf")):
+        acc.add_values(m, values)
+    out = [[b * SUMMARY_STEP, slot] for b, slot in sorted(acc.rows.items())]
+    if time.time() - info["mtime"] > 120:
+        try:
+            _write_atomic(cache, json.dumps(out, separators=(",", ":")))
+        except OSError:
+            pass
+    return out
+
+
+def chart_value(field, value, units):
+    v = to_display(field, value, units) if field else value
+    return round(v, 3)
+
+
+def current_values(status, units):
+    """The tiles at the top of the OBD tab: the daemon's newest values."""
+    out = []
+    values = status.get("values") or {}
+    for f in FIELDS:
+        if f.key not in values or not isinstance(values[f.key], (int, float)):
+            continue
+        out.append({"key": f.key, "label": f.label, "unit": display_unit(f, units),
+                    "value": chart_value(f, values[f.key], units), "decimals": f.decimals})
+    return out
+
+
+def chart_query(since=None, minutes=None, points=MAX_POINTS, now=None, directory=None,
+                status=None, settings=None):
+    """The OBD tab's charts, in the shape boardstats.py's web answer has:
+    live samples (1 s averages) newer than `since`, or the last `minutes`
+    averaged down to at most `points` rows. Values are in the chosen units."""
+    now = time.time() if now is None else now
+    status = read_status() if status is None else status
+    settings = load_settings() if settings is None else settings
+    units = settings.get("units", "metric")
+    if minutes is not None:
+        start = now - minutes * 60
+        step = max(1.0, minutes * 60 / points)
+    else:
+        start = max(since or 0, now - LIVE_SECONDS - 60)
+        step = 1.0
+    start = math.floor(start / step) * step     # the whole bucket `since` is in
+    acc = Buckets(step)
+    tlog = TelemetryLog(directory, newer_than=start)
+    for info, off in tlog.files_between(start, now + 60):
+        if step >= SUMMARY_STEP:
+            for m, slot in file_summary(info):
+                t = m + off + SUMMARY_STEP / 2
+                if start <= t <= now + 60:
+                    for k, (total, count, *_) in slot.items():
+                        acc.add(t, k, total, count)
+        else:
+            for m, values in _tail_rows(info["path"], start - off):
+                if m + off <= now + 60:
+                    acc.add_values(m + off, values)
+
+    keys = sorted(acc.keys(), key=lambda k: FIELD_ORDER.get(k, len(FIELDS)))
+    columns = ["t"] + keys
+    samples = []
+    for b, slot in sorted(acc.rows.items()):
+        row = [round(b * step, 3)]
+        for k in keys:
+            cur = slot.get(k)
+            if cur is None:
+                row.append(None)
+            else:
+                # braking averages to the share of the time spent braking;
+                # the charts shade where it's at least half
+                row.append(chart_value(FIELD_BY_KEY.get(k), cur[0] / cur[1], units))
+        samples.append(row)
+
+    groups, meta = [], {}
+    for gid, title, gkeys, axis in chart_groups():
+        unit = ""
+        for k in gkeys:
+            f = FIELD_BY_KEY[k]
+            unit = unit or display_unit(f, units)
+            meta[k] = {"label": f.label, "group": gid, "unit": display_unit(f, units),
+                       "decimals": f.decimals}
+            if f.every:
+                meta[k]["gap"] = max(f.every * 2.5, 5)    # read less often: don't break the line
+        groups.append({"id": gid, "title": title, "unit": unit, "axis": axis})
+    state = status.get("state") or "not-running"
+    return {
+        "now": now,
+        "interval": 1,
+        "step": step if minutes is not None else 0,
+        "running": state == "connected",
+        "status": dict({k: status.get(k) for k in ("error", "elm", "protocol",
+                                                   "queries_per_second", "device", "since")},
+                       state=state),
+        "current": current_values(status, units) if state == "connected" else [],
+        "settings": {"enabled": settings.get("enabled"), "device": settings.get("device"),
+                     "record": settings.get("record"), "units": units},
+        "obd_enabled": bmwcam.env("BMW_OBD", "true") == "true",
+        "groups": groups,
+        "columns": columns,
+        "meta": {k: meta[k] for k in keys if k in meta},
+        "samples": samples,
+    }
+
+
+def web_chart(qs, **kw):
+    """chart_query() for a query string: since=EPOCH, or minutes=N[&points=P]."""
+    args = urllib.parse.parse_qs(qs or "", keep_blank_values=True, max_num_fields=5)
+
+    def number(name, lo, hi):
+        if name not in args:
+            return None
+        try:
+            v = float(args[name][0])
+        except ValueError:
+            raise ValueError(f"{name} isn't a number") from None
+        if not math.isfinite(v) or not lo <= v <= hi:
+            raise ValueError(f"{name} out of range")
+        return v
+
+    unknown = set(args) - {"since", "minutes", "points"}
+    if unknown:
+        raise ValueError("unknown parameter " + sorted(unknown)[0])
+    since = number("since", 0, 1e11)
+    minutes = number("minutes", 1, 60 * 24 * 31)
+    points = number("points", 10, 5000)
+    return chart_query(since=since, minutes=minutes, points=int(points or MAX_POINTS), **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -2029,6 +2293,8 @@ def cmd_web(args):
             body = json.loads(sys.stdin.read() or "{}")
             save_settings(body)
             out = web_get()
+        elif args.action == "chart":
+            out = web_chart(args.query)
         elif args.action == "scan":
             out = {"devices": bt_devices(args.seconds)}
         elif args.action == "pair":
@@ -2062,8 +2328,9 @@ def main(argv=None):
     p.add_argument("-o", "--output", required=True, help="the composite's path (sidecars go next to it)")
     p.set_defaults(func=cmd_sidecar)
     p = sub.add_parser("web", help="JSON interface for cgi-bin/obd.sh")
-    p.add_argument("action", choices=["get", "set", "scan", "pair"])
+    p.add_argument("action", choices=["get", "set", "scan", "pair", "chart"])
     p.add_argument("--seconds", type=float, default=8, help="scan time")
+    p.add_argument("--query", default="", help="chart: since=EPOCH or minutes=N[&points=P]")
     p.set_defaults(func=cmd_web)
     p = sub.add_parser("emulate", help="fake ELM327 dongle on TCP for testing")
     p.add_argument("--host", default="127.0.0.1")

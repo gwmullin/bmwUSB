@@ -6,10 +6,11 @@ import { LogsController } from './logs.js';
 import { TelemetrySettingsController } from './telemetry.js';
 import { SettingsController } from './settings.js';
 import { BoardStatsController } from './boardstats.js';
+import { ObdLiveController } from './obdlive.js';
 import { Heartbeat } from './heartbeat.js';
 import { UpgradeMonitor } from './upgrade.js';
 
-const VIEWS = ['viewer', 'system', 'board', 'files', 'logs', 'settings'];
+const VIEWS = ['viewer', 'system', 'board', 'obd', 'files', 'logs', 'settings'];
 
 // '#settings?group=network' -> 'settings'
 const hashView = () => location.hash.replace('#', '').split('?')[0];
@@ -125,12 +126,14 @@ class DashcamApp {
     });
     this.logs = new LogsController(this.panels.get('logs'));
     this.board = new BoardStatsController(this.panels.get('board'));
-    this.telemetrySettings = new TelemetrySettingsController(document.getElementById('obdCard'), {
+    this.obd = new ObdLiveController(this.panels.get('obd'));
+    this.telemetrySettings = new TelemetrySettingsController(document.getElementById('obdSettings'), {
       promptDialog,
     });
     this.settings = new SettingsController(this.panels.get('settings'), {
       confirmDialog,
       promptDialog,
+      obdSettings: this.telemetrySettings,
       onSetupStarted: () => this.upgrade.follow({ title: 'Running setup', doneTitle: 'Setup complete' }),
     });
 
@@ -214,9 +217,9 @@ class DashcamApp {
 
     if (view !== 'viewer') this.viewer.pause();
     this.system.setActive(view === 'system');
-    this.telemetrySettings.setActive(view === 'system');
     this.logs.setActive(view === 'logs');
     this.board.setActive(view === 'board');
+    this.obd.setActive(view === 'obd');
     this.settings.setActive(view === 'settings');
   }
 

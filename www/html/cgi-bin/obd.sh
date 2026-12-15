@@ -5,12 +5,24 @@
 #   POST obd.sh            save settings (JSON body); answers like GET
 #   GET  obd.sh?scan       nearby Bluetooth devices (takes ~10 s)
 #   POST obd.sh?pair       pair with a dongle ({"address": ..., "pin": ...})
+#   GET  obd.sh?since=EPOCH            the OBD tab's live chart samples
+#   GET  obd.sh?minutes=N[&points=P]   its history, averaged to at most P points
 # /root/bin isn't readable by www-data, so bmwobd.py runs through sudo.
 
 action=get
+query=""
 case "${QUERY_STRING:-}" in
   scan) action=scan ;;
   pair) action=pair ;;
+  since=*|minutes=*)
+    query=$QUERY_STRING
+    if ! [[ "$query" =~ ^[a-z0-9=\&.]*$ ]]
+    then
+      printf 'HTTP/1.0 400 Bad Request\r\nContent-type: application/json\r\n\r\n{"error":"bad request"}\n'
+      exit 0
+    fi
+    action=chart
+    ;;
   "") ;;
   *)
     printf 'HTTP/1.0 400 Bad Request\r\nContent-type: application/json\r\n\r\n{"error":"unknown request"}\n'
@@ -34,7 +46,7 @@ then
   body=$(head -c "$length")
 fi
 
-if out=$(printf '%s' "$body" | sudo -n /root/bin/bmwobd.py web "$action" 2> /dev/null)
+if out=$(printf '%s' "$body" | sudo -n /root/bin/bmwobd.py web "$action" --query "$query" 2> /dev/null)
 then
   status="200 OK"
 else
@@ -48,6 +60,7 @@ fi
 cat << EOF
 HTTP/1.0 $status
 Content-type: application/json
+Cache-Control: no-store
 
 $out
 EOF

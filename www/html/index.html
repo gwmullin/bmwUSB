@@ -33,6 +33,7 @@
         <button type="button" class="nav-btn" data-nav-view="viewer">Viewer</button>
         <button type="button" class="nav-btn" data-nav-view="system">System</button>
         <button type="button" class="nav-btn" data-nav-view="board">Board</button>
+        <button type="button" class="nav-btn" data-nav-view="obd" title="Vehicle telemetry (OBD-II)">OBD</button>
         <button type="button" class="nav-btn" data-nav-view="files" hidden><span class="nav-label">Files</span></button>
         <button type="button" class="nav-btn" data-nav-view="logs">Logs</button>
         <button type="button" class="nav-btn" data-nav-view="settings">Settings</button>
@@ -245,48 +246,6 @@
             <div id="throttledWarnings" class="inline-alert" hidden></div>
           </article>
 
-          <article id="obdCard" class="card card-wide" hidden>
-            <div class="card-header">
-              <h2>Vehicle Telemetry (OBD-II)</h2>
-              <span id="obdStateBadge" class="status-badge" data-state="muted">Checking...</span>
-            </div>
-            <p id="obdStatusText" class="muted-text"></p>
-            <div id="obdLiveValues" class="chip-row" hidden></div>
-            <div class="obd-settings">
-              <label class="obd-check"><input id="obdEnabled" type="checkbox" data-obd-setting> Record telemetry</label>
-              <div class="obd-row">
-                <label for="obdDevice">Dongle</label>
-                <input id="obdDevice" type="text" class="input-field" data-obd-setting spellcheck="false" placeholder="bt:AA:BB:CC:DD:EE:FF, ble:AA:BB:CC:DD:EE:FF, tcp:192.168.0.10:35000 or /dev/rfcomm0">
-                <button type="button" id="obdScanBtn" class="btn btn-sm">Scan</button>
-                <button type="button" id="obdPairBtn" class="btn btn-sm">Pair</button>
-              </div>
-              <div id="obdDevices" class="chip-row"></div>
-              <div class="obd-row">
-                <label for="obdUnits">Units</label>
-                <select id="obdUnits" class="select-sm" data-obd-setting>
-                  <option value="metric">Metric (km/h, °C)</option>
-                  <option value="imperial">Imperial (mph, °F)</option>
-                </select>
-                <label for="obdPosition">Burn-in position</label>
-                <select id="obdPosition" class="select-sm" data-obd-setting></select>
-                <label class="obd-check"><input id="obdSrt" type="checkbox" data-obd-setting> Subtitle file (.srt) for VLC</label>
-              </div>
-              <div class="obd-table-wrap">
-                <table class="obd-table">
-                  <thead>
-                    <tr><th scope="col">Value</th><th scope="col" title="Logged and saved in the sidecar file next to the video">Record</th><th scope="col" title="Drawn into the composite video itself">Burn into video</th></tr>
-                  </thead>
-                  <tbody id="obdFields"></tbody>
-                </table>
-              </div>
-              <p class="muted-text">Recorded values go into a <code>_Telemetry.json</code> file next to each composite, shown over the video in the Viewer (Telemetry button). Values marked “Burn into video” are also drawn into the composite, which takes an extra encode for recordings composed while driving.</p>
-              <div class="action-row">
-                <button type="button" id="obdSaveBtn" class="btn btn-primary">Save</button>
-                <span id="obdSaveMsg" class="muted-text pre-line"></span>
-              </div>
-            </div>
-          </article>
-
           <article id="updateCard" class="card card-wide">
             <div class="card-header">
               <h2>Software Update</h2>
@@ -345,6 +304,28 @@
           <div id="boardTiles" class="bs-tiles"></div>
           <p id="boardEmpty" class="muted-text board-empty" hidden>No samples in this time range yet.</p>
           <div id="boardCharts" class="bs-charts"></div>
+        </div>
+      </section>
+
+      <!-- OBD -->
+      <section id="view-obd" class="view-panel board-shell" aria-label="Vehicle telemetry" hidden>
+        <div class="board-inner">
+          <div class="board-toolbar">
+            <div class="segmented" role="group" aria-label="Time range">
+              <button type="button" class="seg-btn" data-obd-range="live" aria-pressed="true">Live</button>
+              <button type="button" class="seg-btn" data-obd-range="15m" aria-pressed="false">15 min</button>
+              <button type="button" class="seg-btn" data-obd-range="1h" aria-pressed="false">1 h</button>
+              <button type="button" class="seg-btn" data-obd-range="3h" aria-pressed="false">3 h</button>
+              <button type="button" class="seg-btn" data-obd-range="24h" aria-pressed="false">24 h</button>
+              <button type="button" class="seg-btn" data-obd-range="7d" aria-pressed="false">7 d</button>
+            </div>
+            <span id="obdLiveBadge" class="status-badge" data-state="muted">Checking...</span>
+            <span id="obdLiveStatus" class="board-status muted-text" data-state="muted">Loading...</span>
+            <a class="btn btn-ghost btn-sm obd-settings-link" href="#settings?group=telemetry">Settings</a>
+          </div>
+          <div id="obdLiveTiles" class="bs-tiles"></div>
+          <p id="obdLiveEmpty" class="muted-text board-empty" hidden></p>
+          <div id="obdLiveCharts" class="bs-charts"></div>
         </div>
       </section>
 
@@ -444,6 +425,44 @@
             </div>
           </div>
         </div>
+        <!-- Settings › Vehicle telemetry › Data collection (moved into place by settings.js;
+             saved to bmw_obd.json through cgi-bin/obd.sh, not the settings file) -->
+        <div hidden>
+          <div id="obdSettings" class="obd-settings">
+            <p class="obd-status-row"><span id="obdStateBadge" class="status-badge" data-state="muted">Checking...</span> <span id="obdStatusText" class="muted-text"></span></p>
+            <label class="obd-check"><input id="obdEnabled" type="checkbox" data-obd-setting> Record telemetry</label>
+            <div class="obd-row">
+              <label for="obdDevice">Dongle</label>
+              <input id="obdDevice" type="text" class="input-field" data-obd-setting spellcheck="false" placeholder="bt:AA:BB:CC:DD:EE:FF, ble:AA:BB:CC:DD:EE:FF, tcp:192.168.0.10:35000 or /dev/rfcomm0">
+              <button type="button" id="obdScanBtn" class="btn btn-sm">Scan</button>
+              <button type="button" id="obdPairBtn" class="btn btn-sm">Pair</button>
+            </div>
+            <div id="obdDevices" class="chip-row"></div>
+            <div class="obd-row">
+              <label for="obdUnits">Units</label>
+              <select id="obdUnits" class="select-sm" data-obd-setting>
+                <option value="metric">Metric (km/h, °C)</option>
+                <option value="imperial">Imperial (mph, °F)</option>
+              </select>
+              <label for="obdPosition">Burn-in position</label>
+              <select id="obdPosition" class="select-sm" data-obd-setting></select>
+              <label class="obd-check"><input id="obdSrt" type="checkbox" data-obd-setting> Subtitle file (.srt) for VLC</label>
+            </div>
+            <div class="obd-table-wrap">
+              <table class="obd-table">
+                <thead>
+                  <tr><th scope="col">Value</th><th scope="col" title="Logged and saved in the sidecar file next to the video">Record</th><th scope="col" title="Drawn into the composite video itself">Burn into video</th></tr>
+                </thead>
+                <tbody id="obdFields"></tbody>
+              </table>
+            </div>
+            <p class="muted-text">Recorded values are charted on the OBD tab and go into a <code>_Telemetry.json</code> file next to each composite, shown over the video in the Viewer (Telemetry button). Values marked “Burn into video” are also drawn into the composite, which takes an extra encode for recordings composed while driving.</p>
+            <div class="action-row">
+              <button type="button" id="obdSaveBtn" class="btn btn-primary">Save</button>
+              <span id="obdSaveMsg" class="muted-text pre-line"></span>
+            </div>
+          </div>
+        </div>
       </section>
     </main>
 
@@ -451,6 +470,7 @@
       <button type="button" class="nav-btn" data-nav-view="viewer">Viewer</button>
       <button type="button" class="nav-btn" data-nav-view="system">System</button>
       <button type="button" class="nav-btn" data-nav-view="board">Board</button>
+      <button type="button" class="nav-btn" data-nav-view="obd" title="Vehicle telemetry (OBD-II)">OBD</button>
       <button type="button" class="nav-btn" data-nav-view="files" hidden><span class="nav-label">Files</span></button>
       <button type="button" class="nav-btn" data-nav-view="logs">Logs</button>
       <button type="button" class="nav-btn" data-nav-view="settings">Settings</button>

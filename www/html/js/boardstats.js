@@ -3,6 +3,8 @@ import { fetchJson } from './api.js';
 // Board tab: the board's own health, recorded by boardstats.py
 // (doc/BoardStats.md). One chart per group of values (CPU, temperatures,
 // encoder, disks, ...), all on the same time axis with a shared crosshair.
+// The OBD tab (obdlive.js) reuses the controller and charts with its own
+// endpoint, which answers in the same shape.
 
 const ENDPOINT = 'cgi-bin/boardstats.sh';
 
@@ -15,12 +17,12 @@ export const RANGES = {
   '7d': { label: '7 d', seconds: 7 * 86400 },
 };
 
-// Groups drawn from 0 to 100 %
+// Groups drawn from 0 to 100 % (or with axis: 'percent' in the answer)
 const PERCENT_FIXED = new Set(['cpu', 'encoder', 'accel', 'disk_util', 'mem', 'space']);
 // Groups whose lines that stay at 0 are listed in a note instead of drawn
 // (a board has many video decoders etc. that are never used here)
 const HIDE_IDLE = new Set(['accel']);
-// Groups whose axis needn't start at zero
+// Groups whose axis needn't start at zero (or axis: 'float')
 const FLOATING = new Set(['temp', 'freq', 'power']);
 // Not drawn as charts (shown in the tiles, or as shading)
 const NOT_CHARTED = new Set(['status']);
@@ -257,6 +259,7 @@ class Chart {
       index: i,
       idle,
       label: meta[c].label,
+      gap: meta[c].gap || 0, // read less often than the others
       slot: n % 8,
       dash: DASHES[Math.floor(n / 8) % DASHES.length],
     }));
@@ -305,10 +308,11 @@ class Chart {
       }
     }
     const id = this.group.id;
-    if (PERCENT_FIXED.has(id)) return niceTicks(0, 100, 4);
+    const axis = this.group.axis;
+    if (PERCENT_FIXED.has(id) || axis === 'percent') return niceTicks(0, 100, 4);
     if (!Number.isFinite(min)) return niceTicks(0, 1, 4);
     if (id === 'load') max = Math.max(max, this.ctrl.ncpu || 1);
-    if (FLOATING.has(id)) {
+    if (FLOATING.has(id) || axis === 'float') {
       const pad = Math.max((max - min) * 0.1, id === 'temp' ? 2 : 0.05 * Math.abs(max));
       return niceTicks(min - pad, max + pad, 4);
     }
@@ -316,7 +320,7 @@ class Chart {
   }
 
   draw() {
-    const { data, from, to, dark, maxGap, usbIndex } = this.ctrl.view;
+    const { data, from, to, dark, maxGap, shadeIndex } = this.ctrl.view;
     const w = this.plot.clientWidth;
     const h = this.plot.clientHeight;
     if (!w || !h) return;
@@ -348,10 +352,10 @@ class Chart {
     const yAt = (v) => bottom - ((v - y.lo) / (y.hi - y.lo)) * (bottom - top);
     this.layout = { left, right, tAt: (x) => from + ((x - left) / (right - left)) * (to - from), xAt };
 
-    // car-has-the-drive shading
-    if (usbIndex >= 0) {
+    // shading while a status column is on (the car has the drive; braking)
+    if (shadeIndex >= 0) {
       ctx.fillStyle = dark ? 'rgba(148, 163, 184, 0.09)' : 'rgba(71, 85, 105, 0.07)';
-      for (const seg of segments(samples, usbIndex, maxGap)) {
+      for (const seg of segments(samples, shadeIndex, maxGap)) {
         let start = null;
         for (let k = 0; k <= seg.length; k++) {
           const on = k < seg.length && seg[k][1] >= 0.5;
@@ -429,7 +433,7 @@ class Chart {
       ctx.strokeStyle = palette[s.slot];
       ctx.fillStyle = palette[s.slot];
       ctx.setLineDash(s.dash);
-      for (const seg of segments(samples, s.index, maxGap)) {
+      for (const seg of segments(samples, s.index, Math.max(maxGap, s.gap))) {
         if (seg.length === 1) {
           ctx.beginPath();
           ctx.arc(xAt(seg[0][0]), yAt(seg[0][1]), 2, 0, Math.PI * 2);
@@ -502,11 +506,24 @@ class Chart {
   }
 }
 
+const BOARD_OPTIONS = {
+  endpoint: ENDPOINT,
+  what: 'board stats', // in "Couldn't load ..."
+  rangeAttr: 'data-board-range', // on the time range buttons
+  storageKey: 'dashcam_board_range',
+  shadeColumn: 'usb_host', // shaded on every chart while it's on
+  status: '#boardStatus',
+  tiles: '#boardTiles',
+  charts: '#boardCharts',
+  empty: '#boardEmpty',
+};
+
 export class BoardStatsController {
-  constructor(root) {
+  constructor(root, options = {}) {
     this.root = root;
+    this.opts = { ...BOARD_OPTIONS, ...options };
     this.active = false;
-    this.range = localStorage.getItem('dashcam_board_range') || 'live';
+    this.range = localStorage.getItem(this.opts.storageKey) || 'live';
     if (!RANGES[this.range]) this.range = 'live';
     this.data = null;
     this.meta = {};
@@ -520,17 +537,17 @@ export class BoardStatsController {
     this.hoverChart = null;
     this.timer = null;
     this.loadSeq = 0;
-    this.view = { data: null, from: 0, to: 1, dark: false, maxGap: 15, usbIndex: -1, hoverIndex: -1 };
+    this.view = { data: null, from: 0, to: 1, dark: false, maxGap: 15, shadeIndex: -1, hoverIndex: -1 };
 
     const q = (s) => root.querySelector(s);
-    this.rangeBtns = Array.from(root.querySelectorAll('[data-board-range]'));
-    this.statusEl = q('#boardStatus');
-    this.tilesEl = q('#boardTiles');
-    this.chartsEl = q('#boardCharts');
-    this.emptyEl = q('#boardEmpty');
+    this.rangeBtns = Array.from(root.querySelectorAll(`[${this.opts.rangeAttr}]`));
+    this.statusEl = q(this.opts.status);
+    this.tilesEl = q(this.opts.tiles);
+    this.chartsEl = q(this.opts.charts);
+    this.emptyEl = q(this.opts.empty);
 
     for (const b of this.rangeBtns) {
-      b.addEventListener('click', () => this.setRange(b.dataset.boardRange));
+      b.addEventListener('click', () => this.setRange(b.getAttribute(this.opts.rangeAttr)));
     }
     this.markRange();
 
@@ -556,13 +573,13 @@ export class BoardStatsController {
   setRange(range) {
     if (!RANGES[range] || range === this.range) return;
     this.range = range;
-    localStorage.setItem('dashcam_board_range', range);
+    localStorage.setItem(this.opts.storageKey, range);
     this.markRange();
     this.refresh(true);
   }
 
   markRange() {
-    for (const b of this.rangeBtns) b.setAttribute('aria-pressed', String(b.dataset.boardRange === this.range));
+    for (const b of this.rangeBtns) b.setAttribute('aria-pressed', String(b.getAttribute(this.opts.rangeAttr) === this.range));
   }
 
   schedule() {
@@ -585,9 +602,9 @@ export class BoardStatsController {
     let url;
     if (live) {
       const since = !reset && this.data?.samples.length ? this.data.samples[this.data.samples.length - 1][0] : 0;
-      url = `${ENDPOINT}?since=${since}`;
+      url = `${this.opts.endpoint}?since=${since}`;
     } else {
-      url = `${ENDPOINT}?minutes=${RANGES[this.range].seconds / 60}&points=720`;
+      url = `${this.opts.endpoint}?minutes=${RANGES[this.range].seconds / 60}&points=720`;
     }
     if (reset) this.chartsEl.classList.add('is-loading');
     try {
@@ -597,7 +614,7 @@ export class BoardStatsController {
       this.apply(res, live && !reset);
     } catch (e) {
       if (seq !== this.loadSeq) return;
-      this.statusEl.textContent = `Couldn't load board stats: ${e.message}`;
+      this.statusEl.textContent = `Couldn't load ${this.opts.what}: ${e.message}`;
       this.statusEl.dataset.state = 'error';
     } finally {
       if (seq === this.loadSeq) {
@@ -608,6 +625,7 @@ export class BoardStatsController {
   }
 
   apply(res, append) {
+    this.response = res;
     this.interval = res.interval || 5;
     this.recordInterval = res.record_interval || this.interval;
     this.ncpu = res.ncpu || 0;
@@ -732,7 +750,7 @@ export class BoardStatsController {
       to,
       dark: isDark(),
       maxGap: Math.max(this.interval * 3, 5, (this.step || 0) * 2.5),
-      usbIndex: this.data ? this.data.columns.indexOf('usb_host') : -1,
+      shadeIndex: this.data ? this.data.columns.indexOf(this.opts.shadeColumn) : -1,
       hoverIndex,
     };
     for (const c of this.charts.values()) c.draw();

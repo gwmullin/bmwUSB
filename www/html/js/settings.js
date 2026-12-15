@@ -174,11 +174,16 @@ function signalBars(pct) {
 }
 
 export class SettingsController {
-  constructor(root, { confirmDialog, promptDialog, onSetupStarted }) {
+  constructor(root, { confirmDialog, promptDialog, onSetupStarted, obdSettings = null }) {
     this.root = root;
     this.confirmDialog = confirmDialog;
     this.promptDialog = promptDialog;
     this.onSetupStarted = onSetupStarted;
+    // Vehicle telemetry › Data collection: its own controls and its own Save
+    // (telemetry.js), shown by the obd-collection widget
+    this.obdSettings = obdSettings;
+    this.active = false;
+    if (obdSettings) obdSettings.onChange = () => this.renderGroupNav();
 
     this.data = null;          // last GET
     this.edits = new Map();    // key -> new value (null clears it)
@@ -220,7 +225,7 @@ export class SettingsController {
       this.render();
     });
     window.addEventListener('beforeunload', (e) => {
-      if (this.edits.size) e.preventDefault();
+      if (this.edits.size || this.obdSettings?.isDirty) e.preventDefault();
     });
     // #settings?group=... typed in, or back/forward, while the tab is open
     window.addEventListener('hashchange', () => {
@@ -235,7 +240,15 @@ export class SettingsController {
   }
 
   setActive(active) {
+    this.active = active;
     if (active && !this.loaded && !this.loading) this.load();
+    this.syncObdSettings();
+  }
+
+  /** Poll the telemetry logger only while its controls are on screen. */
+  syncObdSettings() {
+    if (!this.obdSettings) return;
+    this.obdSettings.setActive(this.active && this.sectionsEl.contains(this.obdSettings.el));
   }
 
   async load() {
@@ -313,6 +326,7 @@ export class SettingsController {
       const known = this.fieldsByKey();
       return [...this.edits.keys()].some((k) => !known.has(k));
     }
+    if (this.obdSettings?.isDirty && group.sections.some((s) => s.widget === 'obd-collection')) return true;
     return group.sections.some((s) => s.fields.some((f) => this.edits.has(f.key)));
   }
 
@@ -336,6 +350,7 @@ export class SettingsController {
     this.updateSaveBar();
     if (this.query.trim()) this.renderSearch();
     else this.renderGroup(this.groups().find((g) => g.id === this.activeGroup) || this.groups()[0]);
+    this.syncObdSettings();
   }
 
   renderGroupNav() {
@@ -426,6 +441,7 @@ export class SettingsController {
     if (section.widget === 'ap-status') card.append(this.renderApStatus());
     if (section.widget === 'wifi-saved') card.append(this.renderWifiSaved());
     if (section.widget === 'bluetooth') card.append(this.renderBluetooth());
+    if (section.widget === 'obd-collection') card.append(this.renderObdCollection());
     return card;
   }
 
@@ -763,6 +779,11 @@ export class SettingsController {
       this.network.catch(() => { this.network = null; });
     }
     return this.network;
+  }
+
+  renderObdCollection() {
+    if (!this.obdSettings) return el('p', { className: 'muted-text', text: 'Not available.' });
+    return this.obdSettings.el;
   }
 
   renderNetworkCaps() {

@@ -1382,6 +1382,14 @@ html.viewer-fullscreen-lock body {
   gap: 0.65rem;
 }
 
+.obd-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+}
+
 .obd-row {
   display: flex;
   flex-wrap: wrap;
@@ -2386,6 +2394,15 @@ html[data-theme="dark"] .board-shell {
 
 .board-status[data-state="error"] {
   color: var(--danger);
+}
+
+/* OBD tab (js/obdlive.js): the Board tab's layout */
+.obd-settings-link {
+  margin-inline-start: auto;
+}
+
+.board-empty a {
+  color: var(--accent, inherit);
 }
 
 .bs-tiles {

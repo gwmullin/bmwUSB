@@ -372,6 +372,129 @@ class EnvFloatTest(EnvTest):
 STAMP = "2026-10-07_08-27-18"
 
 
+class ChartTest(LogTest):
+    """The OBD tab's charts (cgi-bin/obd.sh?since=... / ?minutes=...)."""
+
+    NOW = float(int(time.time()) // 3600 * 3600)   # in the past, on a whole hour
+    STATUS = {"state": "connected", "elm": "ELM327 v1.5", "values": {"speed": 50, "braking": 0}}
+
+    def drive(self, boot, start, seconds, hz=10, mtime=None):
+        rows = []
+        for i in range(int(seconds * hz)):
+            dt = i / hz
+            v = {"speed": 36.0 + (i % 2) * 2, "rpm": 2000}
+            if i % (5 * hz) == 0:
+                v["coolant_temp"] = 90          # read every 5 s
+            v["braking"] = 1 if 2 <= dt % 10 < 4 else 0
+            rows.append((100 + dt, start + dt, v))
+        path = self.write_log(boot, rows, 100)
+        end = mtime if mtime is not None else start + seconds
+        os.utime(path, (end, end))
+        return path
+
+    def query(self, **kw):
+        kw.setdefault("now", self.NOW)
+        kw.setdefault("status", self.STATUS)
+        kw.setdefault("settings", bmwobd.DEFAULT_SETTINGS)
+        return bmwobd.chart_query(**kw)
+
+    def column(self, res, key):
+        i = res["columns"].index(key)
+        return [row[i] for row in res["samples"]]
+
+    def test_live_one_second_averages(self):
+        self.drive("bootL", self.NOW - 120, 120)
+        res = self.query(since=0)
+        self.assertEqual(res["columns"][:3], ["t", "speed", "rpm"])
+        self.assertEqual(len(res["samples"]), 120)
+        self.assertEqual(res["samples"][0][0], self.NOW - 120)       # bucket start
+        self.assertEqual(set(self.column(res, "speed")), {37.0})       # 36 and 38 averaged
+        self.assertTrue(res["running"])
+        self.assertEqual(res["step"], 0)
+        self.assertEqual(res["status"]["elm"], "ELM327 v1.5")
+        self.assertEqual([c["key"] for c in res["current"]], ["speed", "braking"])
+        # coolant is read every 5 s: its line may skip that long
+        self.assertEqual(res["meta"]["coolant_temp"]["group"], "temp")
+        self.assertGreaterEqual(res["meta"]["coolant_temp"]["gap"], 10)
+
+    def test_live_since_repeats_the_newest_bucket(self):
+        self.drive("bootL", self.NOW - 120, 120)
+        res = self.query(since=self.NOW - 10.4)
+        self.assertEqual(res["samples"][0][0], self.NOW - 11)
+        self.assertEqual(len(res["samples"]), 11)
+
+    def test_live_reads_only_the_end_of_the_file(self):
+        self.drive("bootL", self.NOW - 3000, 3000)
+        path = self.write_log("bootX", [], 1)  # nothing in it
+        os.utime(path, (self.NOW - 50 * 86400,) * 2)
+        res = self.query(since=self.NOW - 5)
+        self.assertEqual(len(res["samples"]), 5)
+
+    def test_history_averaged_and_braking_is_a_share(self):
+        self.drive("bootH", self.NOW - 3600, 600)
+        res = self.query(minutes=60, points=60)
+        self.assertEqual(res["step"], 60)
+        self.assertEqual(len(res["samples"]), 10)
+        self.assertEqual(set(self.column(res, "braking")), {0.2})     # 2 s of every 10
+        self.assertEqual(set(self.column(res, "speed")), {37.0})
+
+    def test_long_ranges_use_a_cached_summary(self):
+        path = self.drive("bootH", self.NOW - 20000, 600, mtime=self.NOW - 19000)
+        first = self.query(minutes=24 * 60)
+        cache = bmwobd.summary_path(path)
+        self.assertTrue(os.path.exists(cache))
+        with open(path, "a") as f:
+            f.write("not read again\n")
+        os.utime(path, (self.NOW - 19000,) * 2)
+        os.utime(cache, (self.NOW - 18000,) * 2)
+        self.assertEqual(self.query(minutes=24 * 60)["samples"], first["samples"])
+        self.assertEqual(set(self.column(first, "speed")), {37.0})
+        # a cached summary goes when its log does
+        os.unlink(path)
+        bmwobd.prune_logs(os.environ["BMW_OBD_DIR"], keep_days=30, max_mb=500)
+        self.assertFalse(os.path.exists(cache))
+
+    def test_active_file_not_cached(self):
+        path = self.drive("bootA", time.time() - 600, 600, mtime=time.time())
+        bmwobd.chart_query(minutes=24 * 60, status={}, settings=bmwobd.DEFAULT_SETTINGS)
+        self.assertFalse(os.path.exists(bmwobd.summary_path(path)))
+
+    def test_imperial_units(self):
+        self.drive("bootL", self.NOW - 60, 60)
+        settings = dict(bmwobd.DEFAULT_SETTINGS, units="imperial")
+        res = self.query(since=0, settings=settings)
+        self.assertAlmostEqual(self.column(res, "speed")[0], 37 * 0.621371, places=2)
+        self.assertEqual(res["meta"]["speed"]["unit"], "mph")
+        self.assertEqual(next(g for g in res["groups"] if g["id"] == "temp")["unit"], "°F")
+        self.assertEqual(res["current"][0]["unit"], "mph")
+
+    def test_every_field_has_a_group(self):
+        keys = [k for _, _, ks, _ in bmwobd.chart_groups() for k in ks]
+        self.assertEqual(sorted(keys), sorted(f.key for f in bmwobd.FIELDS))
+        self.assertEqual(bmwobd.chart_groups()[-1][0], "status")
+
+    def test_not_running(self):
+        res = self.query(since=0, status={})
+        self.assertEqual(res["status"]["state"], "not-running")
+        self.assertFalse(res["running"])
+        self.assertEqual(res["samples"], [])
+        self.assertEqual(res["current"], [])
+
+    def test_web_chart_checks_the_query(self):
+        for qs in ("foo=1", "since=abc", "minutes=0", "points=99999&minutes=5"):
+            with self.assertRaises(ValueError, msg=qs):
+                bmwobd.web_chart(qs, status={}, settings=bmwobd.DEFAULT_SETTINGS)
+        res = bmwobd.web_chart("minutes=15&points=90", status={}, settings=bmwobd.DEFAULT_SETTINGS)
+        self.assertEqual(res["step"], 10)
+
+    def test_cmd_web_chart(self):
+        self.drive("bootL", time.time() - 30, 30, mtime=time.time())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(bmwobd.main(["web", "chart", "--query", "since=0"]), 0)
+        self.assertIn("speed", json.loads(out.getvalue())["columns"])
+
+
 def make_clipset():
     start = datetime.datetime.strptime(STAMP, "%Y-%m-%d_%H-%M-%S")
     cs = bmwcam.ClipSet("Manual")

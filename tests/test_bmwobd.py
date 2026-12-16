@@ -1153,18 +1153,61 @@ import os, sys, time
 mode = os.environ.get("FAKE_BT", "ok")
 log_path = os.environ.get("FAKE_BT_LOG", "")
 mac = "48:23:35:E5:0C:FC"
+dev_path = "/org/bluez/hci0/dev_48_23_35_E5_0C_FC"
+fff0 = f"{dev_path}/service0010"
+fff1 = f"{fff0}/char0011"
+fff2 = f"{fff0}/char0012"
 # BlueZ bluetoothctl always registers an agent at startup (KeyboardDisplay unless --agent is given),
 # so a later "agent KeyboardOnly" fails with "Failed to register agent object".
 agent_cap = sys.argv[sys.argv.index("--agent") + 1] if "--agent" in sys.argv else "KeyboardDisplay"
 default_agent = False
 stale = mode == "stale-bond"
 connected = mode == "stale-bond"
+paired = False
+selected_attr = None
 def say(text):
     sys.stdout.write("\x1b[0;94m" + text + "\x1b[0m\n"); sys.stdout.flush()
+def prompt(p="[bluetoothctl]> "):
+    sys.stdout.write("\r\x1b[0;94m" + p + "\x1b[0m\n"); sys.stdout.flush()
 def rec(line):
     if log_path:
         with open(log_path, "a") as f:
             f.write(line + "\n")
+def run_smp(expected_pin="123456"):
+    global paired
+    if not default_agent or agent_cap != "KeyboardOnly":
+        return False, "org.bluez.Error.AuthenticationRejected"
+    if stale:
+        return False, "org.bluez.Error.PageTimeout"
+    if mode == "window-closed":
+        return False, "org.bluez.Error.AuthenticationFailed"
+    if mode == "generic-fail":
+        return False, "org.bluez.Error.Failed"
+    if mode == "confirm-redraw":
+        # BlueZ prints "Request confirmation" before arming the "(yes/no):" prompt,
+        # and redraws the prompt when [CHG] lines arrive.
+        say("Request confirmation")
+        time.sleep(0.05)
+        sys.stdout.write("[agent] Confirm passkey 123456 (yes/no): ")
+        sys.stdout.write(f"\r\x1b[K[CHG] Device {mac} RSSI: -58\n[agent] Confirm passkey 123456 (yes/no): ")
+        sys.stdout.flush()
+        ans1 = sys.stdin.readline().strip()
+        rec("ANS1 " + ans1)
+        say("Authorize service")
+        time.sleep(0.05)
+        sys.stdout.write("[agent] Authorize service 0000fff0-0000-1000-8000-00805f9b34fb (yes/no): ")
+        sys.stdout.flush()
+        ans2 = sys.stdin.readline().strip()
+        rec("ANS2 " + ans2)
+        paired = ans1 == "yes" and ans2 == "yes"
+        return paired, "org.bluez.Error.AuthenticationFailed"
+    say("Request passkey")
+    sys.stdout.write("[agent] Enter passkey (number in 0-999999): "); sys.stdout.flush()
+    key = sys.stdin.readline().strip()
+    rec("KEY " + key)
+    paired = key == expected_pin
+    return paired, "org.bluez.Error.AuthenticationFailed"
+
 rec("ARGV " + " ".join(sys.argv[1:]))
 say("Agent registered")
 for line in sys.stdin:
@@ -1179,6 +1222,7 @@ for line in sys.stdin:
         if stale:
             stale = False
             connected = False
+            paired = False
             say("Device has been removed")
         else:
             say(f"Device {mac} not available")
@@ -1190,49 +1234,92 @@ for line in sys.stdin:
         if cmd == "scan le":
             say("Discovery started")
         if mode != "asleep" and not connected:
-            say(f"[NEW] Device {mac} OBDLink CX")
+            name = "OBDII" if mode == "classic" else "OBDLink CX"
+            say(f"[NEW] Device {mac} {name}")
             say(f"[CHG] Device {mac} RSSI: -60")
+            say("[NEW] Device 62:A7:27:83:58:3E 62-A7-27-83-58-3E")
     elif cmd == "scan off":
         say("Discovery stopped")
+    elif cmd == f"connect {mac}":
+        say(f"Attempting to connect to {mac}")
+        connected = True
+        say(f"[CHG] Device {mac} Connected: yes")
+        prompt("[OBDLink CX]> ")
+        if mode != "ble-pair-fallback":
+            say(f"[NEW] Primary Service (Handle 0x0010)\n\t{fff0}\n\t0000fff0-0000-1000-8000-00805f9b34fb\n\tVendor specific")
+            say(f"[NEW] Characteristic (Handle 0x0011)\n\t{fff1}\n\t0000fff1-0000-1000-8000-00805f9b34fb\n\tVendor specific")
+            say(f"[NEW] Characteristic (Handle 0x0012)\n\t{fff2}\n\t0000fff2-0000-1000-8000-00805f9b34fb\n\tVendor specific")
+        say(f"[CHG] Device {mac} ServicesResolved: yes")
+        say("Connection successful")
+    elif cmd.startswith("gatt.select-attribute "):
+        arg = cmd.split(None, 1)[1]
+        if mode == "ble-pair-fallback":
+            selected_attr = None
+        elif arg in (fff1, "0000fff1-0000-1000-8000-00805f9b34fb"):
+            selected_attr = fff1
+            prompt("[OBDLink CX:/service0010/char0011]# ")
+        elif arg in (fff2, "0000fff2-0000-1000-8000-00805f9b34fb"):
+            selected_attr = fff2
+            prompt("[OBDLink CX:/service0010/char0012]# ")
+        else:
+            selected_attr = None
+    elif cmd == "gatt.notify on":
+        if not selected_attr:
+            say("No attribute selected")
+            continue
+        if mode in ("write-triggers-pair", "unencrypted-ble"):
+            say("Notify started")
+            continue
+        if mode == "smp-timeout":
+            # Real OBDLink CX outside its 5-minute power-on window drops SMP silently;
+            # bluetoothctl only prints prompt redraws and unrelated BLE expiry noise.
+            prompt("[OBDLink CX]> ")
+            say("[DEL] Device 62:A7:27:83:58:3E 62-A7-27-83-58-3E")
+            prompt("[OBDLink CX]> ")
+            continue
+        ok_smp, err = run_smp("123456")
+        if ok_smp:
+            say(f"[CHG] Device {mac} Bonded: yes")
+            say(f"[CHG] Device {mac} Paired: yes")
+            say("Notify started")
+        else:
+            say(f"Failed to start notify: {err}")
+    elif cmd == "gatt.notify off":
+        say("Notify stopped" if selected_attr else "No attribute selected")
+    elif cmd.startswith("gatt.write "):
+        if not selected_attr:
+            say("No attribute selected")
+            continue
+        say(f"Attempting to write {selected_attr}")
+        if mode == "write-triggers-pair":
+            ok_smp, err = run_smp("123456")
+            if ok_smp:
+                say(f"[CHG] Device {mac} Bonded: yes")
+                say(f"[CHG] Device {mac} Paired: yes")
+            else:
+                say(f"Failed to write: {err}")
+    elif cmd == f"info {mac}":
+        say(f"Device {mac} (public)\n\tConnected: {'yes' if connected else 'no'}\n\tPaired: {'yes' if paired else 'no'}")
     elif cmd.startswith("pair "):
         say(f"Attempting to pair with {mac}")
-        if not default_agent or agent_cap != "KeyboardOnly":
-            say("Failed to pair: org.bluez.Error.AuthenticationRejected")
+        connected = True
+        say(f"[CHG] Device {mac} Connected: yes")
+        # Real OBDLink CX ignores bare GAP/SMP Pair() without GATT FFF1/FFF2 access.
+        if mode not in ("classic", "ble-pair-fallback", "unencrypted-ble"):
+            prompt("[OBDLink CX]> ")
             continue
-        if stale:
-            say("Failed to pair: org.bluez.Error.PageTimeout")
-            continue
-        if mode == "window-closed":
+        if mode == "unencrypted-ble":
             say("Failed to pair: org.bluez.Error.AuthenticationFailed")
             continue
-        if mode == "generic-fail":
-            say("Failed to pair: org.bluez.Error.Failed")
-            continue
-        if mode == "confirm-redraw":
-            # BlueZ prints "Request confirmation" before arming the "(yes/no):" prompt,
-            # and redraws the prompt when [CHG] lines arrive.
-            say("Request confirmation")
-            time.sleep(0.05)
-            sys.stdout.write("[agent] Confirm passkey 123456 (yes/no): ")
-            sys.stdout.write(f"\r\x1b[K[CHG] Device {mac} RSSI: -58\n[agent] Confirm passkey 123456 (yes/no): ")
-            sys.stdout.flush()
-            ans1 = sys.stdin.readline().strip()
-            rec("ANS1 " + ans1)
-            say("Authorize service")
-            time.sleep(0.05)
-            sys.stdout.write("[agent] Authorize service 0000fff0-0000-1000-8000-00805f9b34fb (yes/no): ")
-            sys.stdout.flush()
-            ans2 = sys.stdin.readline().strip()
-            rec("ANS2 " + ans2)
-            connected = ans1 == "yes" and ans2 == "yes"
-            say("Pairing successful" if connected else "Failed to pair: org.bluez.Error.AuthenticationFailed")
-            continue
-        say("Request passkey")
-        sys.stdout.write("[agent] Enter passkey (number in 0-999999): "); sys.stdout.flush()
-        key = sys.stdin.readline().strip()
-        rec("KEY " + key)
-        connected = key == "123456"
-        say("Pairing successful" if connected else "Failed to pair: org.bluez.Error.AuthenticationFailed")
+        ok_smp, err = run_smp("1234" if mode == "classic" else "123456")
+        if ok_smp:
+            say(f"[CHG] Device {mac} Paired: yes")
+            say("Pairing successful")
+        else:
+            say(f"Failed to pair: {err}")
+    elif cmd == f"cancel-pairing {mac}":
+        say(f"Attempting to cancel pairing with {mac}")
+        say("Cancel pairing successful")
     elif cmd.startswith("trust "):
         say(f"Changing {mac} trust succeeded")
     elif cmd == f"disconnect {mac}":
@@ -1268,31 +1355,60 @@ class PairTest(EnvTest):
         os.environ.pop("FAKE_BT_LOG", None)
         super().tearDown()
 
-    def pair(self, mode, pin="123456", ble=True):
+    def pair(self, mode, pin="123456", ble=True, timeout=4):
         if os.path.exists(self.bt_log):
             os.unlink(self.bt_log)
         os.environ["FAKE_BT"] = mode
-        return bmwobd.bt_pair(self.MAC, pin, ble=ble, find_seconds=2, timeout=5)
+        return bmwobd.bt_pair(self.MAC, pin, ble=ble, find_seconds=2, timeout=timeout)
 
     def bt_commands(self):
         return read(self.bt_log).splitlines() if os.path.exists(self.bt_log) else []
 
-    def test_pairs_with_passkey(self):
+    def test_pairs_ble_on_demand_via_gatt_notify(self):
+        # OBDLink CX ignores bare "pair <MAC>" and pairs when GATT FFF1 notify is enabled.
         ok, text = self.pair("ok")
         self.assertTrue(ok, text)
-        self.assertIn("Pairing successful", text)
+        self.assertIn("Paired: yes", text)
         self.assertFalse(os.path.exists(bmwobd.pause_path()))      # logger resumed
         cmds = self.bt_commands()
         self.assertIn("ARGV --agent KeyboardOnly", cmds)
         self.assertNotIn("agent KeyboardOnly", cmds)
         self.assertIn(f"remove {self.MAC}", cmds)
         self.assertIn("scan le", cmds)
-        self.assertIn(f"disconnect {self.MAC}", cmds)
+        self.assertIn(f"connect {self.MAC}", cmds)
+        self.assertIn("gatt.select-attribute /org/bluez/hci0/dev_48_23_35_E5_0C_FC/service0010/char0011", cmds)
+        self.assertIn("gatt.notify on", cmds)
+        self.assertIn("KEY 123456", cmds)
+        self.assertNotIn(f"pair {self.MAC}", cmds)
+        self.assertIn("gatt.notify off", cmds)
+        self.assertLess(cmds.index(f"trust {self.MAC}"), cmds.index(f"disconnect {self.MAC}"))
+
+    def test_pairs_when_write_characteristic_triggers_smp(self):
+        ok, text = self.pair("write-triggers-pair")
+        self.assertTrue(ok, text)
+        cmds = self.bt_commands()
+        self.assertIn("gatt.select-attribute /org/bluez/hci0/dev_48_23_35_E5_0C_FC/service0010/char0012", cmds)
+        self.assertIn("gatt.write 0x0d", cmds)
+        self.assertIn("KEY 123456", cmds)
+
+    def test_falls_back_to_pair_when_gatt_has_no_obd_notify(self):
+        ok, text = self.pair("ble-pair-fallback")
+        self.assertTrue(ok, text)
+        cmds = self.bt_commands()
+        self.assertIn(f"connect {self.MAC}", cmds)
+        self.assertIn(f"pair {self.MAC}", cmds)
+
+    def test_classic_bluetooth_uses_direct_pair(self):
+        ok, text = self.pair("classic", pin="1234", ble=False)
+        self.assertTrue(ok, text)
+        cmds = self.bt_commands()
+        self.assertNotIn(f"connect {self.MAC}", cmds)
+        self.assertIn(f"pair {self.MAC}", cmds)
+        self.assertIn("KEY 1234", cmds)
 
     def test_replaces_stale_bond_and_disconnects(self):
         ok, text = self.pair("stale-bond")
         self.assertTrue(ok, text)
-        self.assertIn("Pairing successful", text)
         cmds = self.bt_commands()
         self.assertLess(cmds.index(f"remove {self.MAC}"), cmds.index("scan le"))
         self.assertLess(cmds.index(f"trust {self.MAC}"), cmds.index(f"disconnect {self.MAC}"))
@@ -1315,15 +1431,35 @@ class PairTest(EnvTest):
         ok, text = self.pair("ok", pin="1234")
         self.assertFalse(ok)
         self.assertIn("5 minutes", text)
+        self.assertIn(f"disconnect {self.MAC}", self.bt_commands())
 
     def test_bonding_window_closed(self):
         ok, text = self.pair("window-closed")
         self.assertFalse(ok)
         self.assertIn("plug it back in", text)
+        self.assertIn("BMW's OBD port stays powered", text)
+
+    def test_smp_timeout_cleans_up_strips_prompts_and_gives_ble_hint(self):
+        # Reproduces the real-hardware failure when an OBDLink CX outside its 5-minute
+        # window drops SMP without sending Pairing Failed: we still disconnect cleanly,
+        # strip empty [OBDLink CX]> prompts and unrelated BLE devices, and show the hint.
+        ok, text = self.pair("smp-timeout", timeout=1)
+        self.assertFalse(ok)
+        self.assertIn("5 minutes", text)
+        self.assertIn("BMW's OBD port stays powered", text)
+        self.assertNotIn("[OBDLink CX]>", text)
+        self.assertNotIn("62:A7:27:83:58:3E", text)
+        cmds = self.bt_commands()
+        self.assertNotIn(f"pair {self.MAC}", cmds)                  # no second 35 s hang
+        self.assertIn(f"disconnect {self.MAC}", cmds)
+
+    def test_unencrypted_ble_dongle_hint(self):
+        ok, text = self.pair("unencrypted-ble", timeout=2)
+        self.assertFalse(ok)
+        self.assertIn("needs no pairing", text)
 
     def test_generic_pair_failure_gives_ble_hint(self):
-        # bluetoothctl prints org.bluez.Error.Failed (without the underlying
-        # le-connection-abort message) when an OBDLink CX rejects pairing.
+        # Even when ble=None, seeing "OBDLink CX" during scan classifies it as BLE.
         ok, text = self.pair("generic-fail", ble=None)
         self.assertFalse(ok)
         self.assertIn("5 minutes", text)
@@ -1349,6 +1485,9 @@ class PairTest(EnvTest):
         self.assertFalse(bmwobd.daemon_paused())
         bmwobd.pause_daemon(-1)                                    # expired
         self.assertFalse(bmwobd.daemon_paused())
+        # Default bt_pair timeout exceeds the Linux kernel's 30 s SMP_TIMEOUT.
+        import inspect
+        self.assertGreater(inspect.signature(bmwobd.bt_pair).parameters["timeout"].default, 30)
 
 
 class BleErrorTest(unittest.TestCase):

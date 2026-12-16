@@ -524,7 +524,46 @@ def open_transport(spec, timeout=10.0, abort_if=None):
 STANDARD_SERVICES = {f"0000{x}-0000-1000-8000-00805f9b34fb" for x in ("1800", "1801", "180a", "180f")}
 # services BLE OBD dongles commonly use for their serial data, tried first
 KNOWN_SERVICES = [f"0000{x}-0000-1000-8000-00805f9b34fb" for x in ("fff0", "ffe0", "18f0")]
+# characteristics BLE OBD dongles trigger on-demand GATT pairing on (OBDLink CX: FFF1 / FFF2)
+KNOWN_BLE_NOTIFY = [
+    "0000fff1-0000-1000-8000-00805f9b34fb",
+    "0000ffe1-0000-1000-8000-00805f9b34fb",
+    "00002af0-0000-1000-8000-00805f9b34fb",
+    "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f",
+]
+KNOWN_BLE_WRITE = [
+    "0000fff2-0000-1000-8000-00805f9b34fb",
+    "0000ffe1-0000-1000-8000-00805f9b34fb",
+    "00002af1-0000-1000-8000-00805f9b34fb",
+    "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f",
+]
 BLE_CHUNK = 20          # bytes per write: fits the smallest BLE packet
+
+
+def _ble_gatt_attr(transcript, mac, preferred_uuids, env_var):
+    """Pick the D-Bus characteristic path (or UUID fallback) for mac from
+    bluetoothctl's GATT discovery output."""
+    custom = (bmwcam.env(env_var, "") or "").strip().lower()
+    preferred = ([custom] if custom else []) + [u for u in preferred_uuids if u != custom]
+    dev_tag = re.escape("dev_" + mac.upper().replace(":", "_"))
+    found = [(m[1], m[2].lower()) for m in re.finditer(
+        rf"(/\S+/{dev_tag}/service[0-9a-f]+/char[0-9a-f]+)\s+([0-9a-f-]{{36}})",
+        transcript, re.I)]
+    for want in preferred:
+        for path, uuid in found:
+            if uuid == want:
+                return path
+    if found:
+        std_svcs = {
+            m[1].lower() for m in re.finditer(
+                rf"(/\S+/{dev_tag}/service[0-9a-f]+)\s+([0-9a-f-]{{36}})",
+                transcript, re.I)
+            if m[2].lower() in STANDARD_SERVICES
+        }
+        for path, _ in found:
+            if path.rsplit("/", 1)[0].lower() not in std_svcs:
+                return path
+    return preferred[0]
 
 
 class BlePaused(OSError):
@@ -600,8 +639,8 @@ def ble_error(address, e):
                        "range, or connected to another device (a phone app?)")
     if AUTH_ERRORS.search(msg) or re.search(r"NotAuthorized|encrypt", msg, re.I):
         return OSError(f"BLE connection to {address} failed: {msg}. The dongle wants pairing: "
-                       "use Pair (an OBDLink CX accepts it in the first 5 minutes after it's "
-                       "powered on; passkey 123456)")
+                       "use Pair (an OBDLink CX accepts it only in the first 5 minutes after "
+                       "power-on; unplug it, plug it back in and pair with passkey 123456)")
     # When a BLE dongle like the OBDLink CX drops an unencrypted or stale-bonded
     # connection during StartNotify/Connect, bleak's BlueZ D-Bus backend closes
     # its method-call bus on the disconnect signal and aborts in-flight calls
@@ -609,8 +648,8 @@ def ble_error(address, e):
     if isinstance(e, EOFError) or msg == "EOFError" or "device disconnected" in msg.lower():
         return OSError(f"BLE connection to {address} dropped during setup ({msg}). "
                        "The dongle likely refused an unpaired or stale bond: use Pair "
-                       "(an OBDLink CX accepts pairing only in the first 5 minutes after it's "
-                       "powered on; unplug it, plug it back in and pair with passkey 123456)")
+                       "(an OBDLink CX accepts pairing only in the first 5 minutes after "
+                       "power-on; unplug it, plug it back in and pair with passkey 123456)")
     if isinstance(e, OSError) and not msg.startswith("BLE"):
         return OSError(f"BLE connection to {address} failed: {msg}")
     if isinstance(e, OSError):
@@ -2058,9 +2097,11 @@ def bt_devices(scan_seconds=8):
     return devices
 
 
-ANSI_RE = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]|\x01|\x02")
+ANSI_RE = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x01|\x02")
 AUTH_ERRORS = re.compile(r"Authentication\w*|ConnectionAttemptFailed|le-connection-abort|"
-                         r"Page Timeout|InProgress|Insufficient (Authentication|Encryption)|NotPermitted")
+                         r"Page Timeout|InProgress|Insufficient (Authentication|Encryption)|"
+                         r"NotPermitted|NotAuthorized")
+PAIRED_RE = re.compile(r"\b(Paired|Bonded):\s*yes\b|Pairing successful|AlreadyExists", re.I)
 
 
 def pause_path():
@@ -2096,23 +2137,53 @@ def pair_hint(text, ble, seen):
     if not seen:
         return ("The dongle wasn't seen. It has to be awake (plugged in, ignition on) and not "
                 "connected to a phone or another app. An OBDLink CX sleeps when the car is off.")
-    if ble and (AUTH_ERRORS.search(text) or "Failed to pair" in text):
-        return ("Bluetooth LE dongles only accept a new pairing for a short time after they're "
-                "powered on (the OBDLink CX: 5 minutes). Unplug the dongle, plug it back in and "
-                "pair straight away. Its passkey is 123456. Close phone apps that use it first.")
-    if AUTH_ERRORS.search(text):
+    if ble:
+        hint = ("The OBDLink CX (and similar BLE dongles) only accepts a new pairing in the "
+                "first 5 minutes after power-on — and a BMW's OBD port stays powered when the "
+                "car is off, so switching the ignition on doesn't reopen that window. Unplug "
+                "the dongle, wait a few seconds, plug it back in, and press Pair straight away "
+                "(passkey 123456). Close any phone apps that use it first.")
+        if "Notify started" in text:
+            hint += (" If this is an unencrypted BLE dongle (such as Vgate or Veepeak), it "
+                     "needs no pairing — just Save to connect.")
+        return hint
+    if AUTH_ERRORS.search(text) or "Failed to pair" in text:
         return ("Check the PIN (usually 1234 or 0000) and that the dongle accepts pairing "
                 "(some need a button pressed first).")
     return ""
 
 
-def bt_pair(mac, pin="1234", timeout=25, ble=None, find_seconds=15):
+def _clean_bt_tail(transcript, mac):
+    """Strip readline prompt redraws, GATT table dumps and unrelated scan
+    chatter from bluetoothctl's output so the last 12 lines show what happened."""
+    out = []
+    for raw in re.split(r"[\r\n]+", transcript):
+        ln = re.sub(r"^(\[[^\]]+\][>#]\s*)+", "", raw).strip()
+        if not ln:
+            continue
+        m = re.match(r"^\[(?:NEW|CHG|DEL)\]\s+Device\s+([0-9A-F:]{17})\b", ln, re.I)
+        if m and m[1].upper() != mac.upper():
+            continue
+        if re.search(r"RSSI|TxPower|ManufacturerData|ServiceData|Advertising(Flags|Data)|"
+                     r"\[DEL\]\s+Controller|^\s*[0-9a-f]{2}( [0-9a-f]{2})+|"
+                     r"^\[(?:NEW|DEL)\]\s+(?:Primary |Secondary |Included )?"
+                     r"(?:Service|Characteristic|Descriptor)\b|"
+                     r"^/org/bluez/|^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$|"
+                     r"^(?:Vendor specific|Client Characteristic Configuration|"
+                     r"Characteristic User Description)$", ln, re.I):
+            continue
+        out.append(ln)
+    return out[-12:]
+
+
+def bt_pair(mac, pin="1234", timeout=35, ble=None, find_seconds=15):
     """Pair with and trust a dongle through bluetoothctl's agent: find it
     (bluetoothd forgets unpaired devices 30 s after a scan), pair, and answer
     the PIN / passkey / confirmation questions. ble says whether it's a
-    Bluetooth LE dongle (for the advice given on failure).
-    Returns (ok, message and transcript tail). Takes under a minute, which
-    the web server's CGI time limit allows."""
+    Bluetooth LE dongle (for GATT on-demand pairing and failure advice).
+    timeout defaults to 35 s so it outlasts the kernel's 30 s SMP_TIMEOUT while
+    staying well within nginx's 120 s CGI timeout.
+    Returns (ok, message and transcript tail)."""
     mac = mac.upper()
     if not MAC_RE.match(mac):
         raise ValueError(f"not a Bluetooth address: {mac!r}")
@@ -2124,7 +2195,7 @@ def bt_pair(mac, pin="1234", timeout=25, ble=None, find_seconds=15):
     bt_ready()
     # the logger retries its dongle every few seconds; a connection attempt of
     # its own would make this pairing fail with "InProgress"
-    pause_daemon(find_seconds + timeout + 40)
+    pause_daemon(find_seconds + timeout + 55)
     try:
         deadline = time.monotonic() + 25
         while read_status().get("state") == "connecting" and time.monotonic() < deadline:
@@ -2186,8 +2257,15 @@ def _bt_pair_session(mac, pin, timeout, ble, find_seconds):
                 buf += chunk
         return bool(until(text()))
 
+    def disconnected_since(pos):
+        sub = text()[pos:]
+        if "Connected: yes" in sub:
+            sub = sub.split("Connected: yes", 1)[1]
+        return bool(re.search(r"\bConnected:\s*no\b", sub, re.I))
+
     mac_re = re.escape(mac)
     ok = seen = False
+    session_start = 0
     try:
         if not pump(lambda t: "Agent registered" in t, 2):
             send("agent KeyboardOnly")
@@ -2213,22 +2291,113 @@ def _bt_pair_session(mac, pin, timeout, ble, find_seconds):
                 send("scan on")
         seen = pump(lambda t: re.search(rf"(NEW|CHG)\]\s+Device\s+{mac_re}", t[start:], re.I),
                     find_seconds)
-        if seen and ble is None and BLE_NAME_RE.search(text()[start:]):
-            ble = True
+        if seen and ble is None:
+            for ln in text()[start:].splitlines():
+                if re.search(rf"Device\s+{mac_re}\b", ln, re.I) and BLE_NAME_RE.search(ln):
+                    ble = True
+                    break
         stop = len(text())
         send("scan off")
         pump(lambda t: re.search(r"Discovery stopped|Failed to stop|Failed to set scan",
                                  t[stop:], re.I), 2)
+        session_start = len(text())
         if seen:
-            start = len(text())
-            send(f"pair {mac}")
-            pump(lambda t: re.search(r"Pairing successful|AlreadyExists|Failed to pair|"
-                                     r"not available", t[start:]), timeout)
-            ok = bool(re.search(r"Pairing successful|AlreadyExists", text()[start:]))
+            smp_attempted = False
+            if ble:
+                # BLE OBD dongles like the OBDLink CX ignore bare GAP/SMP Pair() requests
+                # (which open an HCI LE link with no GATT traffic) and instead trigger
+                # pairing on-demand when a GATT client resolves services and subscribes to
+                # notifications on FFF1 (or writes to FFF2).
+                c_start = len(text())
+                send(f"connect {mac}")
+                pump(lambda t: ("Connection successful" in t[c_start:]
+                                and re.search(r"ServicesResolved:\s*yes", t[c_start:], re.I))
+                               or re.search(r"Failed to connect|not available", t[c_start:], re.I)
+                               or disconnected_since(c_start),
+                     min(15, max(5, timeout)))
+                ok = bool(PAIRED_RE.search(text()[c_start:]))
+                resolved = bool(re.search(r"ServicesResolved:\s*yes", text()[c_start:], re.I))
+                if resolved and not ok and not disconnected_since(c_start):
+                    notify_attr = _ble_gatt_attr(text()[c_start:], mac, KNOWN_BLE_NOTIFY,
+                                                 "BMW_OBD_BLE_NOTIFY")
+                    n_start = len(text())
+                    send(f"gatt.select-attribute {notify_attr}")
+                    send("gatt.notify on")
+                    finished = pump(
+                        lambda t: PAIRED_RE.search(t[c_start:])
+                                  or re.search(r"Notify started|Failed to start notify|"
+                                               r"No attribute selected|Unable to notify|"
+                                               r"Attribute .* not available|Invalid command",
+                                               t[n_start:], re.I)
+                                  or disconnected_since(n_start),
+                        timeout)
+                    # Paired: yes and Notify started arrive on separate D-Bus signals; wait
+                    # briefly for whichever came second (or an async SMP Security Request).
+                    if PAIRED_RE.search(text()[c_start:]) and "Notify started" not in text()[n_start:]:
+                        pump(lambda t: re.search(r"Notify started|Failed to start notify",
+                                                 t[n_start:], re.I)
+                                       or disconnected_since(n_start), 2)
+                    elif "Notify started" in text()[n_start:] and not PAIRED_RE.search(text()[c_start:]):
+                        pump(lambda t: PAIRED_RE.search(t[c_start:])
+                                       or pin_sent or bool(answered_yes)
+                                       or disconnected_since(n_start), 1.5)
+                        if (pin_sent or answered_yes) and not PAIRED_RE.search(text()[c_start:]):
+                            pump(lambda t: PAIRED_RE.search(t[c_start:])
+                                           or AUTH_ERRORS.search(t[n_start:])
+                                           or disconnected_since(n_start), timeout)
+                    ok = bool(PAIRED_RE.search(text()[c_start:]))
+                    # Some BLE dongles only demand encryption when the write characteristic
+                    # (e.g. FFF2) is written rather than when FFF1 notifications are enabled.
+                    if ("Notify started" in text()[n_start:] and not ok
+                            and not (pin_sent or answered_yes)
+                            and not AUTH_ERRORS.search(text()[n_start:])
+                            and not disconnected_since(n_start)):
+                        write_attr = _ble_gatt_attr(text()[c_start:], mac, KNOWN_BLE_WRITE,
+                                                    "BMW_OBD_BLE_WRITE")
+                        w_start = len(text())
+                        send(f"gatt.select-attribute {write_attr}")
+                        send("gatt.write 0x0d")
+                        pump(lambda t: PAIRED_RE.search(t[c_start:])
+                                       or pin_sent or bool(answered_yes)
+                                       or re.search(r"Failed to write|No attribute selected|"
+                                                    r"Unable to write", t[w_start:], re.I)
+                                       or disconnected_since(w_start), 2)
+                        if (pin_sent or answered_yes) and not PAIRED_RE.search(text()[c_start:]):
+                            pump(lambda t: PAIRED_RE.search(t[c_start:])
+                                           or re.search(r"Failed to write", t[w_start:], re.I)
+                                           or AUTH_ERRORS.search(t[w_start:])
+                                           or disconnected_since(w_start), timeout)
+                        ok = bool(PAIRED_RE.search(text()[c_start:]))
+                    if "Notify started" in text()[n_start:] and not disconnected_since(n_start):
+                        stop_n = len(text())
+                        send(f"gatt.select-attribute {notify_attr}")
+                        send("gatt.notify off")
+                        pump(lambda t: re.search(r"Notify stopped|Failed to stop|No attribute",
+                                                 t[stop_n:], re.I)
+                                       or disconnected_since(stop_n), 2)
+                    smp_attempted = bool(
+                        not finished or pin_sent or answered_yes
+                        or AUTH_ERRORS.search(text()[n_start:])
+                        or re.search(r"Failed to (start notify|write)", text()[n_start:], re.I)
+                        or disconnected_since(n_start)
+                    )
+                    if not ok and not smp_attempted and not disconnected_since(c_start):
+                        i_start = len(text())
+                        send(f"info {mac}")
+                        pump(lambda t: re.search(r"\bPaired:\s*(yes|no)\b|not available",
+                                                 t[i_start:], re.I), 2)
+                        ok = bool(PAIRED_RE.search(text()[c_start:]))
+            if not ok and (not ble or not smp_attempted):
+                p_start = len(text())
+                send(f"pair {mac}")
+                pump(lambda t: PAIRED_RE.search(t[p_start:])
+                               or re.search(r"Failed to pair|not available", t[p_start:], re.I),
+                     timeout)
+                ok = bool(PAIRED_RE.search(text()[p_start:]))
             if ok:
                 t_start = len(text())
                 send(f"trust {mac}")
-                pump(lambda t: re.search(r"trust succeeded|Trusted: yes", t[t_start:]), 5)
+                pump(lambda t: re.search(r"trust succeeded|Trusted: yes", t[t_start:], re.I), 5)
                 # bluetoothd keeps the BLE link connected after pairing; single-connection
                 # dongles like the OBDLink CX stop advertising while connected, which makes
                 # bleak's connection scan fail with "was not found".
@@ -2237,6 +2406,19 @@ def _bt_pair_session(mac, pin, timeout, ble, find_seconds):
                 pump(lambda t: re.search(r"Successful disconnected|Connected: no|"
                                          r"Failed to disconnect|not available",
                                          t[d_start:], re.I), 5)
+            else:
+                after = text()[session_start:]
+                if "Attempting to pair" in after and "Failed to pair" not in after:
+                    cp_start = len(text())
+                    send(f"cancel-pairing {mac}")
+                    pump(lambda t: re.search(r"Cancel pairing|Failed to cancel|not available",
+                                             t[cp_start:], re.I), 2)
+                if re.search(r"Attempting to (connect|pair)|Connected:\s*yes", after, re.I):
+                    d_start = len(text())
+                    send(f"disconnect {mac}")
+                    pump(lambda t: re.search(r"Successful disconnected|Connected: no|"
+                                             r"Failed to disconnect|not available",
+                                             t[d_start:], re.I), 3)
         send("quit")
         try:
             p.wait(5)
@@ -2252,10 +2434,7 @@ def _bt_pair_session(mac, pin, timeout, ble, find_seconds):
             except OSError:
                 pass
     t = text()
-    tail = [ln for ln in t.strip().splitlines()
-            if ln.strip() and not re.search(r"RSSI|TxPower|ManufacturerData|ServiceData|"
-                                            r"Advertising(Flags|Data)|\[DEL\]\s+Controller|"
-                                            r"^\s*[0-9a-f]{2}( [0-9a-f]{2})+", ln, re.I)][-12:]
+    tail = _clean_bt_tail(t, mac)
     message = "\n".join(tail)
     if not ok:
         hint = pair_hint(t, ble, seen)

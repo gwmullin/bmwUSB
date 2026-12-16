@@ -39,8 +39,9 @@ for how they're made while driving.
 4. If the dongle needs pairing, press **Pair**. Classic dongles ask for a
    PIN (usually `1234` or `0000`). Unencrypted BLE dongles connect without
    pairing, while encrypted BLE dongles like the **OBDLink CX** must be paired
-   within the first 5 minutes after power-on (passkey `123456`; unplug and
-   plug it back in to reopen its pairing window).
+   within the first 5 minutes after power-on (passkey `123456` — a BMW's OBD
+   port stays powered when the car is off, so physically unplug the dongle,
+   wait a few seconds, plug it back in and press **Pair** straight away).
 5. Tick what to **Record**, and optionally what to **Burn into video**,
    then press **Save** (the one in the Data collection card: these settings
    are kept apart from the settings file). The badge turns **Connected**
@@ -245,7 +246,7 @@ ls -l /backingfiles/bmw_obd/             # one log file per hour of driving
 | Scan: "doesn't see the adapter" / "hardware switch" | `sudo btmgmt info`, `rfkill list`. A soft rfkill block is lifted automatically. |
 | "No dongle set" | Pick one under Settings → Vehicle telemetry → Data collection and Save. |
 | "Not connected": `Host is down` / `No route to host` | Dongle unpowered (ignition off), out of range, or another phone is connected to it. |
-| OBDLink CX (BLE) won't pair or connect (`EOFError` / "dropped during setup") | It's BLE only and always encrypts, so it must be paired (an unpaired or stale bond makes the dongle drop the BLE setup mid-handshake, which BlueZ/bleak reports as `EOFError`). It accepts a new pairing only in the first 5 minutes after it's powered on: unplug it, plug it back in, then press Pair straight away with passkey 123456. Close phone apps that use it (BLE dongles take one connection at a time). The logger pauses its own connection attempts while pairing. |
+| OBDLink CX (BLE) won't pair or connect (`EOFError` / "dropped during setup") | It's BLE only and always encrypts, and it ignores bare OS Bluetooth `pair` requests — **Pair** in the web UI connects over GATT and subscribes to `FFF1` to trigger the CX's on-demand pairing. It accepts a new pairing only in the first 5 minutes after power-on, and a BMW's OBD port stays powered when the car is off (switching the ignition on doesn't reopen that window): physically unplug the dongle, wait a few seconds, plug it back in, then press **Pair** straight away with passkey `123456` (avoid `bluetoothctl pair` by hand). Close phone apps that use it first. |
 | "Not connected": `Permission denied` / `Connection refused` | Pair it (Pair button, PIN 1234 or 0000), or try channel 2: `bt:AA:BB:CC:DD:EE:FF@2`. |
 | BLE: "need the bleak Python module" | `sudo apt-get install python3-bleak` (setup does this). |
 | BLE: "couldn't find the dongle's data characteristics" | The message lists the dongle's characteristics. Set `BMW_OBD_BLE_WRITE` to the one that takes commands (write) and `BMW_OBD_BLE_NOTIFY` to the one that answers (notify). |

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { displayValue, sampleIndexAt, valuesAt } from '../www/html/js/telemetry.js';
+import { diagText, displayValue, sampleIndexAt, valuesAt } from '../www/html/js/telemetry.js';
 
 const sidecar = {
   columns: ['t', 'speed', 'rpm', 'braking'],
@@ -37,4 +37,12 @@ test('displayValue converts units', () => {
   assert.deepEqual(displayValue(temp, 90, 'imperial'), { text: '194', unit: '°F' });
   assert.deepEqual(displayValue({ unit: '°', decimals: 1 }, -0.01, 'metric'), { text: '0.0', unit: '°' });
   assert.equal(displayValue(speed, null, 'metric'), null);
+});
+
+test('diagText puts the latest failed pairing before the fresh probe', () => {
+  const text = diagText({ report_name: 'pair_1.txt', report: 'result: FAILED\n', probe: '====== system ======\n' });
+  assert.ok(text.indexOf('Latest failed pairing (pair_1.txt)') < text.indexOf('The Bluetooth setup now'));
+  assert.match(text, /result: FAILED/);
+  assert.match(diagText({ probe: 'x' }), /No failed pairing has been recorded/);
+  assert.equal(diagText(null), 'No failed pairing has been recorded.\n');
 });

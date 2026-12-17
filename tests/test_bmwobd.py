@@ -9,6 +9,7 @@ import datetime
 import io
 import json
 import os
+import shutil
 import socket
 import struct
 import sys
@@ -756,7 +757,7 @@ def dongle_services():
     ]
 
 
-def fake_bleak(car=None, services=dongle_services, fail_connect=False):
+def fake_bleak(car=None, services=dongle_services, fail_connect=False, on_subscribe=None):
     """A stand-in for the bleak module, answering like bmwobd.FakeCar."""
     import types
     mod = types.ModuleType("bleak")
@@ -776,6 +777,8 @@ def fake_bleak(car=None, services=dongle_services, fail_connect=False):
             self.services = services()
 
         async def start_notify(self, char, callback):
+            if on_subscribe is not None:        # an encrypted dongle demands pairing here
+                on_subscribe(self.address)
             self.callback = callback
 
         async def write_gatt_char(self, char, data, response=False):
@@ -1148,39 +1151,28 @@ class BluetoothReadyTest(unittest.TestCase):
 
 
 FAKE_BLUETOOTHCTL = r"""#!/usr/bin/env python3
-# a stand-in for bluetoothctl's interactive mode; FAKE_BT says how the dongle behaves
+# a stand-in for bluetoothctl's interactive mode pairing a Classic dongle;
+# FAKE_BT says how the dongle behaves
 import os, sys, time
 mode = os.environ.get("FAKE_BT", "ok")
 log_path = os.environ.get("FAKE_BT_LOG", "")
 mac = "48:23:35:E5:0C:FC"
-dev_path = "/org/bluez/hci0/dev_48_23_35_E5_0C_FC"
-fff0 = f"{dev_path}/service0010"
-fff1 = f"{fff0}/char0011"
-fff2 = f"{fff0}/char0012"
 # BlueZ bluetoothctl always registers an agent at startup (KeyboardDisplay unless --agent is given),
 # so a later "agent KeyboardOnly" fails with "Failed to register agent object".
 agent_cap = sys.argv[sys.argv.index("--agent") + 1] if "--agent" in sys.argv else "KeyboardDisplay"
 default_agent = False
 stale = mode == "stale-bond"
-connected = mode == "stale-bond"
-paired = False
-selected_attr = None
 def say(text):
     sys.stdout.write("\x1b[0;94m" + text + "\x1b[0m\n"); sys.stdout.flush()
-def prompt(p="[bluetoothctl]> "):
-    sys.stdout.write("\r\x1b[0;94m" + p + "\x1b[0m\n"); sys.stdout.flush()
 def rec(line):
     if log_path:
         with open(log_path, "a") as f:
             f.write(line + "\n")
-def run_smp(expected_pin="123456"):
-    global paired
+def run_smp(expected_pin="1234"):
     if not default_agent or agent_cap != "KeyboardOnly":
         return False, "org.bluez.Error.AuthenticationRejected"
     if stale:
-        return False, "org.bluez.Error.PageTimeout"
-    if mode == "window-closed":
-        return False, "org.bluez.Error.AuthenticationFailed"
+        return False, "org.bluez.Error.AlreadyExists"
     if mode == "generic-fail":
         return False, "org.bluez.Error.Failed"
     if mode == "confirm-redraw":
@@ -1195,18 +1187,16 @@ def run_smp(expected_pin="123456"):
         rec("ANS1 " + ans1)
         say("Authorize service")
         time.sleep(0.05)
-        sys.stdout.write("[agent] Authorize service 0000fff0-0000-1000-8000-00805f9b34fb (yes/no): ")
+        sys.stdout.write("[agent] Authorize service 00001101-0000-1000-8000-00805f9b34fb (yes/no): ")
         sys.stdout.flush()
         ans2 = sys.stdin.readline().strip()
         rec("ANS2 " + ans2)
-        paired = ans1 == "yes" and ans2 == "yes"
-        return paired, "org.bluez.Error.AuthenticationFailed"
-    say("Request passkey")
-    sys.stdout.write("[agent] Enter passkey (number in 0-999999): "); sys.stdout.flush()
+        return ans1 == "yes" and ans2 == "yes", "org.bluez.Error.AuthenticationFailed"
+    say("Request PIN code")
+    sys.stdout.write("[agent] Enter PIN code: "); sys.stdout.flush()
     key = sys.stdin.readline().strip()
     rec("KEY " + key)
-    paired = key == expected_pin
-    return paired, "org.bluez.Error.AuthenticationFailed"
+    return key == expected_pin, "org.bluez.Error.AuthenticationFailed"
 
 rec("ARGV " + " ".join(sys.argv[1:]))
 say("Agent registered")
@@ -1221,111 +1211,30 @@ for line in sys.stdin:
     elif cmd == f"remove {mac}":
         if stale:
             stale = False
-            connected = False
-            paired = False
             say("Device has been removed")
         else:
             say(f"Device {mac} not available")
-    elif cmd in ("scan le", "scan on"):
-        if cmd == "scan le" and mode == "no-scan-le":
-            say("Invalid argument le")
-            continue
-        say("SetDiscoveryFilter success" if cmd == "scan le" else "Discovery started")
-        if cmd == "scan le":
-            say("Discovery started")
-        if mode != "asleep" and not connected:
-            name = "OBDII" if mode == "classic" else "OBDLink CX"
-            say(f"[NEW] Device {mac} {name}")
+    elif cmd == "scan on":
+        say("Discovery started")
+        if mode != "asleep":
+            say(f"[NEW] Device {mac} OBDII")
             say(f"[CHG] Device {mac} RSSI: -60")
             say("[NEW] Device 62:A7:27:83:58:3E 62-A7-27-83-58-3E")
     elif cmd == "scan off":
         say("Discovery stopped")
-    elif cmd == f"connect {mac}":
-        say(f"Attempting to connect to {mac}")
-        connected = True
-        say(f"[CHG] Device {mac} Connected: yes")
-        prompt("[OBDLink CX]> ")
-        if mode != "ble-pair-fallback":
-            say(f"[NEW] Primary Service (Handle 0x0010)\n\t{fff0}\n\t0000fff0-0000-1000-8000-00805f9b34fb\n\tVendor specific")
-            say(f"[NEW] Characteristic (Handle 0x0011)\n\t{fff1}\n\t0000fff1-0000-1000-8000-00805f9b34fb\n\tVendor specific")
-            say(f"[NEW] Characteristic (Handle 0x0012)\n\t{fff2}\n\t0000fff2-0000-1000-8000-00805f9b34fb\n\tVendor specific")
-        say(f"[CHG] Device {mac} ServicesResolved: yes")
-        say("Connection successful")
-    elif cmd.startswith("gatt.select-attribute "):
-        arg = cmd.split(None, 1)[1]
-        if mode == "ble-pair-fallback":
-            selected_attr = None
-        elif arg in (fff1, "0000fff1-0000-1000-8000-00805f9b34fb"):
-            selected_attr = fff1
-            prompt("[OBDLink CX:/service0010/char0011]# ")
-        elif arg in (fff2, "0000fff2-0000-1000-8000-00805f9b34fb"):
-            selected_attr = fff2
-            prompt("[OBDLink CX:/service0010/char0012]# ")
-        else:
-            selected_attr = None
-    elif cmd == "gatt.notify on":
-        if not selected_attr:
-            say("No attribute selected")
-            continue
-        if mode in ("write-triggers-pair", "unencrypted-ble"):
-            say("Notify started")
-            continue
-        if mode == "smp-timeout":
-            # Real OBDLink CX outside its 5-minute power-on window drops SMP silently;
-            # bluetoothctl only prints prompt redraws and unrelated BLE expiry noise.
-            prompt("[OBDLink CX]> ")
-            say("[DEL] Device 62:A7:27:83:58:3E 62-A7-27-83-58-3E")
-            prompt("[OBDLink CX]> ")
-            continue
-        ok_smp, err = run_smp("123456")
-        if ok_smp:
-            say(f"[CHG] Device {mac} Bonded: yes")
-            say(f"[CHG] Device {mac} Paired: yes")
-            say("Notify started")
-        else:
-            say(f"Failed to start notify: {err}")
-    elif cmd == "gatt.notify off":
-        say("Notify stopped" if selected_attr else "No attribute selected")
-    elif cmd.startswith("gatt.write "):
-        if not selected_attr:
-            say("No attribute selected")
-            continue
-        say(f"Attempting to write {selected_attr}")
-        if mode == "write-triggers-pair":
-            ok_smp, err = run_smp("123456")
-            if ok_smp:
-                say(f"[CHG] Device {mac} Bonded: yes")
-                say(f"[CHG] Device {mac} Paired: yes")
-            else:
-                say(f"Failed to write: {err}")
-    elif cmd == f"info {mac}":
-        say(f"Device {mac} (public)\n\tConnected: {'yes' if connected else 'no'}\n\tPaired: {'yes' if paired else 'no'}")
     elif cmd.startswith("pair "):
         say(f"Attempting to pair with {mac}")
-        connected = True
         say(f"[CHG] Device {mac} Connected: yes")
-        # Real OBDLink CX ignores bare GAP/SMP Pair() without GATT FFF1/FFF2 access.
-        if mode not in ("classic", "ble-pair-fallback", "unencrypted-ble"):
-            prompt("[OBDLink CX]> ")
-            continue
-        if mode == "unencrypted-ble":
-            say("Failed to pair: org.bluez.Error.AuthenticationFailed")
-            continue
-        ok_smp, err = run_smp("1234" if mode == "classic" else "123456")
+        ok_smp, err = run_smp()
         if ok_smp:
             say(f"[CHG] Device {mac} Paired: yes")
             say("Pairing successful")
         else:
             say(f"Failed to pair: {err}")
     elif cmd == f"cancel-pairing {mac}":
-        say(f"Attempting to cancel pairing with {mac}")
         say("Cancel pairing successful")
     elif cmd.startswith("trust "):
         say(f"Changing {mac} trust succeeded")
-    elif cmd == f"disconnect {mac}":
-        connected = False
-        say(f"Attempting to disconnect from {mac}")
-        say("Successful disconnected")
     elif cmd == "quit":
         say("[DEL] Controller 11:22:33:44:55:66 BlueZ [default]")
         break
@@ -1334,7 +1243,7 @@ for line in sys.stdin:
 """
 
 
-class PairTest(EnvTest):
+class ClassicPairTest(EnvTest):
     MAC = "48:23:35:E5:0C:FC"
 
     def setUp(self):
@@ -1355,63 +1264,33 @@ class PairTest(EnvTest):
         os.environ.pop("FAKE_BT_LOG", None)
         super().tearDown()
 
-    def pair(self, mode, pin="123456", ble=True, timeout=4):
+    def pair(self, mode, pin="1234", timeout=4):
         if os.path.exists(self.bt_log):
             os.unlink(self.bt_log)
         os.environ["FAKE_BT"] = mode
-        return bmwobd.bt_pair(self.MAC, pin, ble=ble, find_seconds=2, timeout=timeout)
+        return bmwobd.bt_pair(self.MAC, pin, ble=False, find_seconds=2, timeout=timeout)
 
     def bt_commands(self):
         return read(self.bt_log).splitlines() if os.path.exists(self.bt_log) else []
 
-    def test_pairs_ble_on_demand_via_gatt_notify(self):
-        # OBDLink CX ignores bare "pair <MAC>" and pairs when GATT FFF1 notify is enabled.
+    def test_pairs_with_pin(self):
         ok, text = self.pair("ok")
         self.assertTrue(ok, text)
-        self.assertIn("Paired: yes", text)
+        self.assertIn("Pairing successful", text)
         self.assertFalse(os.path.exists(bmwobd.pause_path()))      # logger resumed
         cmds = self.bt_commands()
         self.assertIn("ARGV --agent KeyboardOnly", cmds)
         self.assertNotIn("agent KeyboardOnly", cmds)
-        self.assertIn(f"remove {self.MAC}", cmds)
-        self.assertIn("scan le", cmds)
-        self.assertIn(f"connect {self.MAC}", cmds)
-        self.assertIn("gatt.select-attribute /org/bluez/hci0/dev_48_23_35_E5_0C_FC/service0010/char0011", cmds)
-        self.assertIn("gatt.notify on", cmds)
-        self.assertIn("KEY 123456", cmds)
-        self.assertNotIn(f"pair {self.MAC}", cmds)
-        self.assertIn("gatt.notify off", cmds)
-        self.assertLess(cmds.index(f"trust {self.MAC}"), cmds.index(f"disconnect {self.MAC}"))
-
-    def test_pairs_when_write_characteristic_triggers_smp(self):
-        ok, text = self.pair("write-triggers-pair")
-        self.assertTrue(ok, text)
-        cmds = self.bt_commands()
-        self.assertIn("gatt.select-attribute /org/bluez/hci0/dev_48_23_35_E5_0C_FC/service0010/char0012", cmds)
-        self.assertIn("gatt.write 0x0d", cmds)
-        self.assertIn("KEY 123456", cmds)
-
-    def test_falls_back_to_pair_when_gatt_has_no_obd_notify(self):
-        ok, text = self.pair("ble-pair-fallback")
-        self.assertTrue(ok, text)
-        cmds = self.bt_commands()
-        self.assertIn(f"connect {self.MAC}", cmds)
-        self.assertIn(f"pair {self.MAC}", cmds)
-
-    def test_classic_bluetooth_uses_direct_pair(self):
-        ok, text = self.pair("classic", pin="1234", ble=False)
-        self.assertTrue(ok, text)
-        cmds = self.bt_commands()
-        self.assertNotIn(f"connect {self.MAC}", cmds)
         self.assertIn(f"pair {self.MAC}", cmds)
         self.assertIn("KEY 1234", cmds)
+        self.assertIn(f"trust {self.MAC}", cmds)
+        self.assertNotIn(f"connect {self.MAC}", cmds)
 
-    def test_replaces_stale_bond_and_disconnects(self):
+    def test_replaces_stale_bond(self):
         ok, text = self.pair("stale-bond")
         self.assertTrue(ok, text)
         cmds = self.bt_commands()
-        self.assertLess(cmds.index(f"remove {self.MAC}"), cmds.index("scan le"))
-        self.assertLess(cmds.index(f"trust {self.MAC}"), cmds.index(f"disconnect {self.MAC}"))
+        self.assertLess(cmds.index(f"remove {self.MAC}"), cmds.index("scan on"))
 
     def test_confirmation_and_redraw_prompts(self):
         ok, text = self.pair("confirm-redraw")
@@ -1420,49 +1299,11 @@ class PairTest(EnvTest):
         self.assertEqual([c for c in cmds if c.startswith("ANS")], ["ANS1 yes", "ANS2 yes"])
         self.assertFalse(any(c == "yes" for c in cmds))             # never sent as a shell command
 
-    def test_scan_le_falls_back_to_scan_on(self):
-        ok, text = self.pair("no-scan-le")
-        self.assertTrue(ok, text)
-        cmds = self.bt_commands()
-        self.assertIn("scan le", cmds)
-        self.assertIn("scan on", cmds)
-
-    def test_wrong_passkey(self):
-        ok, text = self.pair("ok", pin="1234")
+    def test_wrong_pin(self):
+        ok, text = self.pair("ok", pin="0000")
         self.assertFalse(ok)
-        self.assertIn("5 minutes", text)
-        self.assertIn(f"disconnect {self.MAC}", self.bt_commands())
-
-    def test_bonding_window_closed(self):
-        ok, text = self.pair("window-closed")
-        self.assertFalse(ok)
-        self.assertIn("plug it back in", text)
-        self.assertIn("BMW's OBD port stays powered", text)
-
-    def test_smp_timeout_cleans_up_strips_prompts_and_gives_ble_hint(self):
-        # Reproduces the real-hardware failure when an OBDLink CX outside its 5-minute
-        # window drops SMP without sending Pairing Failed: we still disconnect cleanly,
-        # strip empty [OBDLink CX]> prompts and unrelated BLE devices, and show the hint.
-        ok, text = self.pair("smp-timeout", timeout=1)
-        self.assertFalse(ok)
-        self.assertIn("5 minutes", text)
-        self.assertIn("BMW's OBD port stays powered", text)
-        self.assertNotIn("[OBDLink CX]>", text)
-        self.assertNotIn("62:A7:27:83:58:3E", text)
-        cmds = self.bt_commands()
-        self.assertNotIn(f"pair {self.MAC}", cmds)                  # no second 35 s hang
-        self.assertIn(f"disconnect {self.MAC}", cmds)
-
-    def test_unencrypted_ble_dongle_hint(self):
-        ok, text = self.pair("unencrypted-ble", timeout=2)
-        self.assertFalse(ok)
-        self.assertIn("needs no pairing", text)
-
-    def test_generic_pair_failure_gives_ble_hint(self):
-        # Even when ble=None, seeing "OBDLink CX" during scan classifies it as BLE.
-        ok, text = self.pair("generic-fail", ble=None)
-        self.assertFalse(ok)
-        self.assertIn("5 minutes", text)
+        self.assertIn("Check the PIN", text)
+        self.assertNotIn("62:A7:27:83:58:3E", text)                # other devices' chatter
 
     def test_dongle_asleep(self):
         ok, text = self.pair("asleep")
@@ -1485,9 +1326,624 @@ class PairTest(EnvTest):
         self.assertFalse(bmwobd.daemon_paused())
         bmwobd.pause_daemon(-1)                                    # expired
         self.assertFalse(bmwobd.daemon_paused())
-        # Default bt_pair timeout exceeds the Linux kernel's 30 s SMP_TIMEOUT.
-        import inspect
-        self.assertGreater(inspect.signature(bmwobd.bt_pair).parameters["timeout"].default, 30)
+        # the pause outlasts a whole BLE pairing, which stays inside nginx's 120 s
+        self.assertGreater(bmwobd.PAIR_PAUSE_SECONDS, bmwobd.PAIR_BUDGET_SECONDS + 10 + 15)
+        self.assertLess(bmwobd.PAIR_BUDGET_SECONDS + 10 + 15, 120)
+
+
+# ---------------------------------------------------------------------------
+# Bluetooth LE pairing: a fake D-Bus library and a fake bluetoothd + OBDLink CX
+# ---------------------------------------------------------------------------
+
+import types as _types   # noqa: E402
+
+MT = _types.SimpleNamespace(METHOD_CALL=1, METHOD_RETURN=2, ERROR=3, SIGNAL=4)
+ADAPTER = "/org/bluez/hci0"
+LTK_HEX = "00112233445566778899AABBCCDDEEFF"
+
+
+class FakeVariant:
+    def __init__(self, signature, value):
+        self.signature, self.value = signature, value
+
+
+class FakeDBusError(Exception):
+    def __init__(self, name, text=""):
+        super().__init__(text)
+        self.name = name
+
+
+class FakeMessage:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def reply(body=None, error=None):
+    if error:
+        return _types.SimpleNamespace(message_type=MT.ERROR, error_name=error, body=["fake"])
+    return _types.SimpleNamespace(message_type=MT.METHOD_RETURN, error_name=None, body=body or [])
+
+
+class FakeBluez:
+    """bluetoothd and an encrypted BLE dongle (like the OBDLink CX), as far
+    as pairing goes. The dongle demands encryption when notifications are
+    turned on; without a bond BlueZ then asks the default agent for the
+    passkey. window: the dongle's pairing window is open. dongle_bond: the
+    dongle knows the host's bond. save_bond: BlueZ manages to store keys."""
+
+    def __init__(self, state_dir, mac, window=True, passkey="123456", dongle_bond=False,
+                 save_bond=True, host_bond=False):
+        self.state_dir = state_dir
+        self.mac = mac
+        self.path = f"{ADAPTER}/dev_{mac.replace(':', '_')}"
+        self.window = window
+        self.passkey = passkey
+        self.dongle_bond = dongle_bond
+        self.save_bond = save_bond
+        self.agents = {}            # (bus, path) -> (interface object, capability)
+        self.defaults = []          # default agent queue, newest last
+        self.buses = []
+        self.calls = []
+        self.pairable = False
+        self.trusted = False
+        self.paired = False
+        self.known = True
+        self.removed = 0
+        self.asked = []
+        self.no_bus = False
+        if host_bond:
+            self.write_bond()
+
+    # -- bonds on disk --
+    def bond_file(self):
+        return os.path.join(self.state_dir, "11:22:33:44:55:66", self.mac, "info")
+
+    def write_bond(self):
+        os.makedirs(os.path.dirname(self.bond_file()), exist_ok=True)
+        with open(self.bond_file(), "w") as f:
+            f.write(f"[General]\nName=OBDLink CX\n\n[LongTermKey]\nKey={LTK_HEX}\n"
+                    "Authenticated=1\nEncSize=16\nEDiv=1234\nRand=5678\n")
+
+    def host_bonded(self):
+        return os.path.exists(self.bond_file())
+
+    # -- D-Bus --
+    def default_agent(self):
+        return self.agents[self.defaults[-1]][0] if self.defaults else None
+
+    def emit(self, changes):
+        msg = _types.SimpleNamespace(
+            message_type=MT.SIGNAL, path=self.path, member="PropertiesChanged",
+            body=["org.bluez.Device1", {k: FakeVariant("b", v) for k, v in changes.items()}, []])
+        for bus in list(self.buses):
+            for h in bus.handlers:
+                h(msg)
+
+    def objects(self):
+        out = {ADAPTER: {"org.bluez.Adapter1": {
+            "Address": FakeVariant("s", "11:22:33:44:55:66"), "Powered": FakeVariant("b", True),
+            "Pairable": FakeVariant("b", self.pairable)}}}
+        if self.known:
+            out[self.path] = {"org.bluez.Device1": {
+                "Address": FakeVariant("s", self.mac), "Name": FakeVariant("s", "OBDLink CX"),
+                "Paired": FakeVariant("b", self.paired or self.host_bonded()),
+                "Trusted": FakeVariant("b", self.trusted), "Connected": FakeVariant("b", False),
+                "RSSI": FakeVariant("n", -60)}}
+        return out
+
+    def handle(self, bus, msg):
+        m, body = msg.member, list(msg.body or [])
+        self.calls.append(m)
+        if m == "AddMatch":
+            return reply()
+        if m == "RegisterAgent":
+            k = (bus, body[0])
+            if k in self.agents:
+                return reply(error="org.bluez.Error.AlreadyExists")
+            self.agents[k] = (bus.objects[body[0]], body[1])
+            return reply()
+        if m == "RequestDefaultAgent":
+            k = (bus, body[0])
+            if k not in self.agents:
+                return reply(error="org.bluez.Error.DoesNotExist")
+            self.defaults = [d for d in self.defaults if d != k] + [k]
+            return reply()
+        if m == "UnregisterAgent":
+            k = (bus, body[0])
+            self.agents.pop(k, None)
+            self.defaults = [d for d in self.defaults if d != k]
+            return reply()
+        if m == "GetManagedObjects":
+            return reply([self.objects()])
+        if m == "Set":
+            iface, prop, var = body
+            if prop == "Pairable":
+                self.pairable = var.value
+            elif prop == "Trusted":
+                self.trusted = var.value
+            return reply()
+        if m == "RemoveDevice":
+            self.removed += 1
+            self.known = self.paired = False
+            shutil.rmtree(os.path.dirname(self.bond_file()), ignore_errors=True)
+            return reply()
+        return reply(error="org.freedesktop.DBus.Error.UnknownMethod")
+
+    def bus_gone(self, bus):
+        self.buses = [b for b in self.buses if b is not bus]
+        for k in [k for k in self.agents if k[0] is bus]:
+            del self.agents[k]
+        self.defaults = [d for d in self.defaults if d[0] is not bus]
+
+    # -- the dongle (called by the fake bleak's start_notify) --
+    def on_subscribe(self, address):
+        self.known = True
+        self.emit({"Connected": True})
+        if self.host_bonded():
+            if self.dongle_bond:
+                return                      # encrypted with a key both know
+            raise EOFError()                # the dongle doesn't know our key: drops
+        if not self.window:
+            raise EOFError()                # pairing window closed: drops silently
+        agent = self.default_agent()
+        if agent is None:
+            raise EOFError()
+        try:
+            key = agent.RequestPasskey(self.path)
+        except FakeDBusError:
+            raise EOFError()
+        self.asked.append(key)
+        if int(key) != int(self.passkey):
+            agent.Cancel()
+            raise EOFError()
+        self.dongle_bond = self.paired = True
+        if self.save_bond:
+            self.write_bond()
+        self.emit({"Paired": True, "Bonded": True, "RSSI": -50})
+
+    def api(self):
+        bluez = self
+
+        class ServiceInterface:
+            def __init__(self, name):
+                self.iface_name = name
+
+        def method():
+            return lambda fn: fn
+
+        class MessageBus:
+            def __init__(self, bus_type=None):
+                self.objects, self.handlers, self.connected = {}, [], False
+
+            async def connect(self):
+                if bluez.no_bus:
+                    raise OSError("no system bus")
+                self.connected = True
+                bluez.buses.append(self)
+                return self
+
+            def export(self, path, iface):
+                self.objects[path] = iface
+
+            def add_message_handler(self, h):
+                self.handlers.append(h)
+
+            async def call(self, msg):
+                return bluez.handle(self, msg)
+
+            def disconnect(self):
+                self.connected = False
+                bluez.bus_gone(self)
+
+        return _types.SimpleNamespace(
+            name="fake_dbus", version="0", MessageBus=MessageBus,
+            BusType=_types.SimpleNamespace(SYSTEM=1), Message=FakeMessage, MessageType=MT,
+            Variant=FakeVariant, DBusError=FakeDBusError, ServiceInterface=ServiceInterface,
+            method=method)
+
+
+class BlePairBase(EnvTest):
+    MAC = "48:23:35:E5:0C:FC"
+
+    def setUp(self):
+        super().setUp()
+        import bmwpair
+        self.bmwpair = bmwpair
+        self.saved = {"bleak": sys.modules.get("bleak"), "BT_STATE": bmwpair.BT_STATE,
+                      "dbus_api": bmwpair.dbus_api, "_cmd": bmwpair._cmd,
+                      "bt_ready": bmwobd.bt_ready, "log": bmwobd.log,
+                      "bt_power_on": bmwobd.bt_power_on, "bluetoothctl": bmwobd.bluetoothctl}
+        bmwpair.BT_STATE = os.path.join(self.d, "bt")
+        os.makedirs(bmwpair.BT_STATE)
+        bmwpair._cmd = lambda args, **kw: f"(stub: {' '.join(args)})"
+        bmwobd.bt_ready = lambda: ["hci0"]
+        bmwobd.bt_power_on = lambda: None
+        bmwobd.bluetoothctl = lambda *a, **k: (0, "")
+        self.logged = []
+        bmwobd.log = lambda *a: self.logged.append(" ".join(map(str, a)))
+        self.bmw_log = os.path.join(self.d, "bmw.log")
+        os.environ["BMW_LOG_FILE"] = self.bmw_log
+        os.environ["BMW_OBD_PAIR_DIR"] = os.path.join(self.d, "pairing")
+        os.environ["BMW_OBD_CAPTURE_DIR"] = self.d
+
+    def tearDown(self):
+        bmwpair = self.bmwpair
+        if self.saved["bleak"] is None:
+            sys.modules.pop("bleak", None)
+        else:
+            sys.modules["bleak"] = self.saved["bleak"]
+        bmwpair.BT_STATE, bmwpair.dbus_api, bmwpair._cmd = (
+            self.saved["BT_STATE"], self.saved["dbus_api"], self.saved["_cmd"])
+        bmwobd.bt_ready, bmwobd.log, bmwobd.bt_power_on, bmwobd.bluetoothctl = (
+            self.saved["bt_ready"], self.saved["log"], self.saved["bt_power_on"],
+            self.saved["bluetoothctl"])
+        super().tearDown()
+
+    def setup_dongle(self, **kw):
+        self.bluez = FakeBluez(self.bmwpair.BT_STATE, self.MAC, **kw)
+        api = self.bluez.api()
+        self.bmwpair.dbus_api = lambda: api
+        sys.modules["bleak"] = fake_bleak(on_subscribe=self.bluez.on_subscribe)
+        return self.bluez
+
+    def reports(self):
+        return self.bmwpair.report_names(bmwobd.pair_dir())
+
+    def bmw_log_text(self):
+        return read(self.bmw_log) if os.path.exists(self.bmw_log) else ""
+
+
+class BlePairTest(BlePairBase):
+    def pair(self, passkey="123456"):
+        return bmwobd.bt_pair(self.MAC, passkey, ble=True)
+
+    def test_pairs_when_the_dongle_asks(self):
+        bluez = self.setup_dongle()
+        ok, text = self.pair()
+        self.assertTrue(ok, text)
+        self.assertIn("asked for the passkey and the bond is saved", text)
+        self.assertEqual(bluez.asked, [123456])
+        self.assertTrue(bluez.trusted)
+        self.assertTrue(bluez.pairable)                 # turned on: BlueZ keeps the bond
+        self.assertEqual(bluez.agents, {})              # unregistered and gone
+        self.assertIn("RequestDefaultAgent", bluez.calls)
+        self.assertEqual(self.reports(), [])
+        self.assertFalse(os.path.exists(bmwobd.pause_path()))      # logger resumed
+        self.assertTrue(self.bmwpair.is_bonded(self.MAC))
+
+    def test_agent_registers_keyboard_only(self):
+        bluez = self.setup_dongle()
+        policy = self.bmwpair.AgentPolicy()
+        agent = self.bmwpair.BluezAgent(policy)
+        try:
+            agent.ensure()
+            agent.ensure()                              # AlreadyExists is fine
+            self.assertEqual([c for _, c in bluez.agents.values()], ["KeyboardOnly"])
+            self.assertEqual(len(bluez.defaults), 1)
+        finally:
+            agent.close()
+        self.assertEqual(bluez.agents, {})
+
+    def test_window_closed_keeps_a_report(self):
+        bluez = self.setup_dongle(window=False)
+        ok, text = self.pair()
+        self.assertFalse(ok)
+        self.assertIn("pairing window is closed", text)
+        self.assertIn("plug it back in", text)
+        self.assertIn("Full report", text)
+        self.assertEqual(bluez.removed, 0)
+        reports = self.reports()
+        self.assertEqual(len(reports), 1)
+        report = read(os.path.join(bmwobd.pair_dir(), reports[0]))
+        self.assertIn("result: FAILED", report)
+        self.assertIn("bleak: subscribing to notifications", report)
+        self.assertIn("bluez: dongle Connected=True", report)
+        self.assertIn("====== bond storage ======", report)
+        self.assertIn("====== bmwobd ======", report)
+        log_text = self.bmw_log_text()
+        self.assertIn("pairing debug 48:23:35:E5:0C:FC: pairing (Pair button) FAILED", log_text)
+        self.assertIn("full report:", log_text)
+
+    def test_wrong_passkey(self):
+        bluez = self.setup_dongle()
+        ok, text = self.pair("111111")
+        self.assertFalse(ok)
+        self.assertIn(111111, bluez.asked)
+        self.assertIn("asked for the passkey", text)
+        self.assertIn("agent: Cancel", read(os.path.join(bmwobd.pair_dir(), self.reports()[0])))
+
+    def test_working_bond_is_left_alone(self):
+        bluez = self.setup_dongle(host_bond=True, dongle_bond=True)
+        ok, text = self.pair()
+        self.assertTrue(ok, text)
+        self.assertIn("already paired", text.lower())
+        self.assertEqual(bluez.removed, 0)
+        self.assertEqual(bluez.asked, [])
+
+    def test_stale_bond_is_replaced(self):
+        bluez = self.setup_dongle(host_bond=True, dongle_bond=False)
+        ok, text = self.pair()
+        self.assertTrue(ok, text)
+        self.assertEqual(bluez.removed, 1)
+        self.assertEqual(bluez.asked, [123456])
+        self.assertTrue(self.bmwpair.is_bonded(self.MAC))
+
+    def test_bond_not_saved(self):
+        self.setup_dongle(save_bond=False)
+        ok, text = self.pair()
+        self.assertFalse(ok)
+        self.assertIn("didn't save the bond", text)
+        self.assertIn("bind-mounts", text)
+
+    def test_no_dbus_module(self):
+        self.setup_dongle()
+        self.bmwpair.dbus_api = lambda: None
+        ok, text = self.pair()
+        self.assertFalse(ok)
+        self.assertIn("pairing agent couldn't start", text)
+        self.assertIn("python3-dbus-fast", text)
+
+    def test_unencrypted_dongle_needs_nothing(self):
+        self.setup_dongle()
+        sys.modules["bleak"] = fake_bleak()             # never asks for encryption
+        ok, text = self.pair()
+        self.assertTrue(ok, text)
+        self.assertIn("works without pairing", text)
+
+    def test_keys_never_reach_reports_or_logs(self):
+        self.setup_dongle(host_bond=True, dongle_bond=False, window=False)
+        ok, _ = self.pair()
+        self.assertFalse(ok)
+        report = read(os.path.join(bmwobd.pair_dir(), self.reports()[0]))
+        self.assertIn("stored bond before state='LE bond (long term key)", report)
+        self.assertIn("removed the old bond", report)   # the dongle refused it
+        self.assertNotIn(LTK_HEX, report)
+        self.assertNotIn(LTK_HEX, self.bmw_log_text())
+
+
+class BleDaemonPairTest(BlePairBase):
+    def run_daemon(self, seconds):
+        bmwobd.save_settings({"device": f"ble:{self.MAC}", "record": ["speed", "rpm"]})
+        os.environ["BMW_OBD_INTERVAL"] = "0.05"
+        daemon = bmwobd.Daemon(None)
+        threading.Timer(seconds, lambda: setattr(daemon, "stopping", True)).start()
+        daemon.run()
+        return daemon
+
+    def test_logger_pairs_a_freshly_plugged_dongle(self):
+        bluez = self.setup_dongle()
+        self.run_daemon(2.0)
+        self.assertEqual(bluez.asked, [123456])
+        self.assertTrue(self.bmwpair.is_bonded(self.MAC))
+        self.assertTrue(any("pairing agent is ready" in m for m in self.logged), self.logged)
+        self.assertTrue(any("paired with" in m for m in self.logged), self.logged)
+        self.assertTrue(any("connected to" in m for m in self.logged), self.logged)
+        self.assertEqual(bluez.agents, {})              # dropped once bonded
+        now = time.time()
+        self.assertGreater(len(bmwobd.TelemetryLog().samples(now - 30, now + 30)), 3)
+        self.assertEqual(self.reports(), [])
+
+    def test_logger_reports_a_failed_pairing_once(self):
+        bluez = self.setup_dongle(window=False)
+        os.environ["BMW_OBD_PAIR_REPORT_MINUTES"] = "30"
+        real_sleep = bmwobd.Daemon.sleep
+        bmwobd.Daemon.sleep = lambda self, s: real_sleep(self, min(s, 0.2))   # retry quickly
+        try:
+            daemon = self.run_daemon(4.0)
+        finally:
+            bmwobd.Daemon.sleep = real_sleep
+        self.assertGreater(bluez.calls.count("RegisterAgent"), 1)              # re-checked each try
+        self.assertEqual(len(self.reports()), 1)                               # throttled
+        self.assertTrue(daemon.needs_pairing)
+        status = json.loads(read(bmwobd.status_path()))
+        self.assertTrue(status.get("needs_pairing"))
+        self.assertIn("pairing debug", self.bmw_log_text())
+        self.assertIn("logger connection (dongle not paired yet) FAILED", self.bmw_log_text())
+
+    def test_logger_flags_a_stale_bond_but_keeps_it(self):
+        bluez = self.setup_dongle(host_bond=True, dongle_bond=False)
+        real_sleep = bmwobd.Daemon.sleep
+        bmwobd.Daemon.sleep = lambda self, s: real_sleep(self, min(s, 0.1))
+        try:
+            daemon = self.run_daemon(9.0)       # each try is two EOFs a second apart
+        finally:
+            bmwobd.Daemon.sleep = real_sleep
+        self.assertTrue(daemon.bond_refused, self.logged)
+        self.assertEqual(bluez.removed, 0)                  # only Pair removes bonds
+        self.assertTrue(self.bmwpair.is_bonded(self.MAC))
+        self.assertEqual(bluez.agents, {})                  # no agent: it has a bond
+        self.assertEqual(len(self.reports()), 1)
+        self.assertIn("refused the saved bond 3 times",
+                      read(os.path.join(bmwobd.pair_dir(), self.reports()[0])))
+        self.assertTrue(any("keeps refusing the bond" in m for m in self.logged))
+        self.assertTrue(json.loads(read(bmwobd.status_path())).get("bond_refused"))
+
+    def test_asleep_dongle_is_not_a_pairing_failure(self):
+        self.setup_dongle()
+        sys.modules["bleak"] = fake_bleak(fail_connect=True)
+        daemon = self.run_daemon(1.0)
+        self.assertEqual(self.reports(), [])
+        self.assertFalse(daemon.needs_pairing)
+
+    def test_web_diag_and_probe(self):
+        self.setup_dongle(window=False)
+        bmwobd.save_settings({"device": f"ble:{self.MAC}"})
+        ok, _ = bmwobd.bt_pair(self.MAC, "123456", ble=True)
+        self.assertFalse(ok)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            bmwobd.main(["web", "probe"])
+        data = json.loads(out.getvalue())
+        self.assertEqual(len(data["reports"]), 1)
+        self.assertIn("result: FAILED", data["report"])
+        self.assertIn("====== bond storage ======", data["probe"])
+        self.assertIn(f"dongle {self.MAC}", data["probe"])
+        self.assertTrue(os.path.exists(os.path.join(bmwobd.pair_dir(), "probe_latest.txt")))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            bmwobd.main(["bt-probe", "--latest"])
+        self.assertIn("latest failed-pairing report", out.getvalue())
+
+
+class PairToolsTest(unittest.TestCase):
+    def setUp(self):
+        import bmwpair
+        self.bmwpair = bmwpair
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_policy_only_answers_for_the_dongle(self):
+        bp = self.bmwpair
+        policy = bp.AgentPolicy()
+        plog = bp.PairLog("48:23:35:E5:0C:FC", "test")
+        policy.plog = plog
+        policy.allow("48:23:35:e5:0c:fc", "123456")
+        dev = "/org/bluez/hci0/dev_48_23_35_E5_0C_FC"
+        self.assertEqual(policy.request_passkey(dev), 123456)
+        self.assertEqual(policy.request_pin_code(dev), "123456")
+        policy.request_confirmation(dev, 42)
+        policy.request_authorization(dev)
+        policy.authorize_service(dev, "0000fff0-0000-1000-8000-00805f9b34fb")
+        with self.assertRaises(bp.Rejected):
+            policy.request_passkey("/org/bluez/hci0/dev_11_22_33_44_55_66")
+        with self.assertRaises(bp.Rejected):
+            policy.request_authorization("/org/bluez/hci0/dev_11_22_33_44_55_66")
+        self.assertEqual(policy.requests, 5)
+        self.assertTrue(plog.has("agent"))
+        self.assertIn("refused (not the OBD dongle)", plog.text())
+        self.assertNotIn("123456", plog.text())          # the passkey isn't logged
+        policy.allow("48:23:35:E5:0C:FC", "1234567")
+        with self.assertRaises(bp.Rejected):
+            policy.request_passkey(dev)                   # passkeys have 6 digits at most
+        with self.assertRaises(ValueError):
+            policy.allow("48:23:35:E5:0C:FC", "12ab")
+
+    def test_agent_interface_turns_refusals_into_dbus_errors(self):
+        bp = self.bmwpair
+        api = FakeBluez(self.d, "48:23:35:E5:0C:FC").api()
+        policy = bp.AgentPolicy()
+        policy.allow("48:23:35:E5:0C:FC")
+        iface = bp.make_agent_interface(api, policy)
+        self.assertEqual(iface.RequestPasskey("/org/bluez/hci0/dev_48_23_35_E5_0C_FC"), 123456)
+        with self.assertRaises(FakeDBusError) as cm:
+            iface.RequestPasskey("/org/bluez/hci0/dev_11_22_33_44_55_66")
+        self.assertEqual(cm.exception.name, "org.bluez.Error.Rejected")
+        iface.Cancel()
+        iface.Release()
+
+    def test_agent_logs_dongle_changes_only(self):
+        bp = self.bmwpair
+        bluez = FakeBluez(self.d, "48:23:35:E5:0C:FC")
+        policy = bp.AgentPolicy()
+        plog = bp.PairLog("48:23:35:E5:0C:FC", "test")
+        policy.plog = plog
+        policy.allow("48:23:35:E5:0C:FC")
+        agent = bp.BluezAgent(policy, api=bluez.api())
+        try:
+            agent.open()
+            bluez.emit({"Connected": True, "RSSI": -40})
+            other = _types.SimpleNamespace(
+                message_type=MT.SIGNAL, path="/org/bluez/hci0/dev_11_22_33_44_55_66",
+                member="PropertiesChanged",
+                body=["org.bluez.Device1", {"Connected": FakeVariant("b", True)}, []])
+            for h in bluez.buses[0].handlers:
+                h(other)
+            self.assertEqual(agent.make_pairable(), [ADAPTER])
+            self.assertEqual(agent.make_pairable(), [])
+            self.assertEqual(agent.device_info("48:23:35:E5:0C:FC")["Name"], "OBDLink CX")
+            self.assertNotIn("RSSI", agent.device_info("48:23:35:E5:0C:FC"))
+        finally:
+            agent.close()
+        text = plog.text()
+        self.assertIn("bluez: dongle Connected=True", text)
+        self.assertNotIn("RSSI", text)
+        self.assertNotIn("11:22:33:44:55:66", text)
+        self.assertTrue(plog.has("bluez-connected"))
+
+    def test_bond_state(self):
+        bp = self.bmwpair
+        mac = "48:23:35:E5:0C:FC"
+        self.assertIsNone(bp.bond_state(mac, self.d))
+        self.assertFalse(bp.is_bonded(mac, self.d))
+        bluez = FakeBluez(self.d, mac)
+        bluez.write_bond()
+        st = bp.bond_state(mac, self.d)
+        self.assertTrue(st["ltk"])
+        self.assertTrue(bp.is_bonded(mac, self.d))
+        self.assertIn("LE bond", bp.describe_bond(mac, self.d))
+        text = bp.stored_device_report(mac, self.d)
+        self.assertIn("Key=<redacted>", text)
+        self.assertIn("Authenticated=1", text)
+        self.assertNotIn(LTK_HEX, text)
+
+    BTMON = """= Note: Linux version 6.1.0 (aarch64)                                     0.000000
+> HCI Event: LE Meta Event (0x3e) plen 43                     #1 [hci0] 0.100000
+      LE Advertising Report (0x02)
+        Address: 62:A7:27:83:58:3E (Resolvable)
+        RSSI: -80 dBm (0xb0)
+< HCI Command: LE Create Connection (0x08|0x000d) plen 25     #2 [hci0] 0.200000
+        Peer address: 48:23:35:E5:0C:FC (OUI 48-23-35)
+> HCI Event: LE Meta Event (0x3e) plen 19                     #3 [hci0] 0.300000
+      LE Connection Complete (0x01)
+        Status: Success (0x00)
+        Handle: 64
+> ACL Data RX: Handle 64 flags 0x02 dlen 11                   #4 [hci0] 0.400000
+      SMP: Pairing Response (0x02) len 6
+        IO capability: DisplayOnly (0x00)
+        Authentication requirement: Bonding, MITM, Legacy, No Keypresses (0x05)
+< ACL Data TX: Handle 64 flags 0x00 dlen 21                   #5 [hci0] 0.500000
+      SMP: Encryption Information (0x06) len 16
+        Long term key: 00112233445566778899aabbccddeeff
+        3f 2a 11 22 33 44 55 66 77 88 99 aa bb cc dd ee
+> HCI Event: Number of Completed Packets (0x13) plen 5        #6 [hci0] 0.600000
+        Num handles: 1
+> HCI Event: Disconnect Complete (0x05) plen 4                #7 [hci0] 0.700000
+        Status: Success (0x00)
+        Handle: 64
+        Reason: Remote User Terminated Connection (0x13)
+"""
+
+    def test_btmon_filtering(self):
+        bp = self.bmwpair
+        f = bp.filter_btmon(self.BTMON)
+        self.assertNotIn("Advertising Report", f)
+        self.assertNotIn("Number of Completed Packets", f)
+        self.assertNotIn("00112233445566778899aabbccddeeff", f)
+        self.assertIn("Long term key: <redacted>", f)
+        self.assertNotIn("3f 2a 11", f)                    # hex dumps dropped
+        h = bp.btmon_highlights(f)
+        self.assertIn("SMP: Pairing Response", h)
+        self.assertIn("Reason: Remote User Terminated Connection", h)
+        self.assertIn("LE Connection Complete", h)
+        self.assertNotIn("Note: Linux version", h)
+
+    def test_reports_are_pruned(self):
+        bp = self.bmwpair
+        for i in range(13):
+            plog = bp.PairLog("48:23:35:E5:0C:FC", "test")
+            plog.started = 1_700_000_000 + i
+            self.assertTrue(bp.save_report(self.d, plog, f"failure {i}", "probe", keep=10))
+        names = bp.report_names(self.d)
+        self.assertEqual(len(names), 10)
+        self.assertIn("failure 12", read(os.path.join(self.d, names[0])))
+        self.assertTrue(bp.to_syslog(["bmwobd test line"]) in (True, False))
+
+    def test_capture_without_btmon(self):
+        bp = self.bmwpair
+        plog = bp.PairLog("48:23:35:E5:0C:FC", "test")
+        saved = os.environ.get("PATH")
+        os.environ["PATH"] = "/nonexistent"
+        try:
+            cap = bp.BtmonCapture(os.path.join(self.d, "x.btsnoop"), plog)
+            self.assertFalse(cap.start())
+        finally:
+            os.environ["PATH"] = saved
+        self.assertIn("no HCI capture: btmon isn't installed", plog.text())
+        report = bp.save_report(self.d, plog, "failed", "", cap)
+        self.assertIn("btmon isn't installed", read(report))
 
 
 class BleErrorTest(unittest.TestCase):

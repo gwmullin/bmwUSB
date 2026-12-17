@@ -1408,6 +1408,15 @@ html.viewer-fullscreen-lock body {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+.obd-diag {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.obd-diag-pre {
+  max-height: 28rem;
+}
+
 .obd-check {
   display: inline-flex;
   align-items: center;

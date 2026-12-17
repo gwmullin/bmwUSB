@@ -378,6 +378,7 @@ function install_archive_scripts () {
   copy_script run/bmw_probe.py "$install_path"
   copy_script run/bmwlive.py "$install_path"
   copy_script run/bmwobd.py "$install_path"
+  copy_script run/bmwpair.py "$install_path"
   copy_script run/boardstats.py "$install_path"
   copy_script run/bmwlog.sh "$install_path"
   log_progress "Installing archive module scripts"
@@ -423,6 +424,15 @@ function install_bmw_dependencies () {
       log_progress "Installing python3-bleak for Bluetooth LE OBD-II dongles"
       DEBIAN_FRONTEND=noninteractive apt-get -y --force-yes install python3-bleak ||
         log_progress "couldn't install python3-bleak; Bluetooth LE dongles won't work (Classic ones will)"
+    fi
+    # bmwpair.py's pairing agent talks to bluetoothd through the D-Bus module
+    # bleak uses (dbus-fast; dbus-next for old bleak)
+    if ! python3 -c "import dbus_fast" &> /dev/null && ! python3 -c "import dbus_next" &> /dev/null
+    then
+      log_progress "Installing python3-dbus-fast for pairing Bluetooth LE OBD-II dongles"
+      DEBIAN_FRONTEND=noninteractive apt-get -y --force-yes install python3-dbus-fast ||
+        DEBIAN_FRONTEND=noninteractive apt-get -y --force-yes install python3-dbus-next ||
+        log_progress "couldn't install python3-dbus-fast; Bluetooth LE dongles can't be paired"
     fi
     # pairings are kept in /var/lib/bluetooth, which has to survive the
     # read-only root filesystem, so /mutable/var/lib/bluetooth is bind-mounted

@@ -51,7 +51,7 @@ async function api(action, body) {
  * (the OBDLink CX's is 123456), Classic ones a PIN, usually 1234 or 0000. */
 export function pinPrompt(name, ble) {
   return ble
-    ? { title: `Pair with ${name}`, label: 'Passkey (the OBDLink CX uses 123456; pair within 5 minutes of plugging it in)', defaultValue: '123456', confirmLabel: 'Pair' }
+    ? { title: `Pair with ${name}`, label: 'Passkey (the OBDLink CX uses 123456; it only accepts pairing in the first 5 minutes after it is plugged in, so replug it first)', defaultValue: '123456', confirmLabel: 'Pair' }
     : { title: `Pair with ${name}`, label: 'PIN (most dongles use 1234 or 0000)', defaultValue: '1234', confirmLabel: 'Pair' };
 }
 

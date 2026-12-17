@@ -146,6 +146,7 @@ export SHARE_PASSWORD='password'
 #export BMW_OBD_KEEP_DAYS=30             # delete raw telemetry logs older than this
 #export BMW_OBD_MAX_MB=500               # and keep them under this size
 #export BMW_OBD_BRAKE_DECEL=5            # km/h per second that counts as braking
+#export BMW_OBD_BLE_PASSKEY=123456       # passkey given to a BLE dongle that asks to pair (OBDLink CX: 123456)
 
 #export BMW_PROBE=true
 #export BMW_PROBE_INTERVAL=5             # seconds between snapshots

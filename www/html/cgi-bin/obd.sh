@@ -5,6 +5,8 @@
 #   POST obd.sh            save settings (JSON body); answers like GET
 #   GET  obd.sh?scan       nearby Bluetooth devices (takes ~10 s)
 #   POST obd.sh?pair       pair with a dongle ({"address": ..., "pin": ...})
+#   GET  obd.sh?diag       the latest failed-pairing report
+#   GET  obd.sh?probe      that, plus a fresh report on the Bluetooth setup (a few s)
 #   GET  obd.sh?since=EPOCH            the OBD tab's live chart samples
 #   GET  obd.sh?minutes=N[&points=P]   its history, averaged to at most P points
 # /root/bin isn't readable by www-data, so bmwobd.py runs through sudo.
@@ -14,6 +16,8 @@ query=""
 case "${QUERY_STRING:-}" in
   scan) action=scan ;;
   pair) action=pair ;;
+  diag) action=diag ;;
+  probe) action=probe ;;
   since=*|minutes=*)
     query=$QUERY_STRING
     if ! [[ "$query" =~ ^[a-z0-9=\&.]*$ ]]

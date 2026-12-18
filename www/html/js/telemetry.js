@@ -21,6 +21,18 @@ export const STATE_TEXT = {
 };
 export const STATE_BADGE = { connected: 'ok', connecting: 'warn', error: 'danger' };
 
+/** The Diagnostics panel's text from obd.sh?probe's answer. */
+export function diagText(data) {
+  const parts = [];
+  if (data?.report) {
+    parts.push(`### Latest failure report (${data.report_name || 'report'})`, '', data.report.trimEnd(), '');
+  } else {
+    parts.push('No failed pairing or connection report has been recorded.', '');
+  }
+  if (data?.probe) parts.push('### The Bluetooth setup now', '', data.probe.trimEnd());
+  return parts.join('\n');
+}
+
 export function displayValue(field, value, units) {
   if (value == null || !Number.isFinite(Number(value))) return null;
   let v = Number(value);
@@ -231,9 +243,10 @@ export class TelemetryOverlay {
 // ---------------------------------------------------------------------------
 
 export class TelemetrySettingsController {
-  constructor(cardEl, { promptDialog } = {}) {
+  constructor(cardEl, { confirmDialog, promptDialog } = {}) {
     this.card = cardEl;
     this.el = cardEl;
+    this.confirmDialog = confirmDialog;
     this.promptDialog = promptDialog;
     this.data = null;
     this.dirty = false;
@@ -246,6 +259,11 @@ export class TelemetrySettingsController {
     this.deviceEl = q('#obdDevice');
     this.scanBtn = q('#obdScanBtn');
     this.pairBtn = q('#obdPairBtn');
+    this.forgetBtn = q('#obdForgetBtn');
+    this.diagBtn = q('#obdDiagBtn');
+    this.diagEl = q('#obdDiag');
+    this.diagMsgEl = q('#obdDiagMsg');
+    this.diagPre = q('#obdDiagPre');
     this.devicesEl = q('#obdDevices');
     this.fieldsEl = q('#obdFields');
     this.unitsEl = q('#obdUnits');
@@ -256,6 +274,12 @@ export class TelemetrySettingsController {
 
     this.scanBtn.addEventListener('click', () => this.scan());
     this.pairBtn.addEventListener('click', () => this.pair());
+    this.forgetBtn?.addEventListener('click', () => this.forget());
+    this.diagBtn?.addEventListener('click', () => this.diagnostics());
+    q('#obdDiagClose')?.addEventListener('click', () => {
+      this.diagEl.hidden = true;
+    });
+    q('#obdDiagCopy')?.addEventListener('click', () => this.copyDiagnostics());
     this.saveBtn.addEventListener('click', () => this.save());
     this.card.addEventListener('input', (e) => {
       if (e.target.closest('[data-obd-setting]')) this.markDirty();
@@ -381,6 +405,18 @@ export class TelemetrySettingsController {
     } else if (state === 'not-running') {
       parts.push('The telemetry logger is not running.');
     }
+    if (s.bond_refused && state !== 'connected') {
+      parts.push(
+        'The dongle refuses the bond saved on the board (it was reset, or paired elsewhere): unplug it, plug it back in and press Pair, which replaces the bond. Diagnostics shows what happened.'
+      );
+    } else if (s.needs_pairing && state !== 'connected') {
+      parts.push(
+        'The dongle needs pairing: unplug it, wait a few seconds and plug it back in, and the logger pairs it by itself within a minute (or press Pair). Diagnostics shows what happened last time.'
+      );
+    }
+    if (s.pairing_agent && s.pairing_agent !== 'ready') {
+      parts.push(`The logger can't pair the dongle by itself: ${s.pairing_agent}`);
+    }
     if (!this.data.bluetooth) parts.push('bluetoothctl is missing (install bluez) - scanning and pairing won\'t work.');
     if (this.data.ble === false && /^ble:/.test(this.data.settings.device || '')) {
       parts.push('Bluetooth LE dongles need python3-bleak, which isn\'t installed.');
@@ -487,15 +523,50 @@ export class TelemetrySettingsController {
     }
   }
 
-  async pair() {
+  dongleAddress() {
     const m = this.deviceEl.value.trim().match(/^(?:bt:|ble:)?([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/);
-    if (!m) {
-      this.msgEl.textContent = 'Enter or pick a Bluetooth dongle (bt:AA:BB:CC:DD:EE:FF) first.';
+    return m ? m[1].toUpperCase() : null;
+  }
+
+  async forget() {
+    const address = this.dongleAddress();
+    if (!address) {
+      this.msgEl.textContent = 'Enter or pick a Bluetooth dongle (bt:AA:BB:CC:DD:EE:FF or ble:AA:BB:CC:DD:EE:FF) first.';
+      return;
+    }
+    const message =
+      "The board's pairing with this dongle is deleted, so it pairs from scratch. " +
+      'Afterwards unplug the dongle and plug it back in: the logger pairs it again by itself, or press Pair.';
+    const ok = this.confirmDialog
+      ? await this.confirmDialog({ title: `Forget ${address}?`, message, confirmLabel: 'Forget', dangerous: true })
+      : window.confirm(`Forget ${address}? ${message}`);
+    if (!ok) return;
+    this.forgetBtn.disabled = true;
+    this.msgEl.textContent = 'Forgetting the dongle...';
+    try {
+      const data = await this.post('cgi-bin/obd.sh?forget', { address });
+      this.msgEl.textContent = data.ok ? data.output : `Forget failed: ${data.output || 'no answer'}`;
+      this.refresh();
+    } catch (e) {
+      this.msgEl.textContent = `Forget failed: ${e.message}`;
+    } finally {
+      this.forgetBtn.disabled = false;
+    }
+  }
+
+  async pair() {
+    const address = this.dongleAddress();
+    if (!address) {
+      this.msgEl.textContent = 'Enter or pick a Bluetooth dongle (bt:AA:BB:CC:DD:EE:FF or ble:AA:BB:CC:DD:EE:FF) first.';
       return;
     }
     const ble = /^ble:/i.test(this.deviceEl.value.trim());
     const ask = ble
-      ? { label: 'Passkey (the OBDLink CX uses 123456; pair within 5 minutes of plugging it in)', value: '123456' }
+      ? {
+          label:
+            'Passkey (the OBDLink CX uses 123456). It only accepts pairing in the first 5 minutes after it is plugged in, so replug it first.',
+          value: '123456',
+        }
       : { label: 'Dongle PIN (usually 1234 or 0000)', value: '1234' };
     const pin = this.promptDialog
       ? await this.promptDialog({
@@ -507,16 +578,61 @@ export class TelemetrySettingsController {
       : window.prompt(`${ask.label}:`, ask.value);
     if (pin == null) return;
     this.pairBtn.disabled = true;
-    this.msgEl.textContent = 'Looking for the dongle and pairing (up to a minute)...';
+    this.msgEl.textContent = 'Looking for the dongle and pairing (up to a minute and a half)...';
     try {
-      const data = await this.post('cgi-bin/obd.sh?pair', { address: m[1].toUpperCase(), pin, ble });
-      this.msgEl.textContent = data.ok
-        ? 'Paired. Save to start using it.'
-        : `Pairing failed: ${data.output || 'no answer'}`;
+      const data = await this.post('cgi-bin/obd.sh?pair', { address, pin, ble });
+      if (data.ok) {
+        this.msgEl.textContent = this.dirty
+          ? 'Paired. Save to start using it.'
+          : 'Paired. The logger will connect within a few seconds.';
+        if (!this.dirty) this.refresh();
+      } else {
+        this.msgEl.textContent = `Pairing failed: ${data.output || 'no answer'}`;
+      }
     } catch (e) {
       this.msgEl.textContent = `Pairing failed: ${e.message}`;
     } finally {
       this.pairBtn.disabled = false;
+    }
+  }
+
+  async diagnostics() {
+    this.diagBtn.disabled = true;
+    this.diagEl.hidden = false;
+    this.diagMsgEl.textContent = 'Checking the Bluetooth setup (a few seconds)...';
+    this.diagPre.textContent = '';
+    try {
+      const res = await fetch('cgi-bin/obd.sh?probe', { cache: 'no-store' });
+      let data;
+      try {
+        data = await res.json();
+      } catch {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      const n = (data.reports || []).length;
+      this.diagMsgEl.textContent = `${n} failed-pairing report${n === 1 ? '' : 's'} kept in ${data.dir} (with HCI captures). Copy this when asking for help.`;
+      this.diagPre.textContent = diagText(data);
+    } catch (e) {
+      this.diagMsgEl.textContent = `Diagnostics failed: ${e.message}`;
+    } finally {
+      this.diagBtn.disabled = false;
+    }
+  }
+
+  async copyDiagnostics() {
+    const text = this.diagPre.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      this.diagMsgEl.textContent = 'Copied.';
+    } catch {
+      // no clipboard over plain http: select it for a manual copy
+      const range = document.createRange();
+      range.selectNodeContents(this.diagPre);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      this.diagMsgEl.textContent = 'Selected: press Ctrl+C (or Cmd+C) to copy.';
     }
   }
 }

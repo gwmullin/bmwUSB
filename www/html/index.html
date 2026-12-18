@@ -436,8 +436,18 @@
               <input id="obdDevice" type="text" class="input-field" data-obd-setting spellcheck="false" placeholder="bt:AA:BB:CC:DD:EE:FF, ble:AA:BB:CC:DD:EE:FF, tcp:192.168.0.10:35000 or /dev/rfcomm0">
               <button type="button" id="obdScanBtn" class="btn btn-sm">Scan</button>
               <button type="button" id="obdPairBtn" class="btn btn-sm">Pair</button>
+              <button type="button" id="obdForgetBtn" class="btn btn-sm btn-ghost" title="Delete the board's pairing with this dongle, to pair it from scratch">Forget</button>
+              <button type="button" id="obdDiagBtn" class="btn btn-sm" title="The latest failed pairing's report, and a fresh check of the board's Bluetooth setup">Diagnostics</button>
             </div>
             <div id="obdDevices" class="chip-row"></div>
+            <div id="obdDiag" class="obd-diag" hidden>
+              <div class="action-row">
+                <span id="obdDiagMsg" class="muted-text pre-line"></span>
+                <button type="button" id="obdDiagCopy" class="btn btn-sm">Copy</button>
+                <button type="button" id="obdDiagClose" class="btn btn-sm">Close</button>
+              </div>
+              <pre id="obdDiagPre" class="logs-pre obd-diag-pre" tabindex="0" aria-label="Pairing diagnostics"></pre>
+            </div>
             <div class="obd-row">
               <label for="obdUnits">Units</label>
               <select id="obdUnits" class="select-sm" data-obd-setting>

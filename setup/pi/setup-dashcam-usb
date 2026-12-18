@@ -914,6 +914,14 @@ function diagnose {
       echo "no BMW log found"
     fi
 
+    echo -e "====== OBD dongle Bluetooth pairing ======"
+    if [ -x /root/bin/bmwobd.py ]
+    then
+      timeout 90 /root/bin/bmwobd.py bt-probe --latest 2>&1 || echo "bt-probe failed"
+    else
+      echo "bmwobd.py not installed"
+    fi
+
     echo -e "====== system log ======"
     if [ -x /bin/logread ]
     then

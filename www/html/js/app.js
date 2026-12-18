@@ -128,6 +128,7 @@ class DashcamApp {
     this.board = new BoardStatsController(this.panels.get('board'));
     this.obd = new ObdLiveController(this.panels.get('obd'));
     this.telemetrySettings = new TelemetrySettingsController(document.getElementById('obdSettings'), {
+      confirmDialog,
       promptDialog,
     });
     this.settings = new SettingsController(this.panels.get('settings'), {

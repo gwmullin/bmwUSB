@@ -966,6 +966,20 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
                     {"address": "F0:99:B6:44:55:66", "name": "Someone's phone", "likely_obd": False},
                 ]})
                 return
+            if parsed.query in ("diag", "probe"):
+                time.sleep(1 if parsed.query == "probe" else 0)
+                out = {"dir": "/backingfiles/bmw_obd/pairing",
+                       "reports": ["pair_20261216-201500_482335E50CFC.txt"],
+                       "report_name": "pair_20261216-201500_482335E50CFC.txt",
+                       "report": "bmwobd pairing report: logger connection (dongle not paired yet) "
+                                 "with 48:23:35:E5:0C:FC\nresult: FAILED - BLE connection dropped "
+                                 "during setup (EOFError)\n\n====== what happened ======\n"
+                                 "+   0.000s bleak: connecting\n+   2.104s bleak: connected\n"
+                                 "+   2.950s bleak: step failed error='EOFError: '\n"}
+                if parsed.query == "probe":
+                    out["probe"] = "====== system ======\n(dev server: no Bluetooth here)"
+                self.send_json(out)
+                return
             self.send_json(self.state.obd_response())
             return
 
@@ -1227,6 +1241,13 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
                 if parsed.query == "pair":
                     time.sleep(1)
                     self.send_json({"ok": True, "output": "Pairing successful"})
+                    return
+                if parsed.query == "forget":
+                    mac = str(data.get("address") or "48:23:35:E5:0C:FC").upper()
+                    self.send_json({"ok": True, "output": f"OBDLink CX ({mac}): forgotten (it had "
+                                    "LE bond (long term key); via D-Bus)\nThe logger pairs the "
+                                    "dongle again by itself: unplug it and plug it back in, or "
+                                    "press Pair."})
                     return
                 self.state.obd_settings = bmwobd.validate_settings(data)
             except ValueError as e:

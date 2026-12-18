@@ -36,9 +36,16 @@ for how they're made while driving.
    ones are marked "· BLE". Click one to fill in the **Dongle** field
    (`bt:...` or `ble:...`). A dongle that does both Classic and LE shows as
    BLE; either prefix then works.
-4. If a Classic dongle wants a PIN (most do: `1234` or `0000`), press
-   **Pair**. BLE dongles usually connect without pairing; if one is refused,
-   press Pair (no PIN is asked for).
+4. If the dongle needs pairing: Classic dongles are paired with **Pair** and
+   their PIN (usually `1234` or `0000`). Unencrypted BLE dongles need no
+   pairing. Encrypted BLE dongles like the **OBDLink CX** pair by themselves
+   once they're saved as the dongle: the logger keeps a pairing agent ready
+   while the dongle has no bond, and answers its passkey request (`123456`,
+   see `BMW_OBD_BLE_PASSKEY`). The CX only asks in the first 5 minutes after
+   it's powered on, and a BMW's OBD port stays powered with the car off, so
+   unplug it, wait a few seconds and plug it back in; the logger pairs it
+   within a minute. **Pair** does the same thing on demand (see
+   [Bluetooth LE pairing](#bluetooth-le-pairing)).
 5. Tick what to **Record**, and optionally what to **Burn into video**,
    then press **Save** (the one in the Data collection card: these settings
    are kept apart from the settings file). The badge turns **Connected**
@@ -201,6 +208,98 @@ characteristics chosen are logged in `bmw.log` ("BLE ...: writing to ...").
 Everything above that layer (the ELM327 commands, logging, sidecars,
 burn-in) is the same as for Classic dongles.
 
+## Bluetooth LE pairing
+
+Encrypted BLE dongles don't pair through a plain Bluetooth "pair" request.
+The OBDLink CX, per its vendor notes, starts pairing when a client
+subscribes to its `FFF1` notifications or writes to `FFF2`: it demands
+encryption, BlueZ starts pairing by itself, and asks the default *pairing
+agent* for the passkey. The CX only bonds in the first 5 minutes after
+power-on, and its passkey is `123456`.
+
+So bmwobd has its own agent (`run/bmwpair.py`, an `org.bluez.Agent1` on the
+system bus, through the `dbus-fast` module that comes with bleak):
+
+* **The logger** runs it whenever its BLE dongle has no bond stored in
+  `/var/lib/bluetooth`. It answers only for that dongle (`KeyboardOnly`,
+  passkey `BMW_OBD_BLE_PASSKEY`) and turns the adapter's *Pairable* on
+  (without it BlueZ pairs but doesn't keep the keys). Its normal connection
+  attempts (connect, subscribe, send `ATZ`) are exactly what makes the dongle
+  ask, so a freshly plugged-in dongle pairs on the first attempt. While the
+  dongle needs pairing the logger retries every 15 s at most, so it's caught
+  in its 5-minute window. Once the bond is saved the agent is unregistered.
+* **Pair** (Data collection card, or the Bluetooth list on the Settings tab)
+  pauses the logger and does the same in one go: register the agent,
+  connect, subscribe, ask the dongle `ATI`, then check the dongle answered
+  *and* the bond's long-term key was saved. A bond that works is left alone.
+  If the dongle refuses a saved bond (it was reset, or paired elsewhere), that
+  bond is removed and pairing is tried once more.
+
+### Starting over
+
+**Forget** (next to Pair) deletes the board's pairing with the dongle in the
+Dongle box, so it pairs from scratch: afterwards unplug the dongle and plug
+it back in, and the logger pairs it again by itself (or press Pair). The
+logger is paused while it runs. From a shell:
+
+```bash
+sudo /root/bin/bmwobd.py bt-forget                 # the configured dongle
+sudo /root/bin/bmwobd.py bt-forget --mac AA:BB:CC:DD:EE:FF
+sudo /root/bin/bmwobd.py bt-forget --all           # every paired device (asks first)
+```
+
+`--all` also forgets phones and anything else paired with the board, and
+bonds left in `/var/lib/bluetooth` that bluetoothd no longer lists. This
+only clears the board's side: the dongle keeps its own record of the
+pairing.
+
+### When pairing fails
+
+Every attempt on an unpaired dongle is recorded in detail: each step bmwobd
+takes, every question BlueZ asks the agent, every change BlueZ reports for
+the dongle (Connected, Paired, Bonded, ServicesResolved...), and an HCI
+capture (`btmon`, kept in `/tmp` until needed). When the attempt got as far
+as the dongle but didn't pair, bmwobd keeps the items below. A dongle that is
+already paired gets the same treatment when two connections in a row reach it
+but fail before its ELM327 answers (the second one runs with an HCI capture),
+since a saved bond doesn't mean the dongle accepts it. Either way, the
+**Diagnostics** report also lists the logger's last dozen connection attempts
+(when, the result, the last step each reached) and its latest lines in the BMW
+log, so it shows what happened even when no report was kept.
+
+bmwobd keeps:
+
+* the pairing log in `/mutable/bmw.log` (lines starting `pairing debug`,
+  shown under Logs → BMW Log) and in the system log (`journalctl -t bmwobd`);
+* a report in `/backingfiles/bmw_obd/pairing/pair_<time>_<dongle>.txt`
+  (`BMW_OBD_PAIR_DIR`): the pairing log, the highlights of the HCI capture
+  (connections, encryption, SMP pairing, ATT errors, disconnect reasons), and
+  a probe of the Bluetooth setup: adapter state (`bluetoothctl show`,
+  `btmgmt info`), BlueZ, kernel, bleak and dbus-fast versions, whether
+  `/var/lib/bluetooth` is mounted and writable, what's stored for the dongle,
+  `main.conf`, and the bluetoothd and kernel logs;
+* next to it, the whole decoded capture (`.btmon.txt`) and the raw one
+  (`.btsnoop`, for Wireshark).
+
+Keys are never written to reports or logs (they're redacted); the raw
+`.btsnoop` does contain them, so it's readable by root only. The newest 10
+reports are kept. The logger writes one at most every 30 minutes
+(`BMW_OBD_PAIR_REPORT_MINUTES`), plus the first after it starts or the
+dongle changes; failures with the dongle asleep (not found) aren't reports.
+
+**Diagnostics** (next to Pair) shows the latest report and a fresh probe,
+ready to copy. On the command line:
+
+```bash
+sudo /root/bin/bmwobd.py bt-probe              # probe the setup for the configured dongle
+sudo /root/bin/bmwobd.py bt-probe --scan 10    # ...and listen for its advertising
+sudo /root/bin/bmwobd.py bt-probe --latest     # ...with the latest failure report
+ls -l /backingfiles/bmw_obd/pairing/
+```
+
+The Diagnostics tab (`setup-dashcam-usb diagnose`) includes the probe and the
+latest report too.
+
 ## Timestamps and the clock
 
 The board has no real-time clock: after a boot its clock is wherever it was
@@ -225,6 +324,9 @@ The web UI covers everything you'd normally change. In
 | `BMW_OBD_KEEP_DAYS` | `30` | Delete raw telemetry logs older than this |
 | `BMW_OBD_MAX_MB` | `500` | ...and keep them under this size |
 | `BMW_OBD_BLE_WRITE`, `BMW_OBD_BLE_NOTIFY` | found automatically | GATT characteristic UUIDs a BLE dongle takes commands on and answers on. Only needed if it isn't found (see below). |
+| `BMW_OBD_BLE_PASSKEY` | `123456` | Passkey the logger's pairing agent gives a BLE dongle that asks (1-6 digits) |
+| `BMW_OBD_PAIR_DIR` | `/backingfiles/bmw_obd/pairing` | Failed-pairing reports and HCI captures |
+| `BMW_OBD_PAIR_REPORT_MINUTES` | `30` | The logger keeps at most one failed-pairing report this often |
 | `BMW_OBD_CONFIG` | `/mutable/bmw_obd.json` | Settings file the web UI writes |
 | `BMW_OBD_DIR` | `/backingfiles/bmw_obd` | Raw telemetry log |
 
@@ -243,7 +345,9 @@ ls -l /backingfiles/bmw_obd/             # one log file per hour of driving
 | Scan: "doesn't see the adapter" / "hardware switch" | `sudo btmgmt info`, `rfkill list`. A soft rfkill block is lifted automatically. |
 | "No dongle set" | Pick one under Settings → Vehicle telemetry → Data collection and Save. |
 | "Not connected": `Host is down` / `No route to host` | Dongle unpowered (ignition off), out of range, or another phone is connected to it. |
-| OBDLink CX (BLE) won't pair or connect | It's BLE only and always encrypts, so it must be paired. It accepts a new pairing only in the first 5 minutes after it's powered on: unplug it, plug it back in, then press Pair straight away with passkey 123456. Close phone apps that use it (BLE dongles take one connection at a time). The logger pauses its own connection attempts while pairing. |
+| OBDLink CX (BLE) won't pair or connect (`EOFError` / "dropped during setup") | It's BLE only and always encrypts, so it needs a bond. It accepts a new one only in the first 5 minutes after power-on, and a BMW's OBD port stays powered when the car is off (switching the ignition on doesn't reopen that window): unplug the dongle, wait a few seconds and plug it back in; the logger pairs it within a minute (passkey `123456`), or press **Pair**. Close phone apps that use it first. If it still fails, **Diagnostics** shows the report of what happened ([When pairing fails](#when-pairing-fails)). |
+| "isn't paired and can't pair by itself" | The pairing agent can't run: install `python3-dbus-fast` (it comes with `python3-bleak`) and check bluetoothd is running. |
+| "paired with the dongle but didn't save the bond" | `/var/lib/bluetooth` isn't writable or isn't the bind mount from `/mutable` (the report's "bond storage" section says which). Re-run setup. |
 | "Not connected": `Permission denied` / `Connection refused` | Pair it (Pair button, PIN 1234 or 0000), or try channel 2: `bt:AA:BB:CC:DD:EE:FF@2`. |
 | BLE: "need the bleak Python module" | `sudo apt-get install python3-bleak` (setup does this). |
 | BLE: "couldn't find the dongle's data characteristics" | The message lists the dongle's characteristics. Set `BMW_OBD_BLE_WRITE` to the one that takes commands (write) and `BMW_OBD_BLE_NOTIFY` to the one that answers (notify). |

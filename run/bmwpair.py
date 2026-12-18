@@ -932,7 +932,11 @@ def probe(mac=None, scan_seconds=0, agent=None, extra=()):
     add("adapter (bluetoothctl show)", lambda: _cmd(["bluetoothctl", "show"], timeout=6))
     if agent is not None:
         add("adapter (D-Bus)", lambda: json.dumps(agent.adapters(), indent=1, default=str))
-    add("adapter (btmgmt info)", lambda: _cmd(["btmgmt", "info"], timeout=6, max_lines=40))
+    # btmgmt keeps running when it isn't on a terminal, and its output stays in
+    # its buffer when it's stopped: run it unbuffered
+    add("adapter (btmgmt info: le, bondable, secure-conn, privacy...)", lambda: _cmd(
+        (["stdbuf", "-o0"] if shutil.which("stdbuf") else []) + ["btmgmt", "info"],
+        timeout=4, max_lines=40))
     add("rfkill", lambda: _cmd(["rfkill", "list", "bluetooth"], max_lines=10))
     add("bond storage", bond_storage_report)
     if mac:

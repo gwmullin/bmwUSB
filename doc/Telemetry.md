@@ -235,13 +235,39 @@ system bus, through the `dbus-fast` module that comes with bleak):
   If the dongle refuses a saved bond (it was reset, or paired elsewhere), that
   bond is removed and pairing is tried once more.
 
+### Starting over
+
+**Forget** (next to Pair) deletes the board's pairing with the dongle in the
+Dongle box, so it pairs from scratch: afterwards unplug the dongle and plug
+it back in, and the logger pairs it again by itself (or press Pair). The
+logger is paused while it runs. From a shell:
+
+```bash
+sudo /root/bin/bmwobd.py bt-forget                 # the configured dongle
+sudo /root/bin/bmwobd.py bt-forget --mac AA:BB:CC:DD:EE:FF
+sudo /root/bin/bmwobd.py bt-forget --all           # every paired device (asks first)
+```
+
+`--all` also forgets phones and anything else paired with the board, and
+bonds left in `/var/lib/bluetooth` that bluetoothd no longer lists. This
+only clears the board's side: the dongle keeps its own record of the
+pairing.
+
 ### When pairing fails
 
 Every attempt on an unpaired dongle is recorded in detail: each step bmwobd
 takes, every question BlueZ asks the agent, every change BlueZ reports for
 the dongle (Connected, Paired, Bonded, ServicesResolved...), and an HCI
 capture (`btmon`, kept in `/tmp` until needed). When the attempt got as far
-as the dongle but didn't pair, bmwobd keeps:
+as the dongle but didn't pair, bmwobd keeps the items below. A dongle that is
+already paired gets the same treatment when two connections in a row reach it
+but fail before its ELM327 answers (the second one runs with an HCI capture),
+since a saved bond doesn't mean the dongle accepts it. Either way, the
+**Diagnostics** report also lists the logger's last dozen connection attempts
+(when, the result, the last step each reached) and its latest lines in the BMW
+log, so it shows what happened even when no report was kept.
+
+bmwobd keeps:
 
 * the pairing log in `/mutable/bmw.log` (lines starting `pairing debug`,
   shown under Logs → BMW Log) and in the system log (`journalctl -t bmwobd`);

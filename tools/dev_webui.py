@@ -1242,6 +1242,13 @@ class DevHandler(http.server.BaseHTTPRequestHandler):
                     time.sleep(1)
                     self.send_json({"ok": True, "output": "Pairing successful"})
                     return
+                if parsed.query == "forget":
+                    mac = str(data.get("address") or "48:23:35:E5:0C:FC").upper()
+                    self.send_json({"ok": True, "output": f"OBDLink CX ({mac}): forgotten (it had "
+                                    "LE bond (long term key); via D-Bus)\nThe logger pairs the "
+                                    "dongle again by itself: unplug it and plug it back in, or "
+                                    "press Pair."})
+                    return
                 self.state.obd_settings = bmwobd.validate_settings(data)
             except ValueError as e:
                 self.send_json({"error": str(e)}, status=400)

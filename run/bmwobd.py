@@ -37,15 +37,18 @@ Subcommands:
     run                      the logging daemon
     status                   what the daemon is doing
     sidecar ...              write the sidecar files for a time range
-    web get|set|scan|pair|chart|diag|probe  JSON interface for cgi-bin/obd.sh
+    web get|set|scan|pair|chart|diag|probe|forget  JSON interface for cgi-bin/obd.sh
     bt-probe                 report on everything Bluetooth pairing depends on
+    bt-forget                forget paired dongles (the configured one, or --all)
     emulate                  a fake ELM327 on TCP, for testing without a car
 
 """
 
 import argparse
 import asyncio
+import collections
 import concurrent.futures
+import contextlib
 import datetime
 import json
 import math
@@ -1710,6 +1713,9 @@ class Daemon:
         self.needs_pairing = False
         self.refusals = 0           # connections in a row a paired dongle refused
         self.bond_refused = False   # ...enough of them to say its bond is stale
+        self.bonded_failures = 0    # connections in a row to a paired dongle that reached
+                                    # it but failed before the ELM327 answered
+        self.attempts = collections.deque(maxlen=12)   # recent attempts, for the status
 
     def _mtime(self):
         try:
@@ -1726,7 +1732,7 @@ class Daemon:
             if new.get("device") != self.settings.get("device"):
                 self.last_report = None
                 self.needs_pairing = self.bond_refused = False
-                self.refusals = 0
+                self.refusals = self.bonded_failures = 0
             self.settings = new
             return changed
         return False
@@ -1771,44 +1777,72 @@ class Daemon:
         every = env_float("BMW_OBD_PAIR_REPORT_MINUTES", 30, minimum=1) * 60
         return self.last_report is None or time.monotonic() - self.last_report > every
 
-    def ble_pairing_failed(self, mac, plog, err, capture, bonded):
+    def note_attempt(self, outcome, plog=None):
+        """Remember how a connection attempt went (the status file shows the
+        last few, and so do probe reports)."""
+        step = ""
+        if plog is not None:
+            steps = [ln.split("s ", 1)[-1] for ln in plog.text().splitlines()
+                     if "bleak:" in ln or "agent:" in ln or "bluez: dongle" in ln]
+            step = steps[-1] if steps else ""
+        entry = f"{time.strftime('%H:%M:%S')} {outcome[:200]}"
+        if step and step not in outcome:
+            entry += f" [last step: {step[:160]}]"
+        self.attempts.append(entry)
+        self.status["recent_attempts"] = list(self.attempts)
+
+    def ble_pairing_failed(self, mac, plog, err, capture, bonded, elm=None):
         """A connection to a BLE dongle failed. Unpaired: if it got as far as
-        the dongle, that's a failed pairing. Paired: if the dongle refused the
-        encrypted link a few times in a row, its bond is stale (the board's
-        bond isn't one the dongle knows). Either way keep a report (now and
-        then). The logger never removes a bond itself: Pair does that."""
+        the dongle, that's a failed pairing. Paired: if it reached the dongle
+        but failed before the dongle's ELM327 answered, twice in a row,
+        something's wrong at the Bluetooth level (the second attempt runs with
+        an HCI capture); if the dongle refused the encrypted link three times
+        in a row, its bond is stale. Either way keep a report (now and then).
+        The logger never removes a bond itself: Pair does that."""
         if capture is not None and not self.may_report():
             capture.discard()
             capture = None
-        if not (plog.saw("bleak: connected") or plog.has("agent")):
-            if capture is not None:         # the dongle wasn't there (asleep?)
+        reached = plog.saw("bleak: connected") or plog.has("agent")
+        if not reached or (elm is not None and elm.version):
+            # the dongle wasn't there (asleep?), or it was fine and the car
+            # didn't answer: not a Bluetooth problem
+            if capture is not None:
                 capture.discard()
+            if reached:
+                self.bonded_failures = self.refusals = 0
             return
         if bonded:
-            if not _refused(plog, err):
-                self.refusals = 0
+            self.bonded_failures += 1
+            self.refusals = self.refusals + 1 if _refused(plog, err) else 0
+            if self.refusals >= 3:
+                if not self.bond_refused:
+                    log(f"{mac} keeps refusing the bond saved on the board: unplug it, plug "
+                        "it back in and press Pair, which replaces the bond")
+                self.bond_refused = self.needs_pairing = True
+            if self.bonded_failures < 2:
+                return          # the next attempt is captured; report that one
+            if not self.may_report():
+                if capture is not None:
+                    capture.discard()
                 return
-            self.refusals += 1
-            if self.refusals < 3:
-                return
-            if not self.bond_refused:
-                log(f"{mac} keeps refusing the bond saved on the board: unplug it, plug it "
-                    "back in and press Pair, which replaces the bond")
-            self.bond_refused = True
-        self.needs_pairing = True
+        else:
+            self.needs_pairing = True
         if not self.may_report():
             if capture is not None:
                 capture.discard()
             return
         self.last_report = time.monotonic()
         reason = str(err) or type(err).__name__
-        if bonded:
+        if bonded and self.bond_refused:
             reason = f"the dongle refused the saved bond {self.refusals} times in a row: {reason}"
+        elif bonded:
+            reason = (f"the dongle is paired, but {self.bonded_failures} connections in a row "
+                      f"reached it and failed before it answered: {reason}")
         plog.add("collecting diagnostics")
-        text = bmwpair.probe(mac, agent=self.agent, extra=[("bmwobd", obd_state_text)])
+        text = bmwpair.probe(mac, agent=self.agent, extra=probe_extra())
         report = bmwpair.save_report(pair_dir(), plog, reason, text, capture)
         bmwpair.log_failure(plog, reason, report)
-        log(f"{mac}: pairing didn't happen; details in the BMW log"
+        log(f"{mac}: {'connecting' if bonded else 'pairing'} failed; details in the BMW log"
             + (f" and {report}" if report else ""))
         self.status["pair_report"] = report
 
@@ -1912,6 +1946,9 @@ class Daemon:
             if bonded:
                 self.drop_agent()
                 plog = bmwpair.PairLog(addr, "logger connection (dongle paired)")
+                if self.bonded_failures and self.may_report():
+                    capture = bmwpair.BtmonCapture(capture_tmp_path(addr), plog)
+                    capture.start()
             else:
                 # not paired: if the dongle asks for pairing, the agent answers
                 self.ble_agent(addr)
@@ -1924,7 +1961,7 @@ class Daemon:
             plog.add("stored bond", state=bmwpair.describe_bond(addr))
         elif kind != "ble":
             self.drop_agent()
-        t = None
+        t = elm = None
         try:
             t = open_transport(dev, abort_if=lambda: self.stopping or daemon_paused(),
                                trace=plog.add if plog is not None else None)
@@ -1933,10 +1970,15 @@ class Daemon:
         except BaseException as e:
             if t is not None:
                 t.close()
-            if plog is not None and isinstance(e, (OSError, ObdError, ConnectionError)) \
-                    and not isinstance(e, BlePaused) and not self.stopping and not daemon_paused():
-                plog.add("connection failed", error=e)
-                self.ble_pairing_failed(addr, plog, e, capture, bonded)
+            real = isinstance(e, (OSError, ObdError, ConnectionError)) and \
+                not isinstance(e, BlePaused) and not self.stopping and not daemon_paused()
+            if plog is not None and real:
+                plog.add("connection failed", error=e,
+                         elm=(elm.version or "no answer to ATZ") if elm is not None else None)
+            if real:
+                self.note_attempt(f"failed: {e or type(e).__name__}", plog)
+            if plog is not None and real:
+                self.ble_pairing_failed(addr, plog, e, capture, bonded, elm)
             elif capture is not None:
                 capture.discard()
             raise
@@ -1947,10 +1989,11 @@ class Daemon:
             if capture is not None:
                 capture.discard()
             self.needs_pairing = self.bond_refused = False
-            self.refusals = 0
+            self.refusals = self.bonded_failures = 0
             if not bonded and bmwpair.is_bonded(addr):
                 log(f"paired with {addr}: the dongle asked for its passkey and the bond is saved")
                 self.drop_agent()
+        self.note_attempt(f"connected: {elm.version}", plog)
         try:
             log(f"connected to {dev}: {elm.version}, protocol {elm.protocol or '?'}, "
                 f"{len(elm.supported)} PIDs supported")
@@ -2347,6 +2390,101 @@ def bt_pair(mac, pin="1234", timeout=35, ble=None, find_seconds=15):
         resume_daemon()
 
 
+def paired_devices():
+    """[(mac, name)] of every device the board has a pairing with: what
+    bluetoothd lists as paired, plus bonds on disk it doesn't list."""
+    found = {}
+    try:
+        _, out = bluetoothctl("devices", "Paired", timeout=6)
+    except OSError:                     # not installed
+        out = ""
+    for m in re.finditer(r"^Device ([0-9A-F:]{17})[ \t]*(.*)$", out, re.M | re.I):
+        found[m[1].upper()] = m[2].strip()
+    root = bmwpair.BT_STATE if bmwpair is not None else "/var/lib/bluetooth"
+    try:
+        for adapter in sorted(os.listdir(root)):
+            for name in sorted(os.listdir(os.path.join(root, adapter))):
+                if MAC_RE.match(name) and bmwpair is not None and bmwpair.is_bonded(name):
+                    found.setdefault(name.upper(), "")
+    except OSError:
+        pass
+    return sorted(found.items())
+
+
+def _forget_one(mac, name, agent):
+    """Remove one device from bluetoothd (and so its bond). Returns (ok, line)."""
+    label = f"{name} ({mac})" if name else mac
+    before = bmwpair.describe_bond(mac) if bmwpair is not None else "?"
+    how = "D-Bus"
+    try:
+        if agent is None:
+            raise OSError("no D-Bus")
+        known = agent.remove_device(mac)
+    except Exception:                   # noqa: BLE001  (fall back to bluetoothctl)
+        how = "bluetoothctl"
+        code, out = bluetoothctl("remove", mac, timeout=10)
+        known = code == 0 and "not available" not in out
+    time.sleep(0.3)                     # bluetoothd deletes the bond's files
+    left = bmwpair.bond_state(mac) if bmwpair is not None else None
+    if left and not left.get("error"):
+        did = "removed" if known else "didn't know"
+        return False, (f"{label}: bluetoothd {did} it, but its bond is still in "
+                       f"{left['path']} (restart bluetooth and try again)")
+    if not known:
+        return True, f"{label}: the board had no pairing with it"
+    return True, f"{label}: forgotten (it had {before}; via {how})"
+
+
+def bt_forget(macs=None, everything=False):
+    """Forget dongles: remove them from bluetoothd, which deletes their bonds,
+    so the next connection starts over and pairs again. macs: the addresses
+    (default: the configured dongle); everything: every paired device.
+    Returns (ok, message)."""
+    if everything:
+        targets = paired_devices()
+    else:
+        if not macs:
+            macs = [dongle_mac()] if dongle_mac() else []
+        macs = [m.upper() for m in macs]
+        if not macs:
+            raise ValueError("no Bluetooth dongle is configured: give its address")
+        for m in macs:
+            if not MAC_RE.match(m):
+                raise ValueError(f"not a Bluetooth address: {m!r}")
+        names = dict(paired_devices())
+        targets = [(m, names.get(m, "")) for m in macs]
+    if not targets:
+        return True, "The board has no paired Bluetooth devices."
+    bt_ready()
+    # the logger would reconnect (and so re-pair, or fail) mid-way
+    pause_daemon(60)
+    agent = None
+    try:
+        deadline = time.monotonic() + 10
+        while read_status().get("state") == "connecting" and time.monotonic() < deadline:
+            time.sleep(0.3)
+        if bmwpair is not None:
+            try:
+                agent = bmwpair.BluezAgent(bmwpair.AgentPolicy(log=detail))
+                agent.open()
+            except Exception:           # noqa: BLE001  (bluetoothctl does it then)
+                agent = None
+        results = [_forget_one(mac, name, agent) for mac, name in targets]
+    finally:
+        if agent is not None:
+            agent.close()
+        resume_daemon()
+    ok = all(r[0] for r in results)
+    lines = [r[1] for r in results]
+    for line in lines:
+        log(f"forget: {line}")
+    if ok and any(dongle_mac() == mac for mac, _ in targets):
+        lines.append("The logger pairs the dongle again by itself: unplug it and plug it back "
+                     "in (an OBDLink CX accepts pairing only in the first 5 minutes after "
+                     "power-on), or press Pair.")
+    return ok, "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Bluetooth LE pairing (bmwpair's agent)
 # ---------------------------------------------------------------------------
@@ -2478,10 +2616,41 @@ def ble_pair_hint(plog, reason):
             "it by itself within a minute (or press Pair straight away).")
 
 
+def bmw_log_path():
+    return bmwcam.env("BMW_LOG_FILE", "") or "/mutable/bmw.log"
+
+
+def recent_log_text(n=80):
+    """bmwobd's latest lines in the BMW log (without the pairing-debug dumps,
+    which are in the reports)."""
+    try:
+        with open(bmw_log_path(), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 600000))
+            text = f.read().decode("utf-8", "replace")
+    except OSError as e:
+        return f"({bmw_log_path()}: {e})"
+    lines = [ln for ln in text.splitlines()
+             if "bmwobd" in ln and ("pairing debug" not in ln or "FAILED" in ln)]
+    return "\n".join(lines[-n:]) or "(no bmwobd lines)"
+
+
+def probe_extra():
+    return [("bmwobd", obd_state_text), ("bmwobd log (latest lines)", recent_log_text)]
+
+
 def obd_state_text():
     """bmwobd's side, for probe reports."""
+    st = read_status()
+    when = {k: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st[k]))
+            for k in ("since", "updated", "connected_at") if isinstance(st.get(k), (int, float))}
+    attempts = st.get("recent_attempts") or []
+    st = {k: v for k, v in st.items() if k not in ("values", "recent_attempts", "supported")}
+    st.update({f"{k} (local)": v for k, v in when.items()})
     lines = [f"settings device: {load_settings().get('device') or '(none)'}",
-             f"status: {json.dumps({k: v for k, v in read_status().items() if k != 'values'})}",
+             f"status: {json.dumps(st)}",
+             "recent connection attempts (newest last):"] + \
+            [f"  {a}" for a in attempts] + ([] if attempts else ["  (none recorded)"]) + [
              f"logger paused for pairing: {daemon_paused()}",
              f"pairing agent: {('available via ' + bmwpair.dbus_api().name) if bmwpair and bmwpair.dbus_api() else 'unavailable (no dbus-fast/dbus-next)'}",
              f"passkey used by the logger: {len(ble_passkey())} digits (BMW_OBD_BLE_PASSKEY)",
@@ -2552,7 +2721,7 @@ def ble_pair(mac, passkey="123456", budget=PAIR_BUDGET_SECONDS):
     finally:
         if not ok:
             plog.add("collecting diagnostics")
-            probe_text = bmwpair.probe(mac, agent=agent, extra=[("bmwobd", obd_state_text)])
+            probe_text = bmwpair.probe(mac, agent=agent, extra=probe_extra())
         if agent is not None:
             agent.close()
     if ok:
@@ -2862,8 +3031,7 @@ def run_probe(mac=None, scan_seconds=0):
             agent.close()
         agent = None
     try:
-        return bmwpair.probe(mac, scan_seconds=scan_seconds, agent=agent,
-                             extra=[("bmwobd", obd_state_text)])
+        return bmwpair.probe(mac, scan_seconds=scan_seconds, agent=agent, extra=probe_extra())
     finally:
         if agent is not None:
             agent.close()
@@ -2887,7 +3055,30 @@ def web_diag(fresh):
     return out
 
 
+def cmd_bt_forget(args):
+    default_log_file()
+    try:
+        if args.all and not args.yes:
+            devices = paired_devices()
+            if not devices:
+                print("The board has no paired Bluetooth devices.")
+                return 0
+            print("This forgets every paired Bluetooth device, not only OBD dongles:")
+            for mac, name in devices:
+                print(f"  {mac} {name}")
+            if not sys.stdin.isatty() or input("Forget them all? [y/N] ").strip().lower() != "y":
+                print("Nothing forgotten.")
+                return 1
+        ok, text = bt_forget([m.upper() for m in args.mac] or None, everything=args.all)
+    except (ValueError, OSError) as e:
+        print(e, file=sys.stderr)
+        return 2
+    print(text)
+    return 0 if ok else 1
+
+
 def cmd_bt_probe(args):
+    default_log_file()
     mac = (args.mac or "").upper() or dongle_mac()
     if mac and not MAC_RE.match(mac):
         print(f"not a Bluetooth address: {mac}", file=sys.stderr)
@@ -2923,7 +3114,23 @@ def web_get():
             "obd_enabled": bmwcam.env("BMW_OBD", "true") == "true"}
 
 
+def default_log_file():
+    """The web CGIs and the command line run without archiveloop's
+    environment: log to the BMW log like the logger does."""
+    if not bmwcam.env("BMW_LOG_FILE") and os.path.isdir("/mutable"):
+        os.environ["BMW_LOG_FILE"] = "/mutable/bmw.log"
+
+
 def cmd_web(args):
+    default_log_file()
+    # log() also prints to stdout, which is the CGI's JSON answer: keep it off
+    with contextlib.redirect_stdout(sys.stderr):
+        ok, out = web_action(args)
+    print(json.dumps(out))
+    return 0 if ok else 1
+
+
+def web_action(args):
     try:
         if args.action == "get":
             out = web_get()
@@ -2942,16 +3149,18 @@ def cmd_web(args):
             out = {"ok": ok, "output": text}
         elif args.action in ("diag", "probe"):
             out = web_diag(fresh=args.action == "probe")
+        elif args.action == "forget":
+            body = json.loads(sys.stdin.read() or "{}")
+            addr = str(body.get("address") or "").upper()
+            ok, text = bt_forget([addr] if addr else None)
+            out = {"ok": ok, "output": text}
         else:
             raise ValueError(f"unknown action {args.action}")
     except (ValueError, OSError, subprocess.SubprocessError) as e:
-        print(json.dumps({"error": str(e) or type(e).__name__}))
-        return 1
+        return False, {"error": str(e) or type(e).__name__}
     except Exception as e:
-        print(json.dumps({"error": f"internal error: {type(e).__name__}: {e}"}))
-        return 1
-    print(json.dumps(out))
-    return 0
+        return False, {"error": f"internal error: {type(e).__name__}: {e}"}
+    return True, out
 
 
 def main(argv=None):
@@ -2971,10 +3180,17 @@ def main(argv=None):
     p.add_argument("-o", "--output", required=True, help="the composite's path (sidecars go next to it)")
     p.set_defaults(func=cmd_sidecar)
     p = sub.add_parser("web", help="JSON interface for cgi-bin/obd.sh")
-    p.add_argument("action", choices=["get", "set", "scan", "pair", "chart", "diag", "probe"])
+    p.add_argument("action", choices=["get", "set", "scan", "pair", "chart", "diag", "probe", "forget"])
     p.add_argument("--seconds", type=float, default=8, help="scan time")
     p.add_argument("--query", default="", help="chart: since=EPOCH or minutes=N[&points=P]")
     p.set_defaults(func=cmd_web)
+    p = sub.add_parser("bt-forget", help="forget paired dongles, to pair them from scratch")
+    p.add_argument("--mac", action="append", default=[],
+                   help="the dongle to forget (default: the configured one; repeatable)")
+    p.add_argument("--all", action="store_true",
+                   help="forget every paired Bluetooth device (asks first)")
+    p.add_argument("--yes", action="store_true", help="with --all: don't ask")
+    p.set_defaults(func=cmd_bt_forget)
     p = sub.add_parser("bt-probe", help="report on everything Bluetooth pairing depends on")
     p.add_argument("--mac", help="the dongle (default: the configured one)")
     p.add_argument("--scan", type=float, default=0,

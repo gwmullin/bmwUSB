@@ -25,9 +25,9 @@ export const STATE_BADGE = { connected: 'ok', connecting: 'warn', error: 'danger
 export function diagText(data) {
   const parts = [];
   if (data?.report) {
-    parts.push(`### Latest failed pairing (${data.report_name || 'report'})`, '', data.report.trimEnd(), '');
+    parts.push(`### Latest failure report (${data.report_name || 'report'})`, '', data.report.trimEnd(), '');
   } else {
-    parts.push('No failed pairing has been recorded.', '');
+    parts.push('No failed pairing or connection report has been recorded.', '');
   }
   if (data?.probe) parts.push('### The Bluetooth setup now', '', data.probe.trimEnd());
   return parts.join('\n');
@@ -243,9 +243,10 @@ export class TelemetryOverlay {
 // ---------------------------------------------------------------------------
 
 export class TelemetrySettingsController {
-  constructor(cardEl, { promptDialog } = {}) {
+  constructor(cardEl, { confirmDialog, promptDialog } = {}) {
     this.card = cardEl;
     this.el = cardEl;
+    this.confirmDialog = confirmDialog;
     this.promptDialog = promptDialog;
     this.data = null;
     this.dirty = false;
@@ -258,6 +259,7 @@ export class TelemetrySettingsController {
     this.deviceEl = q('#obdDevice');
     this.scanBtn = q('#obdScanBtn');
     this.pairBtn = q('#obdPairBtn');
+    this.forgetBtn = q('#obdForgetBtn');
     this.diagBtn = q('#obdDiagBtn');
     this.diagEl = q('#obdDiag');
     this.diagMsgEl = q('#obdDiagMsg');
@@ -272,6 +274,7 @@ export class TelemetrySettingsController {
 
     this.scanBtn.addEventListener('click', () => this.scan());
     this.pairBtn.addEventListener('click', () => this.pair());
+    this.forgetBtn?.addEventListener('click', () => this.forget());
     this.diagBtn?.addEventListener('click', () => this.diagnostics());
     q('#obdDiagClose')?.addEventListener('click', () => {
       this.diagEl.hidden = true;
@@ -520,9 +523,40 @@ export class TelemetrySettingsController {
     }
   }
 
-  async pair() {
+  dongleAddress() {
     const m = this.deviceEl.value.trim().match(/^(?:bt:|ble:)?([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/);
-    if (!m) {
+    return m ? m[1].toUpperCase() : null;
+  }
+
+  async forget() {
+    const address = this.dongleAddress();
+    if (!address) {
+      this.msgEl.textContent = 'Enter or pick a Bluetooth dongle (bt:AA:BB:CC:DD:EE:FF or ble:AA:BB:CC:DD:EE:FF) first.';
+      return;
+    }
+    const message =
+      "The board's pairing with this dongle is deleted, so it pairs from scratch. " +
+      'Afterwards unplug the dongle and plug it back in: the logger pairs it again by itself, or press Pair.';
+    const ok = this.confirmDialog
+      ? await this.confirmDialog({ title: `Forget ${address}?`, message, confirmLabel: 'Forget', dangerous: true })
+      : window.confirm(`Forget ${address}? ${message}`);
+    if (!ok) return;
+    this.forgetBtn.disabled = true;
+    this.msgEl.textContent = 'Forgetting the dongle...';
+    try {
+      const data = await this.post('cgi-bin/obd.sh?forget', { address });
+      this.msgEl.textContent = data.ok ? data.output : `Forget failed: ${data.output || 'no answer'}`;
+      this.refresh();
+    } catch (e) {
+      this.msgEl.textContent = `Forget failed: ${e.message}`;
+    } finally {
+      this.forgetBtn.disabled = false;
+    }
+  }
+
+  async pair() {
+    const address = this.dongleAddress();
+    if (!address) {
       this.msgEl.textContent = 'Enter or pick a Bluetooth dongle (bt:AA:BB:CC:DD:EE:FF or ble:AA:BB:CC:DD:EE:FF) first.';
       return;
     }
@@ -546,7 +580,7 @@ export class TelemetrySettingsController {
     this.pairBtn.disabled = true;
     this.msgEl.textContent = 'Looking for the dongle and pairing (up to a minute and a half)...';
     try {
-      const data = await this.post('cgi-bin/obd.sh?pair', { address: m[1].toUpperCase(), pin, ble });
+      const data = await this.post('cgi-bin/obd.sh?pair', { address, pin, ble });
       if (data.ok) {
         this.msgEl.textContent = this.dirty
           ? 'Paired. Save to start using it.'

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1701,6 +1702,96 @@ class BlePairTest(BlePairBase):
         self.assertNotIn(LTK_HEX, self.bmw_log_text())
 
 
+class ForgetTest(BlePairBase):
+    OTHER = "AA:BB:CC:00:11:22"
+
+    def paired_list(self, *devices):
+        out = "".join(f"Device {mac} {name}\n" for mac, name in devices)
+        calls = self.btctl_calls = []
+
+        def fake(*args, **kw):
+            calls.append(args)
+            return (0, out) if args[:2] == ("devices", "Paired") else (0, "")
+        bmwobd.bluetoothctl = fake
+
+    def test_forgets_the_configured_dongle_and_resumes_the_logger(self):
+        bluez = self.setup_dongle(host_bond=True)
+        bmwobd.save_settings({"device": f"ble:{self.MAC}"})
+        self.paired_list((self.MAC, "OBDLink CX"), (self.OTHER, "Phone"))
+        ok, text = bmwobd.bt_forget()
+        self.assertTrue(ok, text)
+        self.assertEqual(bluez.removed, 1)
+        self.assertFalse(self.bmwpair.is_bonded(self.MAC))
+        self.assertIn("OBDLink CX (48:23:35:E5:0C:FC): forgotten (it had LE bond", text)
+        self.assertIn("via D-Bus", text)
+        self.assertIn("unplug it and plug it back in", text)
+        self.assertNotIn(self.OTHER, text)                  # the phone is left alone
+        self.assertFalse(os.path.exists(bmwobd.pause_path()))
+        self.assertTrue(any("forget: OBDLink CX" in m for m in self.logged))
+
+    def test_unknown_dongle_is_not_an_error(self):
+        self.setup_dongle(host_bond=False)
+        self.bluez.known = False
+        ok, text = bmwobd.bt_forget([self.MAC])
+        self.assertTrue(ok, text)
+        self.assertIn("the board had no pairing with it", text)
+
+    def test_falls_back_to_bluetoothctl_without_dbus(self):
+        self.setup_dongle(host_bond=False)
+        self.bmwpair.dbus_api = lambda: None
+        self.paired_list()
+        ok, text = bmwobd.bt_forget([self.MAC])
+        self.assertTrue(ok, text)
+        self.assertIn(("remove", self.MAC), self.btctl_calls)
+        self.assertIn("via bluetoothctl", text)
+
+    def test_bond_left_on_disk_is_a_failure(self):
+        self.setup_dongle(host_bond=True)
+        self.bmwpair.dbus_api = lambda: None              # bluetoothctl "removes" nothing
+        self.paired_list()
+        ok, text = bmwobd.bt_forget([self.MAC])
+        self.assertFalse(ok)
+        self.assertIn("its bond is still in", text)
+
+    def test_all_includes_bonds_bluetoothd_does_not_list(self):
+        bluez = self.setup_dongle(host_bond=True)
+        self.paired_list((self.OTHER, "Phone"))
+        self.assertEqual(bmwobd.paired_devices(), [(self.MAC, ""), (self.OTHER, "Phone")]
+                         if self.MAC < self.OTHER else [(self.OTHER, "Phone"), (self.MAC, "")])
+        ok, text = bmwobd.bt_forget(everything=True)
+        self.assertTrue(ok, text)
+        self.assertEqual(bluez.removed, 1)          # the fake bluez knows only the CX...
+        self.assertIn("Phone (AA:BB:CC:00:11:22): the board had no pairing", text)
+
+    def test_nothing_configured(self):
+        with self.assertRaises(ValueError):
+            bmwobd.bt_forget()
+        with self.assertRaises(ValueError):
+            bmwobd.bt_forget(["nonsense"])
+
+    def test_cli_all_asks_first(self):
+        bluez = self.setup_dongle(host_bond=True)
+        self.paired_list((self.MAC, "OBDLink CX"))
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO("")):
+            self.assertEqual(bmwobd.main(["bt-forget", "--all"]), 1)
+        self.assertIn("every paired Bluetooth device", out.getvalue())
+        self.assertEqual(bluez.removed, 0)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(bmwobd.main(["bt-forget", "--all", "--yes"]), 0)
+        self.assertEqual(bluez.removed, 1)
+
+    def test_web_forget(self):
+        bluez = self.setup_dongle(host_bond=True)
+        bmwobd.save_settings({"device": f"ble:{self.MAC}"})
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO("{}")):
+            self.assertEqual(bmwobd.main(["web", "forget"]), 0)
+        data = json.loads(out.getvalue())
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(bluez.removed, 1)
+
+
 class BleDaemonPairTest(BlePairBase):
     def run_daemon(self, seconds):
         bmwobd.save_settings({"device": f"ble:{self.MAC}", "record": ["speed", "rpm"]})
@@ -1752,11 +1843,45 @@ class BleDaemonPairTest(BlePairBase):
         self.assertEqual(bluez.removed, 0)                  # only Pair removes bonds
         self.assertTrue(self.bmwpair.is_bonded(self.MAC))
         self.assertEqual(bluez.agents, {})                  # no agent: it has a bond
-        self.assertEqual(len(self.reports()), 1)
-        self.assertIn("refused the saved bond 3 times",
-                      read(os.path.join(bmwobd.pair_dir(), self.reports()[0])))
+        self.assertEqual(len(self.reports()), 1)                           # throttled
+        report = read(os.path.join(bmwobd.pair_dir(), self.reports()[0]))
+        self.assertIn("the dongle is paired, but 2 connections in a row reached it", report)
+        self.assertIn("logger connection (dongle paired)", report)
+        self.assertIn("no HCI capture", report)        # the 2nd attempt tried to capture
         self.assertTrue(any("keeps refusing the bond" in m for m in self.logged))
-        self.assertTrue(json.loads(read(bmwobd.status_path())).get("bond_refused"))
+        status = json.loads(read(bmwobd.status_path()))
+        self.assertTrue(status.get("bond_refused"))
+        self.assertTrue(any("failed: BLE connection" in a for a in status["recent_attempts"]))
+
+    def test_paired_dongle_failing_after_connecting_is_reported(self):
+        self.setup_dongle(host_bond=True, dongle_bond=True)
+        mod = fake_bleak()
+
+        async def broken_notify(client, char, cb):
+            raise RuntimeError("org.bluez.Error.Failed: Operation failed with ATT error: 0x0e")
+        mod.BleakClient.start_notify = broken_notify
+        sys.modules["bleak"] = mod
+        real_sleep = bmwobd.Daemon.sleep
+        bmwobd.Daemon.sleep = lambda self, s: real_sleep(self, min(s, 0.1))
+        try:
+            daemon = self.run_daemon(1.5)
+        finally:
+            bmwobd.Daemon.sleep = real_sleep
+        self.assertFalse(daemon.bond_refused)
+        self.assertFalse(daemon.needs_pairing)          # it's paired; just not working
+        self.assertEqual(len(self.reports()), 1)
+        report = read(os.path.join(bmwobd.pair_dir(), self.reports()[0]))
+        self.assertIn("ATT error: 0x0e", report)
+        self.assertIn("bleak: subscribing to notifications", report)
+        self.assertIn("recent connection attempts (newest last):", report)
+        self.assertIn("====== bmwobd log (latest lines) ======", report)
+
+    def test_connected_attempts_are_listed(self):
+        self.setup_dongle(host_bond=True, dongle_bond=True)
+        self.run_daemon(1.0)
+        status = json.loads(read(bmwobd.status_path()))
+        self.assertTrue(any(" connected: " in a for a in status["recent_attempts"]), status)
+        self.assertIn("connected: ", bmwobd.obd_state_text())
 
     def test_asleep_dongle_is_not_a_pairing_failure(self):
         self.setup_dongle()
@@ -1764,6 +1889,18 @@ class BleDaemonPairTest(BlePairBase):
         daemon = self.run_daemon(1.0)
         self.assertEqual(self.reports(), [])
         self.assertFalse(daemon.needs_pairing)
+
+    def test_web_pair_answers_plain_json(self):
+        self.setup_dongle()
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(sys, "stdin",
+                                                     io.StringIO(json.dumps({"address": self.MAC,
+                                                                             "pin": "123456",
+                                                                             "ble": True}))):
+            with mock.patch.object(bmwobd, "log", lambda *a: print("bmwobd:", *a)):
+                bmwobd.main(["web", "pair"])
+        data = json.loads(out.getvalue())       # nothing but the JSON answer
+        self.assertTrue(data["ok"], data)
 
     def test_web_diag_and_probe(self):
         self.setup_dongle(window=False)
